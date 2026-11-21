@@ -12,6 +12,7 @@ import {
     eventSource,
     event_types,
     getCurrentChatId,
+    getActiveChatIdentity,
     getFirstDisplayedMessageId,
     hasActiveMessageEditSession,
     jumpToMessageWindow,
@@ -205,7 +206,7 @@ import {
     normalizeMemoryAssistanceMode,
 } from './stmb-clip-review-policy.js';
 import { escapeHtml, flashHighlight, withGoBackButton } from './utils.js';
-import { createAikobotsUuid } from './chat-identities.js';
+import { createAikobotsUuid, isSameChatIdentity } from './chat-identities.js';
 import { ensureResolvedLorebookName, isStmbLorebookHandledError } from './stmb-lorebook.js';
 import { createStmbTask, getActiveStmbTaskCount, hasActiveStmbTasks, isStmbAbortError, stopAllStmbTasks, throwIfStmbAborted } from './stmb-tasks.js';
 import { getTokenCountAsync } from './tokenizers.js';
@@ -250,6 +251,7 @@ import {
     initStmbJobsUi,
     registerStmbJobExecutor,
     respondToStmbJobApproval,
+    subscribeToStmbJobs,
     updateStmbJobsForLorebookReference,
 } from './stmb-jobs.js';
 import {
@@ -12415,12 +12417,14 @@ export function initStmb() {
         saveSettingsDebounced();
         void refreshStmbMacroCache();
     });
-    eventSource.on(event_types.MESSAGE_RECEIVED, (messageId) => {
+    eventSource.on(event_types.MESSAGE_RECEIVED, (messageId, type) => {
         const messageElement = chatElement.find(`.mes[mesid="${messageId}"]`).get(0);
         if (messageElement) {
             renderSceneButtonsForMessage(messageElement);
         }
         refreshMemoryBoundaryUi();
+        // Generated replies queue checks only after MESSAGE_PERSISTED; an intervening save can flush early.
+        if (!['first_message', 'command', 'extension'].includes(type)) return;
         if (hasActiveStmbTasks() || hasActiveStmbJobs(getStmbChatKey(buildStmbSceneContext()))) {
             return;
         }
@@ -12541,10 +12545,19 @@ export function initStmb() {
         flushPassiveStmbChecks(savedChat);
     });
 
+    // Let cleanup finish before retrying; the flush retains checks while other work is active.
+    const retryPassiveChecks = () => queueMicrotask(() => flushPassiveStmbChecks(buildCurrentChatSavePayload()));
+    eventSource.on(event_types.STMB_TASK_FINISHED, retryPassiveChecks);
+    subscribeToStmbJobs(retryPassiveChecks);
+
+    eventSource.on(event_types.MESSAGE_PERSISTED, (_messageId, _type, persistedChatIdentity) => {
+        if (!isSameChatIdentity(persistedChatIdentity, getActiveChatIdentity())) return;
+        const sceneContext = buildStmbSceneContext();
+        queuePassiveStmbChecks(sceneContext, { includeAutoSummary: !selected_group, sceneContext });
+        flushPassiveStmbChecks(sceneContext);
+    });
+
     eventSource.on(event_types.GROUP_WRAPPER_FINISHED, () => {
-        if (hasActiveStmbTasks() || hasActiveStmbJobs(getStmbChatKey(buildStmbSceneContext()))) {
-            return;
-        }
         const sceneContext = buildStmbSceneContext();
         queuePassiveStmbChecks(sceneContext, { includeAutoSummary: true, includeTrackers: false, sceneContext });
         flushPassiveStmbChecks(buildCurrentChatSavePayload());

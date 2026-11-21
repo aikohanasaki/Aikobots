@@ -27,6 +27,7 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
             allow_name1_display: true, allow_name2_display: true,
             reasoning: { auto_parse: true, prefix: '<think>', suffix: '</think>' } },
         chat: [structuredClone(original)], selected_group: null, scrollLock: true,
+        getActiveChatIdentity: () => ({ groupId: '', characterId: '0', chatId: 'synthetic-chat' }),
         name1: 'User', name2: 'Assistant', t: strings => strings.join(''),
         getStoppingStrings: () => [], getRegexedString: text => text, regex_placement: {},
         trimSpaces: value => String(value || '').trim(),
@@ -41,7 +42,7 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
         Stopwatch: class { async tick(fn) { await fn(); } },
         getCompletedClaudeToolTurnBlocks: () => [],
         eventSource: { emit: async event => { calls.push(event); } },
-        event_types: { MESSAGE_BEFORE_PERSIST: 'before-save', MESSAGE_RECEIVED: 'received' },
+        event_types: { MESSAGE_BEFORE_PERSIST: 'before-save', MESSAGE_RECEIVED: 'received', MESSAGE_PERSISTED: 'persisted' },
         validateSwipeTarget: () => ({ ok: !stale, message: context.chat[0], messageId: 0, swipeId: 1, reason: 'stale' }),
         rejectStaleSwipeTarget: async () => { throw new Error('stale target'); },
         ensureSwipeTargetSlot: () => ({ ok: true }),
@@ -104,7 +105,7 @@ test('503 retains an unfinished answer through production finalization and reloa
     await env.processor.onFinishStreaming(0, text);
     await env.context.reloadCurrentChat();
     assert.equal(env.context.chat[0].mes, text);
-    assert.deepEqual(env.calls.filter(x => ['before-save', 'append', 'ack', 'received'].includes(x)), ['before-save', 'append', 'ack', 'received']);
+    assert.deepEqual(env.calls.filter(x => ['before-save', 'append', 'ack', 'received', 'persisted'].includes(x)), ['before-save', 'append', 'ack', 'received', 'persisted']);
 });
 
 test('reasoning-only errors honor stripping, including interrupted inline blocks', async () => {
@@ -199,11 +200,29 @@ test('normal completion and manual Stop retain their existing finalization behav
     }
 });
 
+test('streamed persistence keeps the saved identity when a rendered listener navigates', async () => {
+    const env = setup();
+    env.context.power_user.auto_swipe = false;
+    let activeIdentity = { groupId: '', characterId: '0', chatId: 'chat-A' };
+    env.context.getActiveChatIdentity = () => ({ ...activeIdentity });
+    env.context.event_types.CHARACTER_MESSAGE_RENDERED = 'rendered';
+    let persistedIdentity;
+    env.context.eventSource.emit = async (event, _id, _type, identity) => {
+        if (event === 'rendered') activeIdentity = { ...activeIdentity, chatId: 'chat-B' };
+        if (event === 'persisted') persistedIdentity = identity;
+    };
+    const result = await failStream(env, { text: 'Useful' });
+    await env.processor.onFinishStreaming(0, result);
+    assert.equal(activeIdentity.chatId, 'chat-B');
+    assert.equal(persistedIdentity.chatId, 'chat-A');
+});
+
 test('failed persistence and stale swipes never acknowledge or overwrite saved output', async () => {
     const env = setup({ saveFails: true });
     const result = await failStream(env, { text: 'Useful' });
     assert.equal(await env.processor.onFinishStreaming(0, result), false);
     assert.equal(env.calls.includes('ack'), false);
+    assert.equal(env.calls.includes('persisted'), false);
     assert.equal(env.context.pausedGenerationRecoveries.has('job'), true);
     assert.deepEqual(env.saved(), env.original);
     const stale = setup({ type: 'swipe', stale: true });
@@ -262,6 +281,7 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
             const end = script.indexOf('\neventSource.on(event_types.CHAT_CHANGED', start);
             vm.runInContext(declaration(script, 'function isGenerationRecoveryApplied(') + '\n' + script.slice(start, end), context);
             context.pauseGenerationRecovery('job');
+            vm.runInContext("pausedGenerationRecoveries.set('job', null)", context);
             await context.resumePendingGenerationForCurrentChat();
             assert.deepEqual(calls, [], 'background discovery must not cause an infinite replay loop');
             await context.resumePendingGenerationForCurrentChat({ retry: true });
@@ -309,6 +329,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         const attrs = {};
         const calls = [];
         let message;
+        let onHidden;
         let closeVisible = true;
         let resolveStatus;
         const status = new Promise(resolve => { resolveStatus = resolve; });
@@ -333,6 +354,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             t: strings => strings.join(''),
             pausedGenerationRecoveries: new Map(),
             toastr: { warning(text, _title, options) {
+                onHidden = options.onHidden;
                 message = text;
                 assert.equal(options.timeOut, 0);
                 assert.equal(options.extendedTimeOut, 0);
@@ -378,6 +400,20 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             target: notice, currentTarget: notice, key, preventDefault() { calls.push('prevent'); },
         });
         assert.deepEqual(calls, retryable ? ['lookup', 'retry', 'prevent', 'retry', 'prevent', 'retry'] : ['lookup']);
+        const entry = context.pausedGenerationRecoveries.get('job');
+        onHidden();
+        if (['cleared', 'replaced'].includes(state)) {
+            assert.equal(context.pausedGenerationRecoveries.get('job'), entry, 'late dismissal cannot change a cleared or replaced pause');
+            assert.equal(context.pausedGenerationRecoveries.has('job'), state !== 'cleared');
+        } else {
+            assert.equal(context.pausedGenerationRecoveries.has('job'), true, 'dismissal preserves the replay gate');
+            assert.equal(context.pausedGenerationRecoveries.get('job'), null, 'dismissal releases the toast');
+            calls.length = 0;
+            context.pauseGenerationRecovery('job');
+            assert.equal(context.pausedGenerationRecoveries.get('job'), notice);
+            assert.deepEqual(calls, ['lookup'], 'a later pause displays a fresh notice');
+            await new Promise(resolve => setImmediate(resolve));
+        }
     }
 });
 

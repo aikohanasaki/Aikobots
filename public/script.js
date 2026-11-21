@@ -3553,7 +3553,8 @@ function normalizeActiveChatIdentities({ repairDuplicates = true, regenerateAll 
     });
 }
 
-function getActiveChatIdentity() {
+/** Captures the active chat identity before asynchronous work begins. */
+export function getActiveChatIdentity() {
     return {
         groupId: selected_group ? String(selected_group) : '',
         characterId: this_chid === undefined ? '' : String(this_chid),
@@ -9834,6 +9835,7 @@ class StreamingProcessor {
             && ((finishedText && finishedText !== '...') || this.reasoningHandler.reasoning || this.images.length > 0)) {
             this.temporaryGenerationAttempt.producedContent = true;
         }
+        const persistedChatIdentity = getActiveChatIdentity();
         const saveResult = await saveSqliteReplyMutation({
             mutation: this.type === 'swipe' || this.type === 'continue' ? 'update' : 'append',
             messageId: sqliteMutationMessageId,
@@ -9849,6 +9851,7 @@ class StreamingProcessor {
         if (this.type !== 'impersonate') {
             await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
             await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+            await eventSource.emit(event_types.MESSAGE_PERSISTED, this.messageId, this.type, persistedChatIdentity);
         } else {
             await eventSource.emit(event_types.IMPERSONATE_READY, text);
         }
@@ -11511,6 +11514,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
 
         if (replyResult) {
             await eventSource.emit(event_types.MESSAGE_BEFORE_PERSIST, replyResult.messageId, replyResult.type);
+            const persistedChatIdentity = getActiveChatIdentity();
             const replySaveResult = await saveSqliteReplyMutation(replyResult);
             if (replySaveResult !== CHAT_SAVE_RESULT.SAVED) {
                 pauseGenerationRecovery(generationId);
@@ -11522,6 +11526,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
             if (generationId) {
                 await acknowledgeGenerationRecovery(generationId, { supersedeFailures: true });
             }
+            await eventSource.emit(event_types.MESSAGE_PERSISTED, replyResult.messageId, replyResult.type, persistedChatIdentity);
         }
 
         const isAborted = abortController && abortController.signal.aborted;
@@ -11730,12 +11735,18 @@ function clearPausedGenerationRecovery(generationId) {
 
 /** Pauses automatic replay until connectivity returns or the user explicitly retries. */
 function pauseGenerationRecovery(generationId) {
-    if (!generationId || pausedGenerationRecoveries.has(generationId)) return;
+    if (!generationId || pausedGenerationRecoveries.get(generationId)) return;
     const notice = toastr.warning(t`Connection lost. The server may still be generating. Tap to reconnect.`, '', {
         timeOut: 0,
         extendedTimeOut: 0,
         closeButton: true,
         tapToDismiss: false,
+        onHidden: () => {
+            // Dismiss the notice without bypassing the authoritative reload on retry.
+            if (pausedGenerationRecoveries.get(generationId) === notice) {
+                pausedGenerationRecoveries.set(generationId, null);
+            }
+        },
     });
     pausedGenerationRecoveries.set(generationId, notice);
     if (!notice) return;

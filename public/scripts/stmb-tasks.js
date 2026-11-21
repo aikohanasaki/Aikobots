@@ -23,6 +23,7 @@ function cleanupTask(task) {
     task.cleaned = true;
     activeTasks.delete(task);
     eventSource.removeListener(event_types.GENERATION_STOPPED, task.stopHook);
+    void eventSource.emit(event_types.STMB_TASK_FINISHED);
 }
 
 export function createStmbTask(label = 'STMB') {
