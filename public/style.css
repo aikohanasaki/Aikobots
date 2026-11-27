@@ -4160,6 +4160,37 @@ dialog.popup:has(.accountStatsForm) {
     overflow-y: auto;
 }
 
+.wrapped-share {
+    width: min(34rem, 94vw);
+    max-height: 92dvh;
+    box-sizing: border-box;
+    overflow: auto;
+    padding: 1rem;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 1rem;
+    color: var(--SmartThemeBodyColor);
+    background-color: rgb(from var(--SmartThemeBlurTintColor) r g b);
+}
+
+.wrapped-share fieldset {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
+    gap: .5rem;
+    border: 1px solid var(--SmartThemeBorderColor);
+}
+
+.wrapped-share-preview img {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin-block: .75rem;
+    border-radius: .6rem;
+}
+
+.wrapped-share-preview {
+    color: var(--wrapped-accent);
+}
+
 .wrapped-container :where(.wrapped-header, .wrapped-controls, .wrapped-finale:not([hidden]), .wrapped-progress) {
     display: flex;
     flex-wrap: wrap;

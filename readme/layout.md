@@ -4,6 +4,8 @@ Account Statistics exposes `.stats-dashboard`, `.stats-toolbar`, `.stats-tabs`, 
 
 Aikobots Wrapped exposes `.wrapped-container`, `.wrapped-slide`, `.wrapped-headline`, `.wrapped-value`, and `.wrapped-controls`. The slide scrolls inside `.wrapped-stage`, with `.wrapped-navigation` below it. Target an individual slide with `.wrapped-slide[data-slide-id="world-of-words"]` or a composition with `.wrapped-slide[data-layout="shelf"]`. Artwork and the finale expose `.wrapped-bookshelf`, `.wrapped-character-portrait`, `.wrapped-bar`, `.wrapped-archetype`, and `.wrapped-summary`. Override `--wrapped-accent`, `--wrapped-surface`, or `--wrapped-wash` on `.wrapped-container`.
 
+The finale’s preview uses the local Okia artwork and bundled Font Awesome glyphs. The poster takes its text and background from the smart theme and its accent from `--wrapped-accent`. The preview scales the 1080-pixel-wide PNG to fit `.wrapped-share-preview`. The download uses the same PNG at its original dimensions. Identity options apply only to the current preview.
+
 The built-in Claude caching control is a native select (`#automatic_prompt_cache_mode`) with Server default, Automatic, and Off choices. Its cache-lifetime select is active only for Automatic; the existing smart-theme supported/unsupported colors style model eligibility.
 
 Memory Books prompt tables use `.stmb-sort-button` inside their column headers. Built-in SmartTheme styling inherits the header text color and preserves keyboard focus for these buttons.

@@ -1,4 +1,13 @@
 {
+    "Preview share image": "Предпросмотр изображения для публикации",
+    "Include in image": "Включить в изображение",
+    "Current persona name": "Имя текущей персоны",
+    "Current persona avatar": "Аватар текущей персоны",
+    "Character names": "Имена персонажей",
+    "Character portraits": "Портреты персонажей",
+    "Download PNG": "Скачать PNG",
+    "Could not create the PNG.": "Не удалось создать PNG.",
+    "Current persona": "Текущая персона",
     "My Generation Jobs": "Мои задания генерации",
     "Loading generation jobs…": "Загрузка заданий генерации…",
     "${0} h ${1} min ${2} s": "${0} ч ${1} мин ${2} с",

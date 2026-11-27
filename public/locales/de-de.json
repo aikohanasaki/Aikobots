@@ -1,4 +1,13 @@
 {
+    "Preview share image": "Vorschau des Bilds zum Teilen",
+    "Include in image": "Im Bild anzeigen",
+    "Current persona name": "Name der aktuellen Persona",
+    "Current persona avatar": "Avatar der aktuellen Persona",
+    "Character names": "Charakternamen",
+    "Character portraits": "Charakterporträts",
+    "Download PNG": "PNG herunterladen",
+    "Could not create the PNG.": "Das PNG konnte nicht erstellt werden.",
+    "Current persona": "Aktuelle Persona",
     "My Generation Jobs": "Meine Generierungsaufträge",
     "Loading generation jobs…": "Generierungsaufträge werden geladen…",
     "${0} h ${1} min ${2} s": "${0} Std. ${1} Min. ${2} Sek.",

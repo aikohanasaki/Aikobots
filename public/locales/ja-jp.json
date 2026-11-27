@@ -1,4 +1,13 @@
 {
+    "Preview share image": "共有画像のプレビュー",
+    "Include in image": "画像に含める項目",
+    "Current persona name": "現在のペルソナ名",
+    "Current persona avatar": "現在のペルソナのアバター",
+    "Character names": "キャラクター名",
+    "Character portraits": "キャラクターのポートレート",
+    "Download PNG": "PNG をダウンロード",
+    "Could not create the PNG.": "PNG を作成できませんでした。",
+    "Current persona": "現在のペルソナ",
     "My Generation Jobs": "自分の生成ジョブ",
     "Loading generation jobs…": "生成ジョブを読み込み中…",
     "${0} h ${1} min ${2} s": "${0}時間 ${1}分 ${2}秒",

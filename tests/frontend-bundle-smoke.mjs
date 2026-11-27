@@ -164,6 +164,11 @@ async function testAccountStats(page, dataRoot) {
         await next.click();
         await wrapped.getByRole('heading', { name: 'Your Story Continues' }).waitFor();
         assert.equal(await wrapped.locator('progress').getAttribute('max'), '2');
+        await wrapped.locator('.wrapped-share-open').click();
+        const emptyPoster = wrapped.locator('.wrapped-share-preview img');
+        await emptyPoster.waitFor();
+        assert.doesNotMatch(await emptyPoster.getAttribute('alt'), /Character highlights|Your Storytelling Archetype|Milestones/);
+        await page.keyboard.press('Escape');
         await wrapped.getByRole('button', { name: 'Exit Wrapped' }).click();
         await popup.waitFor({ state: 'detached' });
         watchingWrapped = false;
@@ -176,6 +181,93 @@ async function testAccountStats(page, dataRoot) {
     }
     await page.locator('dialog.popup').filter({ has: page.locator('.userStatsButton') }).locator('.popup-button-ok').click();
     await drawer.click();
+}
+
+/** Checks the PNG produced by the real finale and all four independent privacy controls. */
+async function testWrappedPoster(page, wrapped, report) {
+    const opener = wrapped.locator('.wrapped-share-open');
+    const dialog = wrapped.locator('.wrapped-share');
+    const preview = dialog.locator('.wrapped-share-preview img');
+    const inputs = dialog.getByRole('checkbox');
+    const save = dialog.locator('.wrapped-share-save');
+    const personaName = await page.evaluate(() => globalThis.SillyTavern.getContext().name1);
+    let privateSummary;
+    const writes = [];
+    const observe = request => {
+        const url = new URL(request.url());
+        if (url.origin === new URL(page.url()).origin && url.pathname === '/api/active-session/heartbeat' && !request.postData()) return;
+        // The app flushes pending settings independently of Wrapped (as in testAccountStats).
+        if (url.origin === new URL(page.url()).origin && url.pathname === '/api/settings/save') {
+            const body = request.postData() ?? '';
+            if (!body.includes('image/png') && !body.includes('iVBORw0KGgo') && !body.includes(report.characters[0].id)) return;
+        }
+        if (request.method() !== 'GET' || url.origin !== new URL(page.url()).origin) writes.push(`${request.method()} ${url.pathname}`);
+    };
+    page.on('request', observe);
+    try {
+        await opener.click();
+        for (let mask = 0; mask < 16; mask++) {
+            for (let bit = 0; bit < 4; bit++) await inputs.nth(bit).setChecked(Boolean(mask & (1 << bit)));
+            await preview.waitFor();
+            const summary = await preview.getAttribute('alt');
+            if (mask === 0) privateSummary = summary;
+            assert.ok(!report.characters.some(card => summary.includes(card.id) || summary.includes(card.name)));
+            assert.equal(summary.split(' · ').includes(personaName), Boolean(mask & 1));
+            assert.equal(summary.includes('Ghost'), Boolean(mask & 4));
+            assert.equal(summary.includes('Current persona avatar'), Boolean(mask & 2));
+            assert.equal(summary.includes('Character portraits'), Boolean(mask & 8));
+            if (mask === 0 && process.env.WRAPPED_SMOKE_SCREENSHOTS) {
+                const pathToSample = path.join(process.env.WRAPPED_SMOKE_SCREENSHOTS, 'wrapped-poster.png');
+                const pending = page.waitForEvent('download');
+                await save.click();
+                await (await pending).saveAs(pathToSample);
+            }
+        }
+        const pending = page.waitForEvent('download');
+        await save.click();
+        const download = await pending;
+        assert.equal(download.suggestedFilename(), 'aikobots-wrapped.png');
+        const bytes = await fs.readFile(await download.path());
+        assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+        assert.equal(bytes.readUInt32BE(16), 1080);
+        assert.equal(bytes.readUInt32BE(20), await preview.evaluate(node => node.naturalHeight));
+        const previewHash = await preview.evaluate(async img => {
+            const bytes = await (await fetch(img.src)).arrayBuffer();
+            return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+        });
+        assert.deepEqual(previewHash, [...createHash('sha256').update(bytes).digest()]);
+        await page.keyboard.press('Escape');
+        assert.equal(await opener.evaluate(node => node === document.activeElement), true);
+        await opener.click();
+        await preview.waitFor();
+        assert.equal(await dialog.locator('input:checked').count(), 0);
+        assert.equal(await preview.getAttribute('alt'), privateSummary);
+        // Hold an authorized portrait decode across an opt-out, then release it.
+        await page.evaluate(() => {
+            const decode = HTMLImageElement.prototype.decode;
+            HTMLImageElement.prototype.decode = async function () {
+                if (this.src.includes('file=Ghost.png')) {
+                    HTMLImageElement.prototype.decode = decode;
+                    await new Promise(resolve => { window.releasePosterDecode = resolve; });
+                }
+                return decode.call(this);
+            };
+        });
+        await inputs.nth(3).check();
+        await page.waitForFunction(() => Boolean(window.releasePosterDecode));
+        assert.equal(await save.isDisabled(), true);
+        await inputs.nth(3).uncheck();
+        await preview.waitFor();
+        const optedOut = await preview.elementHandle();
+        assert.equal(await preview.getAttribute('alt'), privateSummary);
+        await page.evaluate(() => window.releasePosterDecode());
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.ok(await optedOut.evaluate(node => node.isConnected));
+        await dialog.locator('.wrapped-share-close').click();
+        assert.deepEqual(writes, []);
+    } finally {
+        page.off('request', observe);
+    }
 }
 
 /** Exercises the richer golden deck with known snapshot data and a bundled character card. */
@@ -267,6 +359,7 @@ async function testWrappedPresentation(page) {
 
         await page.setViewportSize({ width: 390, height: 740 });
         await screenshot('wrapped-finale-mobile');
+        await testWrappedPoster(page, wrapped, report);
         assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
         assert.equal(await wrapped.locator('.wrapped-navigation').evaluate(node => {
             const controls = node.getBoundingClientRect();
@@ -303,6 +396,10 @@ async function testWrappedPresentation(page) {
         assert.match(await deck.evaluate(node => getComputedStyle(node).fontFamily), /Georgia/);
         await jumpTo('your-story-continues');
         assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await wrapped.locator('.wrapped-share-open').click();
+        await wrapped.locator('.wrapped-share-preview img').waitFor();
+        assert.equal(await wrapped.locator('.wrapped-share').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await page.keyboard.press('Escape');
         await applyTheme(originalTheme);
         await applyCss(originalCss);
         assert.equal(downloads, initialDownloads);
@@ -326,6 +423,8 @@ async function testWrappedPresentation(page) {
             }
         }
         report.generatedAt = '2026-01-02T00:00:00.000Z';
+        report.completeness.chatsComplete = false;
+        report.completeness.unreadableChats = 1;
         status.reportGeneratedAt = report.generatedAt;
         status.reportId = status.jobId = 'wrapped-large-fixture';
         await page.locator('.userStatsButton').click();
@@ -335,6 +434,15 @@ async function testWrappedPresentation(page) {
         assert.equal(await popup.locator('.stats-character-row').count(), 24);
         await popup.getByRole('button', { name: 'Show more characters' }).click();
         assert.equal(await popup.locator('.stats-character-row').count(), 48);
+        await popup.getByRole('button', { name: 'Aikobots Wrapped' }).click();
+        await jump.selectOption(await jump.locator('option').last().getAttribute('value'));
+        await wrapped.locator('.wrapped-share-open').click();
+        const largePoster = wrapped.locator('.wrapped-share-preview img');
+        await largePoster.waitFor();
+        assert.ok((await largePoster.getAttribute('alt')).includes(totalWords));
+        assert.ok((await largePoster.getAttribute('alt')).includes('Chat statistics are incomplete.'));
+        await page.keyboard.press('Escape');
+        await wrapped.locator('.wrapped-return').click();
         await popup.locator('.popup-button-ok').click();
         await popup.waitFor({ state: 'detached' });
         await page.locator('dialog.popup').filter({ has: page.locator('.userStatsButton') }).locator('.popup-button-ok').click();
@@ -384,6 +492,12 @@ async function testWrappedLocalization(page) {
             assert.ok((await wrapped.locator('.wrapped-selection').textContent()).includes(expected.dates));
             assert.equal(await wrapped.locator('.wrapped-position').textContent(), locale['Slide ${0} of ${1}'].replace('${0}', '1').replace('${1}', '12'));
             await wrapped.getByLabel(locale['Go to slide']).selectOption('11');
+            await wrapped.locator('.wrapped-share-open').click();
+            const poster = wrapped.locator('.wrapped-share-preview img');
+            await poster.waitFor();
+            assert.ok((await poster.getAttribute('alt')).includes(expected.dates));
+            assert.ok((await poster.getAttribute('alt')).includes(locale['Collaborative words']));
+            await page.keyboard.press('Escape');
             assert.equal(await wrapped.locator('.wrapped-archetype .wrapped-value').first().textContent(), expected.share);
             const longControl = wrapped.getByRole('button', { name: locale['Return to dashboard'] });
             assert.equal(await longControl.evaluate(node => node.scrollWidth <= node.clientWidth), true);

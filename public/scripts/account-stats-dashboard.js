@@ -1,4 +1,4 @@
-import { characters, default_avatar, default_user_avatar, getThumbnailUrl } from '../script.js';
+import { characters, default_avatar, default_user_avatar, getThumbnailUrl, name1 } from '../script.js';
 import { t, translate } from './i18n.js';
 import { user_avatar } from './personas.js';
 import { deriveStatsMetrics, getStatsPortrait, indexStatsCharacters, selectStatsScope } from './account-stats-presentation.js';
@@ -107,12 +107,16 @@ export function createStatsDashboard(root, format) {
     let avatarIndex;
     let displayed = 0;
 
+    /** Resolves a report ID through the authorized, locally loaded card index. */
+    async function characterAvatar(id) {
+        avatarIndex ??= indexStatsCharacters(characters).catch(() => new Map());
+        return (await avatarIndex).get(id);
+    }
+
     /** Shares the authorized portrait lookup across dashboard rows and Wrapped slides. */
     function characterPortrait(id) {
         const image = portrait('avatar', null, default_avatar);
-        avatarIndex ??= indexStatsCharacters(characters).catch(() => new Map());
-        void avatarIndex.then(index => {
-            const avatar = index.get(id);
+        void characterAvatar(id).then(avatar => {
             if (avatar && image.isConnected) image.src = getThumbnailUrl('avatar', avatar);
         });
         return image;
@@ -274,6 +278,20 @@ export function createStatsDashboard(root, format) {
     return {
         characterPortrait,
         personaPortrait,
+        shareIdentity: {
+            persona: (name, image) => ({
+                name: name ? name1 : '',
+                src: image ? getStatsPortrait('persona', user_avatar, getThumbnailUrl, default_user_avatar).src : '',
+            }),
+            async character(id, name, image) {
+                const avatar = await characterAvatar(id);
+                const card = avatar && characters.find(entry => entry?.avatar === avatar);
+                return {
+                    name: name && card ? card.name : '',
+                    src: image && card ? getThumbnailUrl('avatar', avatar) : '',
+                };
+            },
+        },
         update(nextSnapshot, nextScope) {
             if (nextSnapshot === snapshot && nextScope === scope) return;
             const refresh = nextSnapshot !== snapshot || activeTab !== 2;

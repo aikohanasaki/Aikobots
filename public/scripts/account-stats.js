@@ -160,6 +160,7 @@ export async function openAccountStats() {
                     format,
                     characterPortrait: dashboard.characterPortrait,
                     personaPortrait: dashboard.personaPortrait,
+                    shareIdentity: dashboard.shareIdentity,
                     onReturn: returnToDashboard,
                     onExit: () => popup.completeAffirmative(),
                 });

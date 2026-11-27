@@ -1,6 +1,7 @@
 import { t, translate } from './i18n.js';
 import { selectStatsScope, statsRatio } from './account-stats-presentation.js';
 import { selectWrappedSlides } from './account-stats-wrapped-slides.js';
+import { createWrappedPoster } from './account-stats-wrapped-poster.js';
 
 const LAYOUTS = {
     'world-of-words': 'shelf',
@@ -44,7 +45,7 @@ function proportionalBar(proportion, className = 'wrapped-bar') {
 }
 
 /** Runs a manually navigated Wrapped presentation over a pinned snapshot. */
-export function createStatsWrapped(root, { format, characterPortrait, personaPortrait, onReturn, onExit }) {
+export function createStatsWrapped(root, { format, characterPortrait, personaPortrait, shareIdentity, onReturn, onExit }) {
     const stage = root.querySelector('.wrapped-stage');
     const deck = root.querySelector('.wrapped-slide');
     const heading = deck.querySelector('.wrapped-headline');
@@ -136,16 +137,21 @@ export function createStatsWrapped(root, { format, characterPortrait, personaPor
     }
 
     /** Curates character and milestone highlights from the slides that made this deck. */
-    function renderHighlights() {
+    function selectedHighlights() {
         const highlights = new Map();
         for (const slide of slides) {
             if (slide.awardIds?.length && !highlights.has(slide.featuredCharacterId)) {
-                highlights.set(slide.featuredCharacterId, slide.characterName);
+                highlights.set(slide.featuredCharacterId, slide);
             }
         }
         const milestones = slides.flatMap(slide => slide.milestones ?? []).slice(0, 2);
+        return { awards: [...highlights.values()].slice(0, 2), milestones };
+    }
+
+    function renderHighlights() {
+        const { awards, milestones } = selectedHighlights();
         const groups = [
-            [translate('Character highlights'), [...highlights.values()].slice(0, 2)],
+            [translate('Character highlights'), awards.map(slide => slide.characterName)],
             [translate('Milestones'), milestones.map(entry => t`${translate(entry.title)} · ${format.number(entry.threshold)}`)],
         ];
         const blocks = groups.filter(([, entries]) => entries.length).map(([label, entries]) => {
@@ -212,6 +218,34 @@ export function createStatsWrapped(root, { format, characterPortrait, personaPor
         }
     }
 
+    const poster = createWrappedPoster(root, async options => {
+        const closing = slides[current];
+        const primary = closing.archetypes?.[0];
+        const { awards, milestones } = selectedHighlights();
+        const rows = await Promise.all(awards.map(async slide => {
+            const identity = options.characterName || options.characterImage
+                ? await shareIdentity.character(slide.featuredCharacterId, options.characterName, options.characterImage)
+                : {};
+            return { label: translate('Character highlights'), title: translate(slide.title), icon: slide.icon, portraitType: 'characterImage', ...identity };
+        }));
+        for (const entry of milestones) {
+            rows.push({
+                label: translate('Milestones'), title: t`${translate(entry.title)} · ${format.number(entry.threshold)}`, icon: 'fa-star',
+                note: entry.family === 'lorebooks' ? translate('This collection is independent of the selected date range and chat scope.') : '',
+            });
+        }
+        if (options.personaName || options.personaImage) {
+            const identity = shareIdentity.persona(options.personaName, options.personaImage);
+            if (identity.name || identity.src) rows.push({ label: translate('Current persona'), icon: 'fa-feather', portraitType: 'personaImage', ...identity });
+        }
+        return {
+            caption: caption.textContent,
+            metrics: closing.items.map(([label, amount]) => [translate(label), format.number(amount)]),
+            archetype: primary && { label: translate('Your Storytelling Archetype'), title: translate(primary.title), icon: primary.icon },
+            rows, note: incomplete.hidden ? '' : incomplete.textContent,
+        };
+    });
+
     previous.addEventListener('click', () => show(current - 1));
     next.addEventListener('click', () => show(current + 1));
     root.querySelector('.wrapped-replay').addEventListener('click', () => show(0));
@@ -270,6 +304,7 @@ export function createStatsWrapped(root, { format, characterPortrait, personaPor
             show(0);
         },
         close() {
+            poster.close();
             root.hidden = true;
             animation?.cancel();
             swipe = null;

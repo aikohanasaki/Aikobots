@@ -1,4 +1,13 @@
 {
+    "Preview share image": "Pré-visualizar imagem para partilhar",
+    "Include in image": "Incluir na imagem",
+    "Current persona name": "Nome da persona atual",
+    "Current persona avatar": "Avatar da persona atual",
+    "Character names": "Nomes das personagens",
+    "Character portraits": "Retratos das personagens",
+    "Download PNG": "Transferir PNG",
+    "Could not create the PNG.": "Não foi possível criar o PNG.",
+    "Current persona": "Persona atual",
     "My Generation Jobs": "As minhas tarefas de geração",
     "Loading generation jobs…": "A carregar tarefas de geração…",
     "${0} h ${1} min ${2} s": "${0} h ${1} min ${2} s",

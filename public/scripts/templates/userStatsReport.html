@@ -115,8 +115,25 @@
                     <button type="button" class="menu_button wrapped-replay" data-i18n="Replay">Replay</button>
                     <button type="button" class="menu_button wrapped-return" data-i18n="Return to dashboard">Return to dashboard</button>
                     <button type="button" class="menu_button wrapped-export" data-i18n="Download statistics JSON">Download statistics JSON</button>
+                    <button type="button" class="menu_button wrapped-share-open" data-i18n="Preview share image">Preview share image</button>
                 </div>
             </div>
         </div>
+        <dialog class="wrapped-share" aria-labelledby="wrapped-share-title">
+            <h4 id="wrapped-share-title" data-i18n="Preview share image">Preview share image</h4>
+            <fieldset>
+                <legend data-i18n="Include in image">Include in image</legend>
+                <label><input type="checkbox" name="personaName"> <span data-i18n="Current persona name">Current persona name</span></label>
+                <label><input type="checkbox" name="personaImage"> <span data-i18n="Current persona avatar">Current persona avatar</span></label>
+                <label><input type="checkbox" name="characterName"> <span data-i18n="Character names">Character names</span></label>
+                <label><input type="checkbox" name="characterImage"> <span data-i18n="Character portraits">Character portraits</span></label>
+            </fieldset>
+            <div class="wrapped-share-preview"></div>
+            <p role="status" class="wrapped-share-error" hidden data-i18n="Could not create the PNG.">Could not create the PNG.</p>
+            <div class="wrapped-controls">
+                <button type="button" class="menu_button wrapped-share-save" disabled data-i18n="Download PNG">Download PNG</button>
+                <button type="button" class="menu_button wrapped-share-close" data-i18n="Close">Close</button>
+            </div>
+        </dialog>
     </section>
 </form>
