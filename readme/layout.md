@@ -1,5 +1,9 @@
 # Aikobots standalone CSS layout authoring manual
 
+Account Statistics exposes `.stats-dashboard`, `.stats-toolbar`, `.stats-tabs`, `.stats-card`, `.stats-avatar`, `.stats-character-row`, `.stats-character-details`, and `.stats-bar` for custom CSS. Override `--stats-accent` and `--stats-surface` on `.stats-dashboard` to adjust the bar color and card background. The defaults follow the active smart theme.
+
+Aikobots Wrapped exposes `.wrapped-container`, `.wrapped-slide`, `.wrapped-headline`, `.wrapped-value`, and `.wrapped-controls`. Target an individual slide with `.wrapped-slide[data-slide-id="world-of-words"]` or override `--wrapped-accent` and `--wrapped-surface` on `.wrapped-container`.
+
 The built-in Claude caching control is a native select (`#automatic_prompt_cache_mode`) with Server default, Automatic, and Off choices. Its cache-lifetime select is active only for Automatic; the existing smart-theme supported/unsupported colors style model eligibility.
 
 Memory Books prompt tables use `.stmb-sort-button` inside their column headers. Built-in SmartTheme styling inherits the header text color and preserves keyboard focus for these buttons.

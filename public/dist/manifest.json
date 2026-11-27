@@ -1,21 +1,39 @@
 {
   "formatVersion": 1,
   "initialRequestCount": 10,
-  "initialGzipBytes": 1733412,
+  "initialGzipBytes": 1738043,
   "builtinExtensionCount": 13,
   "stmbModuleCount": 39,
   "assets": [
     {
       "name": "app.css",
-      "bytes": 503331,
-      "gzipBytes": 93142,
-      "sha256": "3105048b4f9a07ed512aeb8ed52eba4915a80da6672d9201c81f05b0c10b13db"
+      "bytes": 507938,
+      "gzipBytes": 94053,
+      "sha256": "1896c44a5cc1862c73e5442ad756e3b396fd2b8a99b1337cd04dd32323075e7f"
     },
     {
       "name": "app.js",
-      "bytes": 1950855,
-      "gzipBytes": 528833,
-      "sha256": "f591d02942e10b8fe5d3218e4a015606986df1e6421b84e425cc6b6fb4245156"
+      "bytes": 1956247,
+      "gzipBytes": 530897,
+      "sha256": "68e4f15e4b3c2d80b88ea4298f769f7ff59a6e921b65c2f82610e84447fca30d"
+    },
+    {
+      "name": "chunks/account-stats-dashboard.js",
+      "bytes": 11472,
+      "gzipBytes": 4412,
+      "sha256": "6d9c63b13684c2aff124cf197c6c0b35e8b1fa59ebfa8a3d580d561369049379"
+    },
+    {
+      "name": "chunks/account-stats-presentation.js",
+      "bytes": 4419,
+      "gzipBytes": 1930,
+      "sha256": "47e27c284fe4849642ae244b308c2c05db6512fe4c0f56572297c4db12f20944"
+    },
+    {
+      "name": "chunks/account-stats-wrapped.js",
+      "bytes": 13485,
+      "gzipBytes": 4783,
+      "sha256": "c911a42577d5b63d46d08d372ff6d9046144d73150a77cec23347b5bb8f23a70"
     },
     {
       "name": "chunks/builtins.js",
@@ -31,15 +49,15 @@
     },
     {
       "name": "runtime.js",
-      "bytes": 3658,
-      "gzipBytes": 1811,
-      "sha256": "5c479b1f67afbe1f2049f962c31e20c740a4fc7b141569cd4299cd4772337399"
+      "bytes": 3764,
+      "gzipBytes": 1873,
+      "sha256": "0167506a26d9a3fd37102f75798d7eeacfe35266635324eab86652b26ac88789"
     },
     {
       "name": "stmb.js",
-      "bytes": 807108,
-      "gzipBytes": 204500,
-      "sha256": "b863d017ebdf19642debf1d048f7ea788c598934f4930b5d282896f15311336d"
+      "bytes": 812911,
+      "gzipBytes": 206094,
+      "sha256": "f2a675fb64e639c18260c71a09f1511b1750f27053d079fcb0c1804200953166"
     },
     {
       "name": "vendor.js",

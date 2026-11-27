@@ -156,10 +156,10 @@ test('connection profile summaries distinguish inherited model and temperature',
 test('normalization preserves a settings version newer than this build', () => {
     const settings = normalizeStmbSettings({
         moduleSettings: {},
-        migrationVersion: 8,
+        migrationVersion: STMB_SETTINGS_VERSION + 1,
     });
 
-    assert.equal(settings.migrationVersion, 8);
+    assert.equal(settings.migrationVersion, STMB_SETTINGS_VERSION + 1);
 });
 
 test('normalization migrates the legacy Memory Assistance checkbox without overriding explicit off', () => {

@@ -180,11 +180,11 @@ test('copy targets, prompt lore deduplication, lifecycle repair, and summary pro
 
 test('settings v8 migration defaults the Narrator drawer safely', () => {
     const defaults = createDefaultStmbSettings();
-    assert.equal(STMB_SETTINGS_VERSION, 8);
+    assert.ok(STMB_SETTINGS_VERSION >= 8);
     assert.equal(defaults.moduleSettings.narratorCastDrawerCollapsed, true);
     assert.equal(defaults.moduleSettings.narratorCastDrawerPosition, null);
     const migrated = normalizeStmbSettings({ migrationVersion: 7, moduleSettings: {} });
-    assert.equal(migrated.migrationVersion, 8);
+    assert.equal(migrated.migrationVersion, STMB_SETTINGS_VERSION);
     assert.equal(migrated.moduleSettings.narratorCastDrawerCollapsed, true);
     assert.equal(migrated.moduleSettings.narratorCastDrawerPosition, null);
 });

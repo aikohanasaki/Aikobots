@@ -7200,6 +7200,210 @@ grammarly-extension {
     max-width: 90dvw !important;
 }
 
+dialog.popup:has(.accountStatsForm) {
+    width: min(68rem, 90dvw);
+}
+
+.stats-main:not([hidden]), .wrapped-container:not([hidden]) {
+    display: grid;
+    gap: 0.65rem;
+}
+
+.wrapped-container {
+    --wrapped-accent: var(--SmartThemeQuoteColor);
+    --wrapped-surface: color-mix(in srgb, var(--SmartThemeBodyColor) 5%, transparent);
+    overflow-wrap: anywhere;
+}
+
+.wrapped-container :where(.wrapped-header, .wrapped-controls, .wrapped-finale:not([hidden]), .wrapped-progress) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.wrapped-header {
+    justify-content: space-between;
+}
+
+.wrapped-container :where(h3, h4, p) {
+    margin-block: 0.25rem;
+}
+
+.wrapped-slide {
+    padding: clamp(0.75rem, 4vw, 2.75rem);
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 0.65rem;
+    background-color: var(--wrapped-surface);
+}
+
+.wrapped-slide .wrapped-decoration {
+    color: var(--wrapped-accent);
+    font-size: 1.8em;
+}
+
+.wrapped-slide .wrapped-headline {
+    font-size: 1.75em;
+}
+
+.wrapped-featured:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    font-weight: bold;
+}
+
+.wrapped-featured .stats-avatar {
+    inline-size: 4rem;
+    block-size: 4rem;
+    flex: none;
+    border-radius: 50%;
+    object-fit: cover;
+}
+
+.wrapped-values {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 0.5rem 1.25rem;
+    margin-block: 1rem;
+}
+
+.wrapped-value {
+    margin-inline: 0;
+    font-size: 1.75em;
+    font-weight: bold;
+    font-variant-numeric: tabular-nums;
+}
+
+.wrapped-progress progress {
+    accent-color: var(--wrapped-accent);
+    max-inline-size: 100%;
+}
+
+.accountStatsForm :where(.stats-toolbar, .stats-tabs, .accountStatsDates:not([hidden])) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.8rem;
+}
+
+.accountStatsForm :where(select, input, .menu_button) {
+    max-inline-size: 100%;
+}
+
+.accountStatsForm .menu_button {
+    width: auto;
+    white-space: normal;
+}
+
+.stats-tabs [aria-selected="true"] {
+    border-color: var(--SmartThemeQuoteColor);
+    box-shadow: inset 0 -2px var(--SmartThemeQuoteColor);
+}
+
+.stats-dashboard {
+    --stats-accent: var(--SmartThemeQuoteColor);
+    --stats-surface: color-mix(in srgb, var(--SmartThemeBodyColor) 5%, transparent);
+    overflow-wrap: anywhere;
+}
+
+.stats-dashboard :where(.stats-section, .stats-character-row, .stats-card) {
+    border: 1px solid var(--SmartThemeBorderColor);
+    background: var(--stats-surface);
+    border-radius: 0.5rem;
+    padding: 0.65rem;
+    min-inline-size: 0;
+}
+
+.stats-dashboard :where(h4, p, dl) {
+    margin-block: 0.35rem 0.65rem;
+}
+
+.stats-dashboard :where(.stats-section > h4, .stats-character-name) {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.stats-dashboard :where(.stats-avatar) {
+    inline-size: 2rem;
+    block-size: 2rem;
+    flex: none;
+    border-radius: 50%;
+    object-fit: cover;
+}
+
+.stats-dashboard :where(.stats-metrics, .stats-writing, .stats-character-list) {
+    display: grid;
+    gap: 0.5rem;
+}
+
+.stats-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+}
+
+.stats-metrics dd {
+    margin-inline: 0;
+    font-variant-numeric: tabular-nums;
+    font-weight: bold;
+}
+
+.stats-headlines dd {
+    font-size: 1.5em;
+}
+
+.stats-headlines i {
+    color: var(--stats-accent);
+}
+
+.stats-writing {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+}
+
+.stats-writing > h4 {
+    grid-column: 1 / -1;
+}
+
+.stats-dashboard :where(.stats-section + .stats-section, .stats-character-details, .stats-breakdown, .stats-bar) {
+    margin-block-start: 0.65rem;
+}
+
+.stats-breakdown {
+    border-collapse: collapse;
+    inline-size: 100%;
+    table-layout: fixed;
+}
+
+.stats-breakdown :where(td, th) {
+    padding: 0.4em;
+    border-block-end: 1px solid var(--SmartThemeBorderColor);
+    text-align: start;
+}
+
+.stats-character-row > summary {
+    cursor: pointer;
+}
+
+.stats-character-row > summary > span {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-inline-end: 0.8rem;
+}
+
+.stats-bar {
+    block-size: 0.4rem;
+    border-radius: 1rem;
+    background: var(--SmartThemeBorderColor);
+    overflow: hidden;
+}
+
+.stats-bar > span {
+    display: block;
+    block-size: 100%;
+    inline-size: var(--stats-fill);
+    background-color: var(--stats-accent);
+}
+
 .wide_dialogue_popup {
     /* FIXME: Chrome 129 broke max-height for aspect-ratio sized elements */
     /* aspect-ratio: 1 / 1; */

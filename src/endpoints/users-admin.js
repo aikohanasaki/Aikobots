@@ -23,6 +23,7 @@ import { DEFAULT_USER, SETTINGS_FILE } from '../constants.js';
 import { parse as parseCharacterCard } from '../character-card-parser.js';
 import { assertSafeFileName, resolvePathUnderParent } from '../path-security.js';
 import { activeSessionStore } from '../active-session-store.js';
+import { clearAccountStats } from '../account-stats-store.js';
 
 export const router = express.Router();
 const UNKNOWN_LAST_OPENED = 'Unknown';
@@ -373,6 +374,7 @@ router.post('/delete', requireAdminMiddleware, async (request, response) => {
         }
 
         await withUserRecordLock(request.body.handle, async () => {
+            clearAccountStats(request.body.handle);
             await storage.removeItem(toKey(request.body.handle));
         });
 

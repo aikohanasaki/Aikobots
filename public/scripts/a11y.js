@@ -4,7 +4,7 @@
  */
 
 const buttonSelectors = [
-    '.menu_button',
+    '.menu_button:not([role="tab"])',
     '.right_menu_button',
     '.mes_button',
     '.drawer-icon',

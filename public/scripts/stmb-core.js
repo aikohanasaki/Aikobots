@@ -1,3 +1,4 @@
+import { createAikobotsUuid } from './chat-identities.js';
 import { cloneStloSettings } from './stlo-utils.js';
 import { normalizeCharacterMemoryBookLocks } from './stmb-character-memory-book-locks.js';
 import { normalizeMemoryAssistanceMode } from './stmb-clip-review-policy.js';
@@ -9,7 +10,7 @@ export const STMB_PARITY = Object.freeze({
     sourceCommit: '52520c76e1a1c9ad820d37c0960e4608467ff2f6',
 });
 
-export const STMB_SETTINGS_VERSION = 8;
+export const STMB_SETTINGS_VERSION = 9;
 export const STMB_METADATA_KEY = 'STMemoryBooks';
 export const STMB_MANAGED_FLAG = 'stmemorybooks';
 export const STMB_DEFAULT_PROFILE_NAME = 'Current SillyTavern Settings';
@@ -666,6 +667,7 @@ export function createDefaultStmbSettings() {
             selectedRegexOutgoing: [],
             selectedRegexIncoming: [],
             defaultArcPromptKey: 'arc_default',
+            consolidationProfileKey: '',
             arcOrderMode: 'auto',
             arcOrderValue: 100,
             arcReverseStart: 9999,
@@ -727,6 +729,7 @@ function sanitizeProfile(rawProfile) {
     const position = normalizeLorebookPosition(profile.position, fallback.position);
     const preset = typeof profile.preset === 'string' && profile.preset.trim() ? profile.preset.trim() : fallback.preset;
     const sanitized = {
+        profileKey: typeof profile.profileKey === 'string' ? profile.profileKey.trim() : '',
         name: typeof profile.name === 'string' && profile.name.trim() ? profile.name.trim() : fallback.name,
         isBuiltinCurrentST: Boolean(profile.isBuiltinCurrentST),
         preset,
@@ -864,6 +867,15 @@ export function validateAndFixStmbProfiles(settings = {}) {
     if (!Number.isFinite(Number(nextSettings.defaultProfile)) || nextSettings.defaultProfile < 0 || nextSettings.defaultProfile >= nextSettings.profiles.length) {
         nextSettings.defaultProfile = 0;
         fixes.push('Fixed invalid default profile index');
+    }
+
+    const profileKeys = new Set();
+    for (const profile of nextSettings.profiles) {
+        if (!profile.profileKey || profileKeys.has(profile.profileKey)) {
+            profile.profileKey = createAikobotsUuid();
+            fixes.push('Assigned a unique profile key');
+        }
+        profileKeys.add(profile.profileKey);
     }
 
     return {
@@ -1044,6 +1056,7 @@ export function normalizeStmbSettings(rawSettings, legacySettings = null) {
     moduleSettings.defaultArcPromptKey = typeof moduleSettings.defaultArcPromptKey === 'string' && moduleSettings.defaultArcPromptKey.trim()
         ? moduleSettings.defaultArcPromptKey.trim()
         : defaults.moduleSettings.defaultArcPromptKey;
+    moduleSettings.consolidationProfileKey = typeof moduleSettings.consolidationProfileKey === 'string' ? moduleSettings.consolidationProfileKey.trim() : '';
     const legacySummaryOrderMode = moduleSettings.summaryOrderMode ?? moduleSettings.arcOrderMode ?? defaults.moduleSettings.summaryOrderMode;
     const legacySummaryOrderValue = moduleSettings.summaryOrderValue ?? moduleSettings.arcOrderValue ?? defaults.moduleSettings.summaryOrderValue;
     const legacySummaryReverseStart = moduleSettings.summaryReverseStart ?? moduleSettings.arcReverseStart ?? defaults.moduleSettings.summaryReverseStart;
@@ -1122,9 +1135,39 @@ export function resolveAfterMemorySidePromptSetKey(chatState = {}, moduleSetting
     return String(defaultKey || '').trim();
 }
 
-export function getActiveStmbProfile(settings, profileIndex = null) {
+/** Resolve an explicit run selection, chat binding, or global profile default. */
+export function resolveStmbProfileIndex(settings, chatState = {}, profileIndex = null, { consolidation = false } = {}) {
+    const profiles = settings?.profiles || [];
+    const valid = value => Number.isInteger(value) && value >= 0 && value < profiles.length;
+    if (profileIndex !== null && profileIndex !== undefined && profileIndex !== '' && valid(Number(profileIndex))) return Number(profileIndex);
+    const keys = [];
+    if (consolidation) {
+        if (Object.hasOwn(chatState, 'consolidationProfileKey')) {
+            keys.push(chatState.consolidationProfileKey);
+            // An explicit empty override bypasses the global consolidation profile.
+            if (chatState.consolidationProfileKey) keys.push(settings?.moduleSettings?.consolidationProfileKey);
+        } else {
+            keys.push(settings?.moduleSettings?.consolidationProfileKey);
+        }
+    }
+    keys.push(chatState.memoryProfileKey);
+    for (const key of keys) {
+        if (!key) continue;
+        const index = profiles.findIndex(profile => profile.profileKey === key);
+        if (index >= 0) return index;
+    }
+    return valid(Number(settings?.defaultProfile)) ? Number(settings.defaultProfile) : 0;
+}
+
+/** Resolve a chat's consolidation prompt without erasing missing references. */
+export function resolveStmbConsolidationPromptKey(chatState, defaultKey, presets) {
+    const key = chatState?.consolidationPromptKey;
+    return presets.some(preset => preset.key === key && !preset.regenerationOnly && !preset.groupChatOnly) ? key : defaultKey;
+}
+
+export function getActiveStmbProfile(settings, profileIndex = null, chatState = {}, options = {}) {
     const normalized = normalizeStmbSettings(settings);
-    const index = profileIndex === null ? normalized.defaultProfile : Number(profileIndex);
+    const index = resolveStmbProfileIndex(normalized, chatState, profileIndex, options);
     return normalized.profiles[index] || normalized.profiles[normalized.defaultProfile] || createDefaultStmbProfile();
 }
 

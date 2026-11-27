@@ -52,7 +52,8 @@ function addStmbStateReferences(names, state) {
         .map(member => member?.lorebookName));
 }
 
-function addChatMetadataReferences(names, metadata) {
+/** Adds durable chat metadata references without examining chat or lorebook text. */
+export function addChatMetadataReferences(names, metadata) {
     if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return;
     addLorebookName(names, metadata.world_info);
     addStmbStateReferences(names, metadata.STMemoryBooks);
@@ -157,34 +158,40 @@ function addStmbConfigurationReferences(names, user) {
     }
 }
 
-/** Collects canonical lorebook names referenced by the current user's durable data. */
-export async function collectReferencedLorebookNames(user) {
-    const names = new Set();
-    await withSettingsPersonasLock(user.directories, async () => {
+/** Collects durable references. A supplied set lets a read-only scan add its own chat headers. */
+export async function collectReferencedLorebookNames(user, { chatReferences, onCharacter, onGroup } = {}) {
+    const names = chatReferences ?? new Set();
+    const readSettings = () => {
         const settingsPath = path.join(user.directories.root, SETTINGS_FILE);
         const settings = fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, 'utf8')) : {};
         addSettingsReferences(names, settings, readPersonasDocument(user.directories));
-    });
+    };
+    if (chatReferences) readSettings();
+    else await withSettingsPersonasLock(user.directories, readSettings);
 
     if (fs.existsSync(user.directories.characters)) {
         for (const entry of fs.readdirSync(user.directories.characters, { withFileTypes: true })) {
             if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== '.png') continue;
             const character = JSON.parse(readCharacterCard(fs.readFileSync(path.join(user.directories.characters, entry.name))));
+            onCharacter?.(entry.name, character?.data?.name || character?.name);
             addLorebookName(names, character?.data?.extensions?.world);
             addLorebookNames(names, character?.data?.extensions?.aikobots?.secure_lorebooks);
         }
     }
 
-    const chatFiles = [
-        ...listChatFiles(user.directories.chats, { recursive: true }),
-        ...listChatFiles(user.directories.groupChats),
-    ];
-    for (const filePath of chatFiles) addChatMetadataReferences(names, (await readChatHeader(filePath))?.chat_metadata);
+    if (!chatReferences) {
+        const chatFiles = [
+            ...listChatFiles(user.directories.chats, { recursive: true }),
+            ...listChatFiles(user.directories.groupChats),
+        ];
+        for (const filePath of chatFiles) addChatMetadataReferences(names, (await readChatHeader(filePath))?.chat_metadata);
+    }
 
     if (fs.existsSync(user.directories.groups)) {
         for (const entry of fs.readdirSync(user.directories.groups, { withFileTypes: true })) {
             if (!entry.isFile() || path.extname(entry.name).toLowerCase() !== '.json') continue;
             const group = JSON.parse(fs.readFileSync(path.join(user.directories.groups, entry.name), 'utf8'));
+            onGroup?.(group);
             addChatMetadataReferences(names, group?.chat_metadata);
             for (const metadata of Object.values(group?.past_metadata || {})) addChatMetadataReferences(names, metadata);
         }

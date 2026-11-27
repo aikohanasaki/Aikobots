@@ -63,6 +63,7 @@ import { ensureThumbnailCache } from './endpoints/thumbnails.js';
 import { router as usersPublicRouter } from './endpoints/users-public.js';
 import { logoutUser } from './endpoints/users-private.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
+import { startAccountStatsWorker, stopAccountStatsWorker } from './account-stats-worker.js';
 import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
@@ -308,6 +309,7 @@ async function preSetupTasks() {
     const exitProcess = async (drainGenerations = false) => {
         if (isExiting) return;
         isExiting = true;
+        await stopAccountStatsWorker();
         if (drainGenerations) {
             await drainGenerationTasks();
         }
@@ -404,6 +406,7 @@ async function postSetupTasks(result) {
 
     setupLogLevel();
     serverEvents.emit(EVENT_NAMES.SERVER_STARTED, { url: browserLaunchUrl });
+    startAccountStatsWorker();
 }
 
 /**

@@ -661,6 +661,37 @@ Every schema or identity migration must define:
 
 An identity-scan marker may record successful completion of a specific scan algorithm. It must be invalidated by future schema or identity changes and must not conceal interrupted or failed repair.
 
+## Account statistics
+
+Account Actions → Stats generates a versioned JSON report for all retained
+history or an inclusive date range. The report uses selected message text.
+Messages flagged as both user and system count as user messages. Individual
+and group scopes count independently, and group user messages are included in
+group totals without being attributed to individual characters.
+
+Each scope counts a saved UUID, selected text, and speaker combination once.
+Different saved versions count separately, and rows without identities count
+individually. Copies can still add active chats or active days. Dates with an
+offset are interpreted in the requested timezone. Dates stored without a
+timezone retain their recorded calendar day. Undated rows are counted only
+in all-time reports and are reported separately from read failures.
+
+The shared `DATA_ROOT/_account-stats/reports.sqlite` database holds a request
+and the latest successful JSON per account. Immediate transactions enforce
+the one-hour cooldown and a single leased worker across PM2. The worker runs
+its scan in a separate process with reduced CPU priority where supported. An
+abandoned lease can be reclaimed and its token cannot publish a stale result.
+A failed run preserves the latest successful JSON. Account reset and deletion
+remove the saved result and fence any in-flight publish.
+
+Each SQLite chat is read through one read-only snapshot. Legacy JSONL is
+streamed from disk, and SQLite takes precedence over same-name JSONL. The scan
+does not hold chat save locks or upgrade storage. The report combines separate
+reads across chats and settings, so it does not represent one simultaneous
+account snapshot. Unreadable records are flagged. Lorebook classification
+uses current account ownership and durable references, including presets.
+An incomplete reference scan withholds the bound and unbound counts.
+
 ## JSONL Migration
 
 JSONL migration is an explicit replacement operation.
@@ -1232,3 +1263,14 @@ Admin-only `POST /api/worldinfo/universe-directory` returns a JSON array of effe
 ### Queued clip utilities
 
 Topical Clip Auto-Accept and Compaction generation use the existing browser job queue, without a storage migration or durable job recovery. Ordinary Topical Clip drafts remain local to their editor. Compaction captures the stored entry UID and content hash before enqueueing; pending unsaved content may be used as generation input but never as the stored-entry baseline. Confirmed replacement submits that original expectedContentHash to the existing update-entry-by-uid endpoint, which compares it under the shared lorebook mutation lock. A content mismatch offers an explicit Overwrite anyway / Cancel confirmation. Only an affirmative overwrite retries without the content hash; the server still validates access and entry existence under the same shared lock. Missing entries and access failures never offer an overwrite or recreate an entry. Queue completion for Compaction means the draft is ready, not that replacement was saved. Protected lorebooks are excluded from these queued client utilities.
+
+
+### Memory Books chat defaults
+
+Memory Books profiles carry a stable `profileKey` in user settings (settings version 9). Existing profiles receive keys during normalization and the migrated settings are saved. Editing, renaming and exporting preserve identity; importing a duplicate key assigns the imported profile a new key. Chat bindings never store array indexes.
+
+`chat_metadata.STMemoryBooks` optionally contains `memoryProfileKey`, `consolidationPromptKey`, and `consolidationProfileKey`. An absent field inherits the user’s global default. An explicit empty `consolidationProfileKey` uses the chat’s effective Memory Books profile instead of the global consolidation override. The existing `sidePromptAfterMemorySetKey` keeps its inheritance and individually-enabled semantics, including separate solo/group defaults. Missing profile or prompt references remain stored and visibly fall back to the applicable defaults.
+
+These selections use the existing revision-checked metadata-only mutation, including its cross-worker transaction and operation receipts; they do not update message rows or swipe identities. Global settings retain the existing settings/personas transaction and shared filesystem lock. “Make global default” first acknowledges the settings save, then removes the originating chat’s override. These are separate storage transactions: if the second step fails or the chat changes, the override is retained and the partial result is shown. Other chats are never rewritten. There is no database schema migration.
+
+Generation dialogs retain per-run selections. Queued Memory Books and Side Prompt work captures its effective profile; later chat/default changes do not reselect that profile. Specialized consolidation prompts and independent clip/compaction profile settings retain their existing behavior.

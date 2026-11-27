@@ -12,7 +12,7 @@ import { chromium, firefox, webkit } from 'playwright';
 import { fingerprintLorebookEntry, verifySummarySourceFingerprints } from '../public/scripts/stmb-summary.js';
 import { normalizeStmbSettings } from '../public/scripts/stmb-core.js';
 import { resolveSystemChromiumPath } from '../scripts/browser-path.mjs';
-import { defaultOutputDirectory, hashDirectory } from '../scripts/frontend-build-lib.mjs';
+import { buildFrontend, defaultOutputDirectory, hashDirectory } from '../scripts/frontend-build-lib.mjs';
 import { testLayoutSizing } from './layout-sizing-smoke.mjs';
 import { testChatExtractor } from './chat-extractor-smoke.mjs';
 import { testStmbClipJobs } from './stmb-clip-jobs-smoke.mjs';
@@ -22,12 +22,148 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const serverStartAttempts = 3;
 const browserName = process.env.FRONTEND_SMOKE_BROWSER || 'chromium';
 const layoutsOnly = process.argv.includes('--layouts');
+const accountStatsOnly = process.argv.includes('--account-stats');
 const extensionsEnabled = process.env.FRONTEND_SMOKE_DISABLE_EXTENSIONS !== '1';
 const browserType = { chromium, firefox, webkit }[browserName];
 if (!browserType) {
     throw new Error(`Unsupported FRONTEND_SMOKE_BROWSER: ${browserName}`);
 }
 const browserPath = browserName === 'chromium' ? resolveSystemChromiumPath() : '';
+
+/** Exercises the real report job, dashboard navigation and existing JSON download. */
+async function testAccountStats(page, dataRoot) {
+    for (const [name, message, messages] of [['Synthetic Alpha', 'Short reply', 1], ['Synthetic Zeta', 'This reply contains more words', 100]]) {
+        const chatPath = path.join(dataRoot, 'default-user', 'chats', name);
+        await fs.mkdir(chatPath, { recursive: true });
+        await fs.writeFile(path.join(chatPath, 'dashboard.jsonl'), [
+            { chat_metadata: {} },
+            ...Array.from({ length: messages }, () => ({ mes: message, name, is_user: false, send_date: '2026-02-12T12:00:00Z' })),
+        ].map(record => JSON.stringify(record)).join('\n'));
+    }
+    const drawer = page.locator('#user-settings-button .drawer-toggle');
+    await drawer.click();
+    await page.locator('#account_button').click();
+    await page.locator('.userStatsButton').click();
+    const popup = page.locator('dialog.popup').filter({ has: page.locator('.accountStatsForm') });
+    await popup.locator('[name="rangePreset"]').selectOption('custom');
+    await popup.locator('[name="startDate"]').fill('2026-01-01');
+    await popup.locator('[name="endDate"]').fill('2026-11-26');
+    const accepted = page.waitForResponse(response => response.url().endsWith('/api/stats/report') && response.status() === 202);
+    await popup.getByRole('button', { name: 'Generate statistics report' }).click();
+    await accepted;
+    await popup.locator('.popup-button-ok').click();
+    await page.getByText('Statistics report is ready. Click to download JSON.').waitFor({ timeout: 20_000 });
+    await page.locator('.userStatsButton').click();
+    await popup.getByRole('link', { name: 'Download statistics JSON' }).waitFor();
+    try {
+        await popup.getByRole('tab', { name: 'Overview' }).waitFor({ timeout: 8000 });
+    } catch (error) {
+        throw new Error(`Dashboard did not open. ${await popup.locator('.accountStatsSaved').textContent()}`, { cause: error });
+    }
+    assert.equal(await popup.getByRole('button', { name: 'Generate statistics report' }).isDisabled(), true);
+    const report = await page.evaluate(async () => (await fetch('/api/stats/report/download')).json());
+    assert.equal(report.schemaVersion, 1);
+    assert.equal(report.range.startDate, '2026-01-01');
+    assert.equal(report.range.endDate, '2026-11-26');
+    assert.deepEqual(await popup.locator('.stats-headlines dd').allTextContents(),
+        ['words', 'messages', 'activeChats', 'activeDays'].map(key => String(report.totals.combined[key])));
+    const requests = [];
+    const wrappedActivity = [];
+    let watchingWrapped = false;
+    const observe = request => {
+        const { pathname, origin } = new URL(request.url());
+        if (pathname.startsWith('/api/stats/report')) requests.push(request.method());
+        // The surrounding app can flush a pending settings save while the popup is open.
+        const sameOrigin = origin === new URL(page.url()).origin;
+        const backgroundSettingsSave = sameOrigin && pathname === '/api/settings/save';
+        if (watchingWrapped && !backgroundSettingsSave && (['fetch', 'xhr'].includes(request.resourceType()) || !sameOrigin)) {
+            wrappedActivity.push(pathname);
+        }
+    };
+    page.on('request', observe);
+    try {
+        const overview = popup.getByRole('tab', { name: 'Overview' });
+        const characters = popup.getByRole('tab', { name: 'Characters' });
+        await overview.focus();
+        await overview.press('ArrowRight');
+        assert.equal(await characters.getAttribute('aria-selected'), 'true');
+        const names = popup.locator('.stats-character-name');
+        assert.deepEqual(await names.allTextContents(), ['Synthetic Zeta', 'Synthetic Alpha']);
+        assert.equal(await names.first().locator('img').getAttribute('src'), 'img/ai4.png');
+        await popup.locator('.stats-character-sort').selectOption('name');
+        assert.deepEqual(await names.allTextContents(), ['Synthetic Alpha', 'Synthetic Zeta']);
+        await popup.locator('.stats-character-row summary').first().click();
+        await popup.getByText('Total attributed messages', { exact: true }).waitFor();
+        await popup.locator('[name="scope"]').selectOption('group');
+        await popup.getByText('No character activity in this scope.').waitFor();
+        await popup.getByRole('tab', { name: 'Lorebooks' }).click();
+        await popup.getByText('Current lorebook collection', { exact: true }).waitFor();
+        const collection = await popup.locator('#stats-lorebooks').textContent();
+        await popup.locator('[name="scope"]').selectOption('individual');
+        assert.equal(await popup.locator('#stats-lorebooks').textContent(), collection);
+        const viewport = page.viewportSize();
+        await page.setViewportSize({ width: 390, height: 740 });
+        await overview.click();
+        assert.equal(await popup.locator('.stats-dashboard').evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        const customStyle = await page.addStyleTag({ content: '.stats-dashboard { --stats-surface: rgb(36, 54, 72); }' });
+        assert.equal(await popup.locator('.stats-headlines .stats-card').first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(36, 54, 72)');
+        await customStyle.evaluate(node => node.remove());
+        const entry = popup.getByRole('button', { name: 'Aikobots Wrapped' });
+        const wrapped = popup.locator('.wrapped-container');
+        const next = wrapped.getByRole('button', { name: 'Next' });
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        watchingWrapped = true;
+        await entry.click();
+        await wrapped.getByRole('heading', { name: 'A World of Words' }).waitFor();
+        assert.match(await wrapped.locator('.wrapped-selection').textContent(), /Individual chats/);
+        assert.deepEqual(await wrapped.locator('.wrapped-value').allTextContents(), [String(report.totals.individual.words), '0.01']);
+        assert.equal(await wrapped.getByRole('button', { name: 'Previous' }).isDisabled(), true);
+        assert.equal(await wrapped.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await next.click();
+        await wrapped.getByRole('heading', { name: 'The Leading Role' }).waitFor();
+        assert.match(await wrapped.locator('.wrapped-featured').textContent(), /Synthetic Zeta/);
+        assert.equal(await wrapped.locator('.wrapped-featured img').getAttribute('src'), 'img/ai4.png');
+        await page.keyboard.press('ArrowLeft');
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 3');
+        await next.click();
+        await next.click();
+        await wrapped.getByRole('heading', { name: 'Your Story Continues' }).waitFor();
+        assert.equal(await next.isDisabled(), true);
+        await wrapped.getByRole('button', { name: 'Replay' }).click();
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 3');
+        await next.click();
+        await next.click();
+        await wrapped.getByRole('button', { name: 'Return to dashboard' }).click();
+        assert.equal(await popup.locator('[name="scope"]').inputValue(), 'individual');
+        assert.equal(await overview.getAttribute('aria-selected'), 'true');
+        await popup.locator('[name="scope"]').selectOption('combined');
+        await entry.click();
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 4');
+        await next.click();
+        await next.click();
+        await wrapped.getByRole('heading', { name: 'More words in individual chats' }).waitFor();
+        assert.deepEqual(await wrapped.locator('.wrapped-value').allTextContents(), [String(report.totals.individual.words), '0']);
+        await next.click();
+        await wrapped.getByRole('button', { name: 'Return to dashboard' }).click();
+        await popup.locator('[name="scope"]').selectOption('group');
+        await entry.click();
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 2');
+        await next.click();
+        await wrapped.getByRole('heading', { name: 'Your Story Continues' }).waitFor();
+        assert.equal(await wrapped.locator('progress').getAttribute('max'), '2');
+        await wrapped.getByRole('button', { name: 'Exit Wrapped' }).click();
+        await popup.waitFor({ state: 'detached' });
+        watchingWrapped = false;
+        await page.emulateMedia({ reducedMotion: 'no-preference' });
+        await page.setViewportSize(viewport);
+        assert.deepEqual(requests, [], 'Dashboard and Wrapped controls should reuse the saved report.');
+        assert.deepEqual(wrappedActivity, [], 'Wrapped should not fetch statistics, infer, or contact external services.');
+    } finally {
+        page.off('request', observe);
+    }
+    await page.locator('dialog.popup').filter({ has: page.locator('.userStatsButton') }).locator('.popup-button-ok').click();
+    await drawer.click();
+}
 
 /** Exercises the shared parameters dialog and provider isolation using the production bundle. */
 async function testAdditionalParameters(page) {
@@ -828,6 +964,24 @@ async function testUniverseDirectory(page) {
     assert.equal(listing.audience, 'Explorers');
     assert.equal(json.includes('SYNTHETIC_SECURE_DIRECTORY_ENTRY'), false);
     assert.equal(await page.locator('#world_universe_export_html').count(), 0);
+
+    const exportedBook = await readDownload('#world_popup_export');
+    const imported = page.waitForResponse(response => response.url().endsWith('/api/worldinfo/import'));
+    await page.locator('#world_import_file').setInputFiles({
+        name: `${name}.json`, mimeType: 'application/json', buffer: Buffer.from(exportedBook),
+    });
+    const overwrite = page.locator('dialog.popup').filter({ hasText: 'Do you want to overwrite it?' });
+    await overwrite.locator('.popup-button-ok').click();
+    assert.equal((await imported).ok(), true, 'Re-importing the exported universe must succeed.');
+    await page.locator('.toast-message').filter({ hasText: `World Info "${name}" imported successfully!` }).waitFor();
+    await button.click();
+    assert.equal(await popup.locator('[name=nameOverride]').inputValue(), 'Synthetic Directory Title');
+    assert.equal(await popup.locator('[name=description]').inputValue(), listing.description);
+    await popup.locator('.popup-button-cancel').click();
+    await popup.waitFor({ state: 'detached' });
+    const afterImport = JSON.parse(await readDownload('#world_universe_export_json'));
+    assert.deepEqual(afterImport.find(item => item.name === listing.name), listing,
+        'Exporting and re-importing a universe must preserve its directory information.');
 }
 
 /** Checks that surviving image integrations can open their shared key manager. */
@@ -874,6 +1028,8 @@ const pageErrors = [];
 const browserDiagnostics = [];
 const fatalBrowserDiagnostics = [];
 try {
+    const accountStatsBuild = accountStatsOnly ? path.join(temporaryRoot, 'dist') : null;
+    if (accountStatsBuild) await buildFrontend(accountStatsBuild);
     const startedServer = await startServer(configPath, dataRoot);
     server = startedServer.child;
     getServerOutput = startedServer.output;
@@ -911,6 +1067,11 @@ try {
 
     browser = await browserType.launch({ ...(browserPath ? { executablePath: browserPath } : {}), headless: true });
     const page = await browser.newPage();
+    if (accountStatsBuild) {
+        await page.route(`${baseUrl}/dist/**`, route => route.fulfill({
+            path: path.join(accountStatsBuild, new URL(route.request().url()).pathname.slice('/dist/'.length)),
+        }));
+    }
     const applicationRequests = new Set();
 
     page.on('request', request => {
@@ -946,7 +1107,11 @@ try {
     await page.waitForFunction(() => Boolean(globalThis.SillyTavern?.getContext().SlashCommandParser.commands['stmb-highest']), null, { timeout: 30_000 });
 
     const requests = [...applicationRequests].sort();
-    if (process.argv.includes('--stmb-clips')) {
+    if (accountStatsOnly) {
+        assert.equal(requests.some(request => request.includes('/account-stats-')), false);
+        await testAccountStats(page, dataRoot);
+        assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
+    } else if (process.argv.includes('--stmb-clips')) {
         await testChatExtractor(page);
         await testStmbClipJobs(page);
         assert.deepEqual(pageErrors, [], 'Clip jobs produced browser errors.');
@@ -976,6 +1141,7 @@ try {
         assert.equal(await page.locator('#stmb-menu-item').count(), 1, 'STMB menu was not initialized.');
         assert.equal(await page.locator('#stmb-jobs-topbar-button[aria-controls="top_chat_stmb_jobs"]').count(), 1, 'STMB jobs UI was not initialized.');
         assert.equal(await page.locator('#aiko-layout-css[href="css/layouts/classic.css"]').count(), 1, 'Selected runtime layout link was not retained.');
+        await testAccountStats(page, dataRoot);
         await testAdditionalParameters(page);
         await testGoogleInteractionsSampling(page);
         await testDataMaidMultiSelect(page, fatalBrowserDiagnostics);

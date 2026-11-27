@@ -63,8 +63,8 @@ function normalizeIndex(parsed) {
 }
 
 /** Reads the private draft and publication index from persistent storage. */
-export function readRecommendedTemplateIndex() {
-    const indexPath = getIndexPath();
+export function readRecommendedTemplateIndex({ readonly = false } = {}) {
+    const indexPath = readonly ? path.join(globalThis.DATA_ROOT, ...STORE_DIRECTORY, INDEX_FILENAME) : getIndexPath();
     if (!fs.existsSync(indexPath)) {
         cachedIndex = normalizeIndex(null);
         cachedIndexSignature = 'missing';

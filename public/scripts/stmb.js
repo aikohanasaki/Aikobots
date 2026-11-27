@@ -3,7 +3,7 @@ import { captureStmbGroupPolicy, applyStmbGroupPolicy, filterStmbMemoryRole, get
 import { evaluateStmbAutoSummary } from './stmb-auto-summary-policy.js';
 import { MEMORY_REMINDER_DEFAULTS, normalizeReminderInterval, createMemoryReminderController } from './stmb-memory-reminders.js';
 import { getStmbOperations, resolveStmbOperation, prepareStmbOperation, cancelUnstartedStmbOperation, getStmbRecoveryErrorMessage, resolveStmbConsolidationRecovery } from './stmb-api.js';
-import { CHAT_SAVE_RESULT, saveMetadata } from '../script.js';
+import { CHAT_SAVE_RESULT, saveMetadata, saveSettings } from '../script.js';
 import {
     applyChunkedChatPayload,
     chat,
@@ -76,6 +76,8 @@ import {
     STMB_METADATA_KEY,
     compileScene,
     getActiveStmbProfile,
+    resolveStmbProfileIndex,
+    resolveStmbConsolidationPromptKey,
     getSceneMessageVisibilityStats,
     getStmbGroupParticipantConfirmationPolicy,
     getStmbProviderTruncationCode,
@@ -2073,7 +2075,7 @@ function getEffectivePromptText(profile, target = '') {
 }
 
 function buildEffectiveMemoryProfile(profile, policy = captureStmbGroupPolicy(getModuleSettings(), buildStmbSceneContext())) {
-    const effectiveProfile = structuredClone(profile || getActiveStmbProfile(stmbSettings));
+    const effectiveProfile = structuredClone(profile || getChatMemoryProfile(stmbSettings));
     applyStmbGroupPolicy(effectiveProfile, null, policy);
     const effectivePrompt = getEffectivePromptText(effectiveProfile);
     if (typeof effectivePrompt === 'string' && effectivePrompt.trim()) {
@@ -2832,7 +2834,7 @@ function buildSettingsPopupHtml(sceneData, currentUiConnection, regexOptions, si
     const settings = stmbSettings;
     const moduleSettings = getModuleSettings();
     const selectedProfileIndex = Number.isFinite(Number(settings.defaultProfile)) ? Number(settings.defaultProfile) : 0;
-    const selectedProfile = getActiveStmbProfile(settings, selectedProfileIndex);
+    const selectedProfile = getChatMemoryProfile(settings, selectedProfileIndex);
     const connectionSummary = getSettingsProfileConnectionSummary(selectedProfile, currentUiConnection);
     const currentTitleFormat = String(settings.titleFormat || STMB_DEFAULT_TITLE_FORMAT);
     const titleFormats = Array.isArray(STMB_DEFAULT_TITLE_FORMATS) ? STMB_DEFAULT_TITLE_FORMATS : [];
@@ -3057,6 +3059,7 @@ function buildSettingsPopupHtml(sceneData, currentUiConnection, regexOptions, si
 
             </section>
 
+            ${buildChatDefaultsControlsHtml()}
             <h3 class="stmb-section-title" data-i18n="🧠 Memory Profiles">🧠 Memory Profiles</h3>
             <div class="world_entry_form_control">
                 <label for="stmb-settings-title-format-select" title="Use [0], [00], [000] for plain auto-numbering; use [[0]], [[00]], [[000]] to keep square brackets. Available: {{title}}, {{scene}}, {{char}}, {{groupname}}, {{present}}, {{user}}, {{messages}}, {{profile}}, {{date}}, {{time}}." data-i18n="[title]STMemoryBooks_TitleFormatTooltip;Memory Title Format">Memory Title Format</label>
@@ -3179,6 +3182,7 @@ async function refreshOpenSettingsPopupSceneState() {
         return;
     }
 
+    refreshChatDefaultsControls(dialog);
     const sceneData = await getSettingsPopupSceneData();
     const sceneSection = dialog.querySelector('#stmb-settings-scene-section');
     const memoryStatus = dialog.querySelector('#stmb-settings-memory-status');
@@ -3220,6 +3224,7 @@ function refreshSettingsPopupCharacterLocks(dialog) {
 }
 
 function updateSettingsPopupDynamicState(dialog, currentUiConnection) {
+    refreshChatDefaultsControls(dialog);
     if (!dialog) {
         return;
     }
@@ -3230,7 +3235,7 @@ function updateSettingsPopupDynamicState(dialog, currentUiConnection) {
     const titleFormatSelect = dialog.querySelector('#stmb-settings-title-format-select');
     const customTitleInput = dialog.querySelector('#stmb-settings-custom-title-format');
     const profileSelect = dialog.querySelector('#stmb-settings-profile-select');
-    const selectedProfile = getActiveStmbProfile(stmbSettings, Number(profileSelect?.value ?? stmbSettings.defaultProfile ?? 0));
+    const selectedProfile = getChatMemoryProfile(stmbSettings, Number(profileSelect?.value ?? stmbSettings.defaultProfile ?? 0));
     const automaticInfo = dialog.querySelector('#stmb-settings-automatic-info');
     const regexSection = dialog.querySelector('#stmb-settings-regex-section');
     const currentDefaultProfile = Number(stmbSettings.defaultProfile ?? 0);
@@ -3537,6 +3542,125 @@ function getArcPromptDisplayName(key) {
 
 function getArcPromptText(key) {
     return getCachedArcPromptText(key, stmbSettings);
+}
+
+/** Resolve the current chat at the point a new operation is prepared. */
+function getChatMemoryProfile(settings, profileIndex = null, consolidation = false) {
+    return getActiveStmbProfile(settings, profileIndex, getPersistedStmbState(), { consolidation });
+}
+
+/** General defaults never replace specialized group or regeneration prompts. */
+function getChatConsolidationPromptKey() {
+    return resolveStmbConsolidationPromptKey(getPersistedStmbState(), getDefaultArcPromptKey(), listArcPromptPresets());
+}
+
+/** Describe the three new selectors using the existing profile and preset registries. */
+function getChatDefaultControls() {
+    const profiles = stmbSettings.profiles.map(profile => ({ key: profile.profileKey, name: getProfileDisplayName(profile) }));
+    return [
+        { key: 'memoryProfileKey', label: translate('Memory Books profile for this chat'), globalKey: stmbSettings.profiles[stmbSettings.defaultProfile]?.profileKey, choices: profiles, effective: getChatMemoryProfile(stmbSettings).profileKey },
+        { key: 'consolidationPromptKey', label: translate('Consolidation prompt for this chat'), globalKey: getDefaultArcPromptKey(), choices: listArcPromptPresets().filter(preset => !preset.regenerationOnly && !preset.groupChatOnly).map(preset => ({ key: preset.key, name: preset.displayName })), effective: getChatConsolidationPromptKey() },
+        { key: 'consolidationProfileKey', label: translate('Consolidation profile for this chat'), globalKey: getModuleSettings().consolidationProfileKey || '', choices: [{ key: '', name: translate('Use Memory Books profile') }, ...profiles], effective: getChatMemoryProfile(stmbSettings, null, true).profileKey },
+    ];
+}
+
+/** Render inheritance separately from an explicit chat choice. */
+function buildChatDefaultsControlsHtml() {
+    const state = getPersistedStmbState();
+    const available = Boolean(buildStmbSceneContext().chatRef);
+    return `<div id="stmb-chat-defaults">${getChatDefaultControls().map(control => {
+        const inherited = !Object.hasOwn(state, control.key);
+        const selected = inherited ? control.globalKey : state[control.key];
+        const missing = !control.choices.some(choice => choice.key === selected);
+        const effective = control.choices.find(choice => choice.key === control.effective)?.name || '';
+        const globalName = control.choices.find(choice => choice.key === control.globalKey)?.name || translate('Missing selection; using fallback');
+        const option = (key, name, isSelected) => `<option value="${escapeHtml(key)}" ${isSelected ? 'selected' : ''}>${escapeHtml(name)}</option>`;
+        return `<div class="world_entry_form_control">
+            <label for="stmb-chat-${control.key}">${escapeHtml(control.label)}</label>
+            <select id="stmb-chat-${control.key}" data-stmb-chat-setting="${control.key}" class="text_pole" ${available ? '' : 'disabled'}>
+                ${option('inherit', `${translate('Use global default')}: ${globalName}`, inherited)}
+                ${!inherited && missing ? option(`value:${selected}`, translate('Missing selection; using fallback'), true) : ''}
+                ${control.choices.map(choice => option(`value:${choice.key}`, choice.name, !inherited && choice.key === selected)).join('')}
+            </select>
+            <button type="button" class="menu_button" data-stmb-promote="${control.key}" ${!available || inherited || missing ? 'disabled' : ''}>${escapeHtml(translate('Make global default'))}</button>
+            <small role="status">${escapeHtml(translate('Effective selection'))}: ${escapeHtml(effective)}${missing ? ` — ${escapeHtml(translate('Missing selection; using fallback'))}` : ''}</small>
+        </div>`;
+    }).join('')}</div>`;
+}
+
+function refreshChatDefaultsControls(dialog) {
+    const controls = dialog?.querySelector('#stmb-chat-defaults');
+    if (controls) controls.outerHTML = DOMPurify.sanitize(buildChatDefaultsControlsHtml());
+}
+
+/** Persist only metadata, rolling back this field if its save is rejected. */
+async function persistChatDefault(key, value, origin = buildStmbSceneContext()) {
+    if (!origin.chatRef || !isSceneContextCurrent(origin)) throw new Error('Chat changed');
+    const state = getPersistedStmbState();
+    const hadValue = Object.hasOwn(state, key);
+    const previous = state[key];
+    if (value === undefined) delete state[key];
+    else state[key] = value;
+    try {
+        if (await saveMetadata() !== CHAT_SAVE_RESULT.SAVED) throw new Error('Metadata save failed');
+    } catch (error) {
+        if (state[key] === value) {
+            if (hadValue) state[key] = previous;
+            else delete state[key];
+        }
+        throw error;
+    }
+}
+
+/** Promote in two acknowledged steps; a failed second step keeps the chat pinned. */
+async function promoteChatDefault(key, value, origin) {
+    const moduleSettings = getModuleSettings();
+    const globalField = key === 'sidePromptAfterMemorySetKey'
+        ? (origin.isGroupChat && moduleSettings.useSeparateGroupSidePrompts !== false ? 'defaultGroupSidePromptSetKey' : 'defaultSoloSidePromptSetKey')
+        : key === 'consolidationPromptKey' ? 'defaultArcPromptKey' : 'consolidationProfileKey';
+    const target = key === 'memoryProfileKey' ? stmbSettings : moduleSettings;
+    const field = key === 'memoryProfileKey' ? 'defaultProfile' : globalField;
+    const nextValue = key === 'memoryProfileKey' ? stmbSettings.profiles.findIndex(profile => profile.profileKey === value) : value;
+    const previous = target[field];
+    target[field] = nextValue;
+    if (await saveSettings() !== true) {
+        if (target[field] === nextValue) target[field] = previous;
+        throw new Error('Settings save failed');
+    }
+    try {
+        if (!isSceneContextCurrent(origin) || getPersistedStmbState()[key] !== value) throw new Error('Chat selection changed');
+        await persistChatDefault(key, undefined, origin);
+    } catch {
+        toastr.warning(translate('Global default saved; the chat override could not be cleared.'), 'STMB');
+    }
+}
+
+/** Handle settings controls without letting a delayed operation target another chat. */
+async function changeChatDefaultControl(control, promote) {
+    const key = promote ? control.dataset.stmbPromote : control.dataset.stmbChatSetting;
+    const origin = buildStmbSceneContext();
+    const state = getPersistedStmbState();
+    const value = promote ? state[key] : control.value === 'inherit' ? undefined : control.value.slice(6);
+    control.disabled = true;
+    try {
+        if (!origin.chatRef) throw new Error('No chat');
+        const choices = key === 'sidePromptAfterMemorySetKey'
+            ? [{ key: '' }, ...await listSets()]
+            : getChatDefaultControls().find(item => item.key === key)?.choices || [];
+        if (!isSceneContextCurrent(origin)) throw new Error('Chat changed');
+        if (value !== undefined && !choices.some(choice => choice.key === value)) throw new Error('Missing selection');
+        if (promote) {
+            if (value === undefined) return;
+            await promoteChatDefault(key, value, origin);
+        } else {
+            await persistChatDefault(key, value, origin);
+        }
+    } catch {
+        toastr.error(translate('Chat setting could not be saved.'), 'STMB');
+    } finally {
+        control.disabled = false;
+        refreshChatDefaultsControls(activeSettingsPopupDialog);
+    }
 }
 
 function getDefaultArcPromptKey() {
@@ -4450,8 +4574,9 @@ function buildAfterMemorySetModeHtml(sets = []) {
         <div class="world_entry_form_control">
             <label for="stmb-sp-after-memory-set-mode">
                 <h4 data-i18n="After-memory side prompt mode for this chat">After-memory side prompt mode for this chat</h4>
-                <select id="stmb-sp-after-memory-set-mode" class="text_pole">${options}</select>
+                <select id="stmb-sp-after-memory-set-mode" class="text_pole" ${buildStmbSceneContext().chatRef ? '' : 'disabled'}>${options}</select>
             </label>
+            <button type="button" class="menu_button" data-stmb-promote="sidePromptAfterMemorySetKey" ${!buildStmbSceneContext().chatRef || !hasOverride || (selectedKey && !hasSelected) ? 'disabled' : ''}>${escapeHtml(translate('Make global default'))}</button>
             <small class="opacity70p" data-i18n="A per-chat selection overrides the default configured in General Settings.">A per-chat selection overrides the default configured in General Settings.</small>
         </div>
     `;
@@ -5410,6 +5535,13 @@ async function showSidePromptManagerPopup({ onChange = null } = {}) {
 
     popup.dlg?.addEventListener('click', async event => {
         const target = event.target;
+        const promote = target.closest?.('[data-stmb-promote]');
+        if (promote) {
+            await changeChatDefaultControl(promote, true);
+            await refreshSidePromptSetControls(popup.dlg);
+            await notifyChange();
+            return;
+        }
         if (!(target instanceof HTMLElement)) {
             return;
         }
@@ -5659,14 +5791,12 @@ async function showSidePromptManagerPopup({ onChange = null } = {}) {
         }
         if (target.id === 'stmb-sp-after-memory-set-mode') {
             const value = String(target.value || '');
-            if (value === 'inherit') {
-                setChatAfterMemorySetKey('', { inherit: true });
-            } else if (value === 'individual') {
-                setChatAfterMemorySetKey('');
-            } else if (value.startsWith('set:')) {
-                setChatAfterMemorySetKey(value.slice(4));
+            try {
+                await persistChatDefault('sidePromptAfterMemorySetKey', value === 'inherit' ? undefined : value === 'individual' ? '' : value.slice(4));
+            } catch {
+                toastr.error(translate('Chat setting could not be saved.'), 'STMB');
             }
-            toastr.success(translate('After-memory side prompt mode saved for this chat.'), 'STMB');
+            await refreshSidePromptSetControls(popup.dlg);
             await notifyChange();
         }
     });
@@ -5678,7 +5808,13 @@ async function showSidePromptManagerPopup({ onChange = null } = {}) {
     } catch {
         // noop
     }
-    await popup.show();
+    const refreshChat = () => { void refreshSidePromptSetControls(popup.dlg); };
+    eventSource.on(event_types.CHAT_CHANGED, refreshChat);
+    try {
+        await popup.show();
+    } finally {
+        eventSource.removeListener(event_types.CHAT_CHANGED, refreshChat);
+    }
 }
 
 function getUniqueProfileName(name, ignoreIndex = null) {
@@ -5955,7 +6091,7 @@ async function openProfileEditor(profileIndex = null) {
             connection: { api: 'connection_profile' },
             temperatureOverride: null,
         }
-        : structuredClone(stmbSettings.profiles[profileIndex] || getActiveStmbProfile(stmbSettings));
+        : structuredClone(stmbSettings.profiles[profileIndex] || getChatMemoryProfile(stmbSettings));
     const popup = new Popup(DOMPurify.sanitize(buildProfileEditorHtml(baseProfile, { mode: isNew ? 'new' : 'edit' })), POPUP_TYPE.TEXT, '', {
         okButton: isNew ? translate('Create') : translate('Save'),
         cancelButton: translate('Cancel'),
@@ -6774,6 +6910,10 @@ async function showMainEntryPopup(view = 'main', options = {}) {
             persistSettings();
             return;
         }
+        if (target.matches('[data-stmb-chat-setting]')) {
+            await changeChatDefaultControl(target, false);
+            return;
+        }
         if (target.matches('#stmb-settings-profile-select')) {
             updateSettingsPopupDynamicState(popup.dlg, currentUiConnection);
             return;
@@ -6800,6 +6940,12 @@ async function showMainEntryPopup(view = 'main', options = {}) {
 
     popup.dlg?.addEventListener('click', async event => {
         const target = event.target;
+        const promote = target.closest?.('[data-stmb-promote]');
+        if (promote) {
+            await changeChatDefaultControl(promote, true);
+            refreshSettingsPopupProfileSection(popup.dlg, currentUiConnection);
+            return;
+        }
         if (!(target instanceof HTMLElement)) {
             return;
         }
@@ -7045,7 +7191,7 @@ async function getAvailableMemoryCount(lorebookName) {
  * Saves the Advanced-run model and temperature choices without copying secrets.
  */
 function saveAdvancedProfile(baseProfile, popupResult) {
-    const sourceProfile = baseProfile || getActiveStmbProfile(stmbSettings);
+    const sourceProfile = baseProfile || getChatMemoryProfile(stmbSettings);
     const nextProfile = {
         ...structuredClone(sourceProfile),
         name: getUniqueProfileName(popupResult.newProfileName),
@@ -7074,7 +7220,7 @@ async function estimateAdvancedMemoryTokens(compiledScene, lorebookName, options
     const memoryCount = normalizeMemoryContextCount(options?.memoryCount);
     const sourceProfile = options?.profile && typeof options.profile === 'object'
         ? options.profile
-        : getActiveStmbProfile(stmbSettings, profileIndex);
+        : getChatMemoryProfile(stmbSettings, profileIndex);
     const effectiveProfile = structuredClone(sourceProfile);
 
     if (promptText) {
@@ -7107,7 +7253,7 @@ async function showAndGetMemorySettings(compiledScene, range, lorebookName, sele
     await firstRunInitSummaryPromptPresets(stmbSettings);
     const tokenThreshold = getModuleSettings().tokenWarningThreshold ?? 30000;
     const defaultMemoryCount = normalizeMemoryContextCount(getModuleSettings().defaultMemoryCount);
-    const defaultProfileIndex = selectedProfileIndex ?? stmbSettings.defaultProfile ?? 0;
+    const defaultProfileIndex = resolveStmbProfileIndex(stmbSettings, getPersistedStmbState(), selectedProfileIndex);
     const estimatedTokens = await estimateAdvancedMemoryTokens(compiledScene, lorebookName, {
         profileIndex: defaultProfileIndex,
         memoryCount: defaultMemoryCount,
@@ -7117,7 +7263,7 @@ async function showAndGetMemorySettings(compiledScene, range, lorebookName, sele
     const currentUiConnection = await getCurrentUiConnectionInfo();
 
     if (!shouldShowConfirmation) {
-        const profile = getActiveStmbProfile(stmbSettings, selectedProfileIndex ?? null);
+        const profile = getChatMemoryProfile(stmbSettings, selectedProfileIndex ?? null);
         if (!validateConnectionProfilePreflight(profile)) {
             return null;
         }
@@ -7155,7 +7301,7 @@ async function showAndGetMemorySettings(compiledScene, range, lorebookName, sele
     }
 
     if (confirmation.action === 'confirm') {
-        const profile = getActiveStmbProfile(stmbSettings, confirmation.profileIndex);
+        const profile = getChatMemoryProfile(stmbSettings, confirmation.profileIndex);
         if (!validateConnectionProfilePreflight(profile)) {
             return null;
         }
@@ -7166,7 +7312,7 @@ async function showAndGetMemorySettings(compiledScene, range, lorebookName, sele
         };
     }
 
-    const selectedProfile = getActiveStmbProfile(stmbSettings, confirmation.profileIndex);
+    const selectedProfile = getChatMemoryProfile(stmbSettings, confirmation.profileIndex);
     const advanced = await showAdvancedOptionsPopup({
         ...sceneData,
         profiles: popupProfiles,
@@ -7192,7 +7338,7 @@ async function showAndGetMemorySettings(compiledScene, range, lorebookName, sele
         return null;
     }
 
-    const advancedSelectedProfile = getActiveStmbProfile(stmbSettings, advanced.profileIndex);
+    const advancedSelectedProfile = getChatMemoryProfile(stmbSettings, advanced.profileIndex);
     if (advanced.action === 'save_profile') {
         if (!advanced.newProfileName) {
             throw new Error('Please enter a profile name');
@@ -7412,6 +7558,7 @@ async function resolveCurrentChatAdditionalContextEntries(options = {}) {
 
 export function loadStmbSettings(settings) {
     stmbSettings = normalizeStmbSettings(settings?.stmb_settings, settings?.extension_settings?.STMemoryBooks);
+    if (JSON.stringify(settings?.stmb_settings?.profiles) !== JSON.stringify(stmbSettings.profiles)) saveSettingsDebounced();
 }
 
 export function getStmbSettings() {
@@ -9067,7 +9214,7 @@ async function runSequentialSummaryAnalysis(sourceEntries, options = {}, profile
     } = options;
     const presetKey = typeof requestedPresetKey === 'string' && requestedPresetKey.trim()
         ? requestedPresetKey.trim()
-        : getDefaultArcPromptKey();
+        : getChatConsolidationPromptKey();
     const regenerationOnly = presetKey === CONSOLIDATION_REGENERATION_PRESET_KEY;
 
     const briefs = buildBriefsFromEntries(sourceEntries, translate);
@@ -9872,7 +10019,7 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
         lorebooks: selectableLorebooks,
         selectedLorebookName: lorebookName,
         presets: listSummaryConsolidationPresets(),
-        defaultPresetKey: getDefaultArcPromptKey(),
+        defaultPresetKey: getChatConsolidationPromptKey(),
         requiredMin: normalizeSummaryMinChildren(
             getModuleSettings().summaryTierMinimums?.[normalizedTargetTier],
             getDefaultSummaryMinChildren(normalizedTargetTier),
@@ -10131,7 +10278,7 @@ async function runMemoryJob(job, context) {
     const range = job?.range || payload.range || null;
     const lorebookName = String(job?.lorebookName || payload.lorebookName || '').trim();
     const requestSettings = buildMemoryRequestSettings(payload.summaryCount);
-    const profile = buildEffectiveMemoryProfile(payload.profile || getActiveStmbProfile(stmbSettings, job?.profileIndex ?? null), payload.groupPolicy || payload.compiledScene?.metadata?.groupPolicy || {});
+    const profile = buildEffectiveMemoryProfile(payload.profile || getChatMemoryProfile(stmbSettings, job?.profileIndex ?? null), payload.groupPolicy || payload.compiledScene?.metadata?.groupPolicy || {});
     const jobContextSettingKey = Object.hasOwn(payload, 'contextSettingKey')
         ? payload.contextSettingKey
         : STMB_CONTEXT_NONE_KEY;
@@ -10714,10 +10861,10 @@ export async function createSummaryForTier(targetTier, options = {}) {
         );
     }
 
-    const profile = getActiveStmbProfile(stmbSettings, options.profileIndex ?? null);
+    const profile = getChatMemoryProfile(stmbSettings, options.profileIndex ?? null, true);
     const presetKey = typeof options.presetKey === 'string' && options.presetKey.trim()
         ? options.presetKey.trim()
-        : getDefaultArcPromptKey();
+        : getChatConsolidationPromptKey();
     const promptText = typeof options.promptText === 'string' && options.promptText.trim()
         ? options.promptText
         : getRequiredArcPromptText(presetKey);
@@ -10903,7 +11050,7 @@ async function runSummaryConsolidationNow(payload = {}, signal = null, onRateLim
     const existingSummaries = filterStmbMemoryRole(identifyManagedSummaryEntries(lorebookData.entries, normalizedTargetTier),
         getStmbMemoryRole(realSourceEntries[0]), hasStmbSharedRoles(Object.values(lorebookData.entries)), realSourceEntries[0]?.characterFilter?.names || []);
     const previousSummary = existingSummaries.at(-1) || null;
-    const profile = payload.profile || getActiveStmbProfile(stmbSettings, payload.profileIndex ?? null);
+    const profile = payload.profile || getChatMemoryProfile(stmbSettings, payload.profileIndex ?? null, true);
     const chosenSummaryEntrySettings = normalizeLorebookEntrySettings(
         payload.summaryEntrySettings || getModuleSettings().summaryEntrySettings || {},
         getModuleSettings().summaryEntrySettings || {},
@@ -10919,7 +11066,7 @@ async function runSummaryConsolidationNow(payload = {}, signal = null, onRateLim
     try {
         const buildAnalysisOptions = (lockedSummaries = []) => ({
             debugLorebookName: lorebookName,
-            presetKey: typeof payload.presetKey === 'string' && payload.presetKey.trim() ? payload.presetKey.trim() : getDefaultArcPromptKey(),
+            presetKey: typeof payload.presetKey === 'string' && payload.presetKey.trim() ? payload.presetKey.trim() : getChatConsolidationPromptKey(),
             promptText: typeof payload.promptText === 'string' && payload.promptText.trim() ? payload.promptText : null,
             maxItemsPerPass: Math.max(1, Math.trunc(Number(payload.maxItemsPerPass) || 15)),
             maxPasses: Math.max(1, Math.trunc(Number(payload.maxPasses) || 10)),
@@ -11302,7 +11449,7 @@ async function memoryAssistanceCommand(_, rangeText) {
             return '';
         }
 
-        const profile = buildEffectiveMemoryProfile(getActiveStmbProfile(stmbSettings, stmbSettings.defaultProfile ?? null));
+        const profile = buildEffectiveMemoryProfile(getChatMemoryProfile(stmbSettings));
         if (!validateConnectionProfilePreflight(profile)) return '';
         const compiledScene = (await captureStmbSceneRange(range, {
             skipSystemMessages: !moduleSettings.unhideBeforeMemory,
@@ -11389,7 +11536,7 @@ async function stmbCatchupCommand(namedArgs = {}) {
         }
 
         const lorebookName = await ensureLorebookName();
-        const profile = getActiveStmbProfile(stmbSettings, stmbSettings.defaultProfile ?? null);
+        const profile = getChatMemoryProfile(stmbSettings);
         if (!validateConnectionProfilePreflight(profile)) {
             return '';
         }
@@ -12033,7 +12180,7 @@ async function buildConsolidationRegenerationDraft(lorebookData, eligibility, ta
         requiredMin: 1,
         tokenTarget: Number.MAX_SAFE_INTEGER,
         targetTier: eligibility.tier,
-    }, getActiveStmbProfile(stmbSettings), task.signal);
+    }, getChatMemoryProfile(stmbSettings, null, true), task.signal);
     const candidates = Array.isArray(analysis?.summaryCandidates) ? analysis.summaryCandidates : [];
     if (candidates.length !== 1) {
         throw new Error('Regeneration must generate exactly one consolidation.');
@@ -12379,6 +12526,7 @@ export function initStmb() {
     });
 
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        refreshChatDefaultsControls(activeSettingsPopupDialog);
         getMemoryReminderController().dismiss();
         narratorGenerationSnapshot = null;
         void reviewStmbOperations({ auto: true });

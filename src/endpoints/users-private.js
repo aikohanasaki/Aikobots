@@ -12,6 +12,7 @@ import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import { color, getConfigValue } from '../util.js';
 import { clearUserFlowState, getUserFlowState, setUserFlowState } from './user-flow-state.js';
 import { runUserStorageCheck } from '../user-storage-check.js';
+import { clearAccountStats } from '../account-stats-store.js';
 
 const ACCOUNT_RESET_FLOW = 'account-reset';
 
@@ -269,6 +270,7 @@ router.post('/reset-step2', async (request, response) => {
 
         console.info('Resetting account data:', request.user.profile.handle);
         await fsPromises.rm(request.user.directories.root, { recursive: true, force: true });
+        clearAccountStats(request.user.profile.handle);
 
         await ensurePublicDirectoriesExist();
         await checkForNewContent([request.user.directories]);

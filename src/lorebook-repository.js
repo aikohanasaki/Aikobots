@@ -18,7 +18,7 @@ import { withDirectoryLock } from './file-system-lock.js';
 import { getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
 import { replaceChatStorageExtension, withChatSaveLock } from './chat-storage.js';
 import { getChatHeader, loadDb } from './sqlite-manager.js';
-import { isReservedRecommendedTemplateSource } from './recommended-chat-template-store.js';
+import { isReservedRecommendedTemplateSource, readRecommendedTemplateIndex } from './recommended-chat-template-store.js';
 import { getUniverseListing, validateUniverseInfo } from '../public/scripts/universe-info.js';
 
 const SECURE_LOREBOOK_DIRECTORY = ['_secure', 'worlds'];
@@ -116,7 +116,7 @@ function getLegacyLorebookPathFromCanonical(directory, canonicalName) {
     return legacyName ? getLorebookPathFromCanonical(directory, legacyName) : '';
 }
 
-function normalizeSecureIndexBooks(books) {
+function normalizeSecureIndexBooks(books, { quiet = false } = {}) {
     const sourceBooks = books && typeof books === 'object' && !Array.isArray(books) ? books : {};
     const normalizedBooks = {};
 
@@ -144,7 +144,7 @@ function normalizeSecureIndexBooks(books) {
         }
 
         if (normalizedBooks[canonicalName]) {
-            console.warn(`[Lorebooks] Found both canonical and legacy secure index entries for "${canonicalName}". Keeping the canonical entry.`);
+            if (!quiet) console.warn(`[Lorebooks] Found both canonical and legacy secure index entries for "${canonicalName}". Keeping the canonical entry.`);
             continue;
         }
 
@@ -2195,6 +2195,58 @@ function readStandaloneUniverseIndexes() {
         } catch { /* Return a content-free error below. */ }
         throw new LorebookRepositoryError('LorebookCatalogUnavailable', 'Lorebook catalog is unavailable.', 503);
     });
+}
+
+/** Counts current owned lorebooks using only directory entries and index ownership. */
+export function countOwnedLorebookBindings(user, references) {
+    const handle = user.profile.handle;
+    const names = new Set();
+    const inventoryFiles = directory => {
+        try {
+            return fs.readdirSync(directory, { withFileTypes: true });
+        } catch (error) {
+            if (error?.code === 'ENOENT') return [];
+            throw error;
+        }
+    };
+    const fileNames = directory => new Set(inventoryFiles(directory)
+        .filter(entry => entry.isFile() && /\.json$/i.test(entry.name))
+        .map(entry => getCanonicalLorebookName(path.parse(entry.name).name)).filter(Boolean));
+    const local = fileNames(user.directories.worlds);
+    for (const name of local) names.add(name);
+    const templateSources = new Set(Object.values(readRecommendedTemplateIndex({ readonly: true }).drafts)
+        .filter(draft => draft?.templateSourceOwnerHandle === handle)
+        .map(draft => getCanonicalLorebookName(draft?.templateSourceName)).filter(Boolean));
+
+    for (const [parts, indexFile, normalize, owns] of [
+        [SECURE_LOREBOOK_DIRECTORY, SECURE_INDEX_FILENAME, normalizeSecureIndexBooks, metadata => metadata?.ownerHandle === handle],
+        [SHARED_SECURE_LOREBOOK_DIRECTORY, SHARED_SECURE_INDEX_FILENAME, normalizeSharedSecureIndexBooks, metadata => metadata?.owners?.includes(handle)],
+    ]) {
+        const directory = path.join(globalThis.DATA_ROOT, ...parts);
+        let index;
+        try {
+            index = readJsonFileSync(path.join(directory, indexFile));
+        } catch (error) {
+            if (error?.code === 'ENOENT') continue;
+            throw error;
+        }
+        if (!index?.books || typeof index.books !== 'object' || Array.isArray(index.books)) {
+            throw new Error('Lorebook inventory unavailable');
+        }
+        const books = normalize(index.books, { quiet: true });
+        const shared = parts === SHARED_SECURE_LOREBOOK_DIRECTORY;
+        const backing = shared ? fileNames(directory) : local;
+        for (const [name, metadata] of Object.entries(books)) {
+            if (!owns(metadata)) continue;
+            if (!backing.has(name) || (shared && name === path.parse(indexFile).name)) {
+                throw new Error('Lorebook inventory unavailable');
+            }
+            names.add(name);
+        }
+    }
+
+    const bound = references ? [...names].filter(name => references.has(name) || templateSources.has(name)).length : null;
+    return { total: names.size, bound, unbound: bound === null ? null : names.size - bound, complete: bound !== null };
 }
 
 /** Lists only the public names of available standalone universes, without reading entries. */

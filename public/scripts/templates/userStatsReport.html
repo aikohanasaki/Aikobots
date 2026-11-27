@@ -1,0 +1,100 @@
+<form class="accountStatsForm">
+    <div class="stats-main">
+        <h3 data-i18n="Account Statistics">Account Statistics</h3>
+        <div class="stats-toolbar">
+            <label>
+                <span data-i18n="Date range">Date range</span>
+                <select name="rangePreset" class="text_pole">
+                    <option value="all" data-i18n="All time">All time</option>
+                    <option value="thisYear" data-i18n="This year">This year</option>
+                    <option value="lastYear" data-i18n="Last year">Last year</option>
+                    <option value="thisMonth" data-i18n="This month">This month</option>
+                    <option value="lastMonth" data-i18n="Last month">Last month</option>
+                    <option value="custom" data-i18n="Custom date range">Custom date range</option>
+                </select>
+            </label>
+            <div class="accountStatsDates" hidden>
+                <label>
+                    <span data-i18n="Start date">Start date</span>
+                    <input name="startDate" class="text_pole" type="date" required disabled>
+                </label>
+                <label>
+                    <span data-i18n="End date">End date</span>
+                    <input name="endDate" class="text_pole" type="date" required disabled>
+                </label>
+            </div>
+            <label hidden class="accountStatsScope">
+                <span data-i18n="Chat scope">Chat scope</span>
+                <select name="scope" class="text_pole">
+                    <option value="combined" data-i18n="All chats">All chats</option>
+                    <option value="individual" data-i18n="Individual chats">Individual chats</option>
+                    <option value="group" data-i18n="Group chats">Group chats</option>
+                </select>
+            </label>
+            <button type="submit" class="menu_button menu_button_icon" data-i18n="Generate statistics report" disabled>Generate statistics report</button>
+            <a class="accountStatsDownload" href="/api/stats/report/download" data-i18n="Download statistics JSON" hidden>Download statistics JSON</a>
+        </div>
+        <div class="accountStatsStatus" role="status"></div>
+        <div class="accountStatsSaved" role="status"></div>
+        <div class="accountStatsRetry" hidden>
+            <button type="button" class="menu_button" data-i18n="Retry loading statistics">Retry loading statistics</button>
+        </div>
+        <div class="stats-dashboard" hidden>
+            <div class="stats-toolbar">
+                <div class="stats-tabs" role="tablist" aria-label="Account Statistics" data-i18n="[aria-label]Account Statistics">
+                    <button type="button" class="menu_button" role="tab" id="stats-overview-tab" aria-controls="stats-overview" aria-selected="true" data-i18n="Overview">Overview</button>
+                    <button type="button" class="menu_button" role="tab" id="stats-characters-tab" aria-controls="stats-characters" aria-selected="false" tabindex="-1" data-i18n="Characters">Characters</button>
+                    <button type="button" class="menu_button" role="tab" id="stats-lorebooks-tab" aria-controls="stats-lorebooks" aria-selected="false" tabindex="-1" data-i18n="Lorebooks">Lorebooks</button>
+                </div>
+                <button type="button" class="menu_button stats-wrapped-entry" data-i18n="Aikobots Wrapped">Aikobots Wrapped</button>
+            </div>
+            <div role="tabpanel" id="stats-overview" aria-labelledby="stats-overview-tab" tabindex="0"></div>
+            <div role="tabpanel" id="stats-characters" aria-labelledby="stats-characters-tab" tabindex="0" hidden>
+                <label class="stats-toolbar">
+                    <span data-i18n="Sort by">Sort by</span>
+                    <select class="text_pole stats-character-sort">
+                        <option value="characterWords" data-i18n="Character words">Character words</option>
+                        <option value="characterMessages" data-i18n="Character messages">Character messages</option>
+                        <option value="activeDays" data-i18n="Active days">Active days</option>
+                        <option value="activeChats" data-i18n="Active chats">Active chats</option>
+                        <option value="averageCharacterMessageLength" data-i18n="Average character message length">Average character message length</option>
+                        <option value="name" data-i18n="Alphabetical order">Alphabetical order</option>
+                    </select>
+                </label>
+                <p class="stats-character-note"></p>
+                <div class="stats-character-list"></div>
+                <div hidden><button type="button" class="menu_button stats-more" data-i18n="Show more characters">Show more characters</button></div>
+            </div>
+            <div role="tabpanel" id="stats-lorebooks" aria-labelledby="stats-lorebooks-tab" tabindex="0" hidden></div>
+        </div>
+    </div>
+    <section class="wrapped-container" aria-labelledby="stats-wrapped-title" hidden>
+        <header class="wrapped-header">
+            <div>
+                <h3 id="stats-wrapped-title" data-i18n="Aikobots Wrapped">Aikobots Wrapped</h3>
+                <p class="wrapped-selection"></p>
+            </div>
+            <button type="button" class="menu_button wrapped-exit" data-i18n="Exit Wrapped">Exit Wrapped</button>
+        </header>
+        <p class="wrapped-incomplete" data-i18n="Chat statistics are incomplete." hidden>Chat statistics are incomplete.</p>
+        <div class="wrapped-slide">
+            <i class="wrapped-decoration" aria-hidden="true"></i>
+            <h4 class="wrapped-headline" tabindex="-1"></h4>
+            <p class="wrapped-featured" hidden></p>
+            <dl class="wrapped-values"></dl>
+            <p class="wrapped-note" hidden></p>
+        </div>
+        <div class="wrapped-progress">
+            <progress value="1" max="1" aria-label="Slide progress" data-i18n="[aria-label]Slide progress"></progress>
+            <span class="wrapped-position"></span>
+        </div>
+        <div class="wrapped-controls">
+            <button type="button" class="menu_button wrapped-previous" data-i18n="Previous">Previous</button>
+            <button type="button" class="menu_button wrapped-next" data-i18n="Next">Next</button>
+            <div class="wrapped-finale" hidden>
+                <button type="button" class="menu_button wrapped-replay" data-i18n="Replay">Replay</button>
+                <button type="button" class="menu_button wrapped-return" data-i18n="Return to dashboard">Return to dashboard</button>
+            </div>
+        </div>
+    </section>
+</form>

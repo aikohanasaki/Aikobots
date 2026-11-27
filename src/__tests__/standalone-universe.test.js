@@ -54,7 +54,7 @@ afterAll(() => {
     fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function request(route, user, body = {}, target = endpoint) {
+async function request(route, user, body = {}, target = endpoint, file = undefined) {
     const layer = target.router.stack.find(layer => layer.route?.path === route);
     let status = 200;
     let payload;
@@ -64,7 +64,7 @@ async function request(route, user, body = {}, target = endpoint) {
         json(value) { payload = value; return this; },
         sendStatus(code) { status = code; return this; },
     };
-    await layer.route.stack.at(-1).handle({ user, body }, response);
+    await layer.route.stack.at(-1).handle({ user, body, file }, response);
     return { status, payload };
 }
 
@@ -245,6 +245,30 @@ it('saves listing metadata with edit permissions and exports only allowed fields
     expect((await repo.exportUniverseDirectory(admin))[0].name).toBe('Public title');
     fs.rmSync(path.join(owner.directories.worlds, `${singleName}.json`));
     expect(await repo.exportUniverseDirectory(admin)).toEqual([]);
+});
+
+it.each([singleName, sharedName])('preserves Universe Information when uploading over %s', async name => {
+    if (name === sharedName) await repo.checkoutSharedLorebook(owner, name);
+    await repo.setStandaloneUniverse(owner, name, true);
+    const saved = await repo.saveUniverseInfo(owner, name, {
+        nameOverride: 'Synthetic title', creatorOverride: 'Synthetic creator',
+        description: 'Synthetic description', audience: 'Synthetic audience', tags: ['fantasy'],
+        imageUrl: 'https://example.com/image.png', informationUrl: 'https://example.com/info',
+    });
+    for (const extra of [{}, { universeInfo: { description: 'Uploaded replacement' }, standaloneUniverse: false }]) {
+        const uploaded = { entries: { 1: { uid: 1, content: 'Synthetic replacement entry' } }, ...extra };
+        const filename = 'synthetic-upload.json';
+        fs.writeFileSync(path.join(root, filename), JSON.stringify(uploaded));
+        const result = await request('/import', owner, { storage: 'secure' }, endpoint, {
+            destination: root, filename, originalname: `${name}.json`,
+        });
+        expect(result.status).toBe(200);
+        expect(result.payload.metadata.universeInfo).toEqual(saved.universeInfo);
+        expect(result.payload.metadata.standaloneUniverse).toBe(true);
+        const current = await repo.getLorebookForManagement(owner, name, true, 'secure');
+        expect(current.metadata.universeInfo).toEqual(saved.universeInfo);
+        expect(current.data.entries).toEqual(uploaded.entries);
+    }
 });
 
 it('preserves listing metadata through shared owners, checkout, and secure conversions', async () => {

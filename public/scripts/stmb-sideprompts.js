@@ -528,11 +528,31 @@ async function upsertLorebookEntriesBatch(lorebookName, lorebookData, items, opt
     return Array.isArray(result?.results) ? result.results : [];
 }
 
+/** Capture the chosen profile and connection before work enters the queue. */
+function snapshotSidePromptProfile(settings, template, profile = null) {
+    const overrideIndex = template?.settings?.overrideProfileEnabled
+        ? Number(template?.settings?.overrideProfileIndex)
+        : null;
+    const sourceProfile = Number.isFinite(overrideIndex)
+        ? resolveSidePromptProfile(settings, overrideIndex)
+        : (profile || resolveSidePromptProfile(settings, null));
+    return sourceProfile?.connectionProfileId
+        ? {
+            ...structuredClone(sourceProfile),
+            connectionSnapshot: createConnectionProfileRequestSnapshot(sourceProfile.connectionProfileId, {
+                model: sourceProfile.modelOverride,
+                temperature: sourceProfile.temperatureOverride,
+            }),
+        }
+        : structuredClone(sourceProfile);
+}
+
+/** Resolve an override without treating a missing index as profile zero. */
 function resolveSidePromptProfile(settings, overrideProfileIndex = null) {
-    if (Number.isFinite(Number(overrideProfileIndex))) {
+    if (overrideProfileIndex !== null && overrideProfileIndex !== undefined && Number.isInteger(Number(overrideProfileIndex))) {
         return getActiveStmbProfile(settings, Number(overrideProfileIndex));
     }
-    return getActiveStmbProfile(settings, null);
+    return getActiveStmbProfile(settings, null, (getContext()?.chatMetadata || chat_metadata)?.[STMB_METADATA_KEY] || {});
 }
 
 function formatRateLimitDelay(delayMs) {
@@ -633,6 +653,7 @@ async function prepareSidePromptRun({
     compiledScene,
     settings,
     profile = null,
+    profileIsSnapshot = false,
     runtimeMacros = {},
     fallbackKinds = [],
     contextSettingKey,
@@ -660,7 +681,7 @@ async function prepareSidePromptRun({
     const overrideIndex = template?.settings?.overrideProfileEnabled
         ? Number(template?.settings?.overrideProfileIndex)
         : null;
-    const resolvedProfile = Number.isFinite(overrideIndex)
+    const resolvedProfile = profileIsSnapshot && profile ? profile : Number.isFinite(overrideIndex)
         ? resolveSidePromptProfile(settings, overrideIndex)
         : (profile || resolveSidePromptProfile(settings, null));
     return {
@@ -760,21 +781,7 @@ export async function buildQueuedSidePromptJob({
     setItemId = '',
     contextSettingKey = getChatContextSettingKey(),
 }) {
-    const overrideIndex = template?.settings?.overrideProfileEnabled
-        ? Number(template?.settings?.overrideProfileIndex)
-        : null;
-    const sourceProfile = Number.isFinite(overrideIndex)
-        ? resolveSidePromptProfile(settings, overrideIndex)
-        : (profile || resolveSidePromptProfile(settings, null));
-    const queuedProfile = sourceProfile?.connectionProfileId
-        ? {
-            ...structuredClone(sourceProfile),
-            connectionSnapshot: createConnectionProfileRequestSnapshot(sourceProfile.connectionProfileId, {
-                model: sourceProfile.modelOverride,
-                temperature: sourceProfile.temperatureOverride,
-            }),
-        }
-        : structuredClone(sourceProfile);
+    const queuedProfile = snapshotSidePromptProfile(settings, template, profile);
     return {
         type: 'sidePrompt',
         range: range ? structuredClone(range) : (compiledScene?.metadata
@@ -941,7 +948,7 @@ function buildQueuedSidePromptBatchJobFromItems({
             compiledScene: compiledScene ? structuredClone(compiledScene) : null,
             range: range ? structuredClone(range) : null,
             settings: settings ? structuredClone(settings) : null,
-            profile: profile ? structuredClone(profile) : null,
+            profile: snapshotSidePromptProfile(settings, null, profile),
             contextSettingKey: contextSettingKey || STMB_CONTEXT_NONE_KEY,
             trigger,
             setKey: set?.key || '',
@@ -950,6 +957,7 @@ function buildQueuedSidePromptBatchJobFromItems({
                 const template = runItem.template;
                 return {
                     template: template ? structuredClone(template) : null,
+                    profile: snapshotSidePromptProfile(settings, template, profile),
                     templateKey: String(template?.key || ''),
                     templateName: String(template?.name || ''),
                     displayName: String(runItem.displayName || template?.name || ''),
@@ -1560,6 +1568,7 @@ async function executeSidePromptJob(job, context) {
         compiledScene,
         settings,
         profile: payload.profile || null,
+        profileIsSnapshot: Boolean(payload.profile),
         runtimeMacros: payload.runtimeMacros || {},
         fallbackKinds: payload.fallbackKinds || [],
         contextSettingKey: payload.contextSettingKey,
@@ -1719,7 +1728,8 @@ async function executeSidePromptBatchJob(job, context) {
                 lorebookData,
                 compiledScene,
                 settings,
-                profile: payload.profile || null,
+                profile: input.profile || payload.profile || null,
+                profileIsSnapshot: Boolean(input.profile),
                 runtimeMacros: input?.runtimeMacros || {},
                 fallbackKinds: input?.fallbackKinds || [],
                 contextSettingKey: payload.contextSettingKey,

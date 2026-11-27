@@ -47,6 +47,11 @@ export function setConfigFilePath(configFilePath) {
     CONFIG_PATH = path.resolve(configFilePath);
 }
 
+/** Returns the resolved config path for a background process using the same configuration. */
+export function getConfigFilePath() {
+    return CONFIG_PATH;
+}
+
 /**
  * Returns the config object from the config.yaml file.
  * @returns {object} Config object

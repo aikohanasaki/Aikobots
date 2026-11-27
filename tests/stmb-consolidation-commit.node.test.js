@@ -374,9 +374,9 @@ test('queued consolidation fingerprints the generation sources and still rejects
         normalizeSummaryMinChildren: () => 1, getDefaultSummaryMinChildren: () => 1,
         identifyManagedSummaryEntries: () => [], filterStmbMemoryRole: entries => entries,
         getStmbMemoryRole: () => null, hasStmbSharedRoles: () => false,
-        getActiveStmbProfile: () => ({}), stmbSettings: {}, normalizeLorebookEntrySettings: () => ({}),
+        getChatMemoryProfile: () => ({}), stmbSettings: {}, normalizeLorebookEntrySettings: () => ({}),
         getDefaultSummaryTitleFormat: () => '', getSummaryTierLabel, getSourceTierForTarget: () => 0,
-        getDefaultArcPromptKey: () => 'default', isStmbAbortError: () => false,
+        getChatConsolidationPromptKey: () => 'default', isStmbAbortError: () => false,
         runSequentialSummaryAnalysis: async entries => {
             assert.equal(entries[0].content, 'Updated while queued');
             if (changeDuringGeneration) entry.content = 'Edited during generation';

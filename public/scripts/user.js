@@ -4,6 +4,7 @@ import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { renderTemplateAsync } from './templates.js';
 import { ensureImageFormatSupported, getBase64Async, humanFileSize } from './utils.js';
 import { openGenerationJobs } from './generation-jobs-ui.js';
+import { openAccountStats, resumeAccountStats } from './account-stats.js';
 
 /**
  * @type {import('../../src/users.js').UserViewModel} Logged in user
@@ -27,6 +28,7 @@ const SUBMISSION_DISTRIBUTION_MODES = Object.freeze({
  */
 export async function setUserControls(isEnabled) {
     accountsEnabled = isEnabled;
+    resumeAccountStats();
 
     if (!isEnabled) {
         $('#logout_button').hide();
@@ -1756,6 +1758,7 @@ async function openUserProfile() {
     template.find('.userSettingsSnapshotsButton').on('click', () => viewSettingsSnapshots());
     template.find('.userSubmissionsButton').on('click', () => openMySubmissionsPopup());
     template.find('.userGenerationJobsButton').on('click', () => openGenerationJobs());
+    template.find('.userStatsButton').on('click', () => openAccountStats());
     template.find('.userChangeNameButton').on('click', async () => changeName(currentUser.handle, currentUser.name, async () => {
         await getCurrentUser();
         template.find('.userName').text(currentUser.name);

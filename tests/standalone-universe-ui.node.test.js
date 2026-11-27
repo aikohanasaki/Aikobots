@@ -9,6 +9,19 @@ const helpers = source.slice(source.indexOf('function rememberStandaloneUniverse
 const refreshStart = source.indexOf('export async function updateWorldInfoList(');
 const refresh = source.slice(refreshStart, source.indexOf('\n/**', refreshStart)).replace('export ', '');
 
+test('overwrite confirmation does not delete an existing secure universe', async () => {
+    const start = source.indexOf('async function deleteWorldInfoOnOverwrite(');
+    const overwrite = source.slice(start, source.indexOf('\nexport function', start));
+    const deleted = [];
+    const context = vm.createContext({
+        getWorldInfoItem: () => ({ storage: 'secure', standaloneUniverse: true }),
+        deleteWorldInfo: name => deleted.push(name),
+    });
+    vm.runInContext(overwrite, context);
+    await vm.runInContext('deleteWorldInfoOnOverwrite("Synthetic universe")', context);
+    assert.deepEqual(deleted, []);
+});
+
 function createContext(requestWorldInfoList) {
     const notifications = [];
     const context = vm.createContext({

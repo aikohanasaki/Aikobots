@@ -13,6 +13,7 @@ import { getAllUserHandles, getUserDirectories } from '../users.js';
 import { getDeduplicatedChatHistoryFileNames } from '../chat-paths.js';
 import { getChatStorageCompanionPaths, withChatSaveLock } from '../chat-storage.js';
 import { loadDb } from '../sqlite-manager.js';
+import { router as accountStatsRouter } from './account-stats.js';
 
 const STATS_FILE = 'stats.json';
 
@@ -447,6 +448,7 @@ async function calculateTotalGenTimeAndWordCount(
 }
 
 export const router = express.Router();
+router.use('/report', accountStatsRouter);
 
 /**
  * Handle a POST request to get the stats object
