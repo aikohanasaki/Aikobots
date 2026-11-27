@@ -1,5 +1,5 @@
 import { characters, default_avatar, default_user_avatar, getThumbnailUrl } from '../script.js';
-import { getCurrentLocale, t, translate } from './i18n.js';
+import { t, translate } from './i18n.js';
 import { user_avatar } from './personas.js';
 import { deriveStatsMetrics, getStatsPortrait, indexStatsCharacters, selectStatsScope } from './account-stats-presentation.js';
 
@@ -20,6 +20,11 @@ function portrait(type, avatar, fallback) {
     image.addEventListener('error', () => { image.src = fallback; }, { once: true });
     image.src = src;
     return image;
+}
+
+/** Uses the current persona as a representative portrait for account views. */
+function personaPortrait() {
+    return portrait('persona', user_avatar, default_user_avatar);
 }
 
 /** Renders name-value pairs as a definition list with optional emphasis and icons. */
@@ -84,7 +89,7 @@ export function createStatsDashboard(root, format) {
     const sort = root.querySelector('.stats-character-sort');
     const more = root.querySelector('.stats-more');
     const lorebookPanel = panels[2];
-    const collator = new Intl.Collator(getCurrentLocale());
+    const collator = new Intl.Collator(format.locale);
     const count = value => value === null ? translate('Unavailable') : format.number(value);
     const percent = value => value === null ? translate('Unavailable') : format.percent(value);
     const inlineCount = (label, value) => t`${label}: ${count(value)}`;
@@ -122,7 +127,7 @@ export function createStatsDashboard(root, format) {
             [translate('Average words per message'), count(derived.averageUserMessageLength)],
             [translate('Share of words'), percent(derived.userWordContribution)],
         ]));
-        yourWriting.querySelector('h4').prepend(portrait('persona', user_avatar, default_user_avatar));
+        yourWriting.querySelector('h4').prepend(personaPortrait());
         const characterWriting = section(translate('Character writing'), metrics([
             [translate('Words'), count(totals.characterWords)],
             [translate('Messages'), count(totals.characterMessages)],
@@ -268,6 +273,7 @@ export function createStatsDashboard(root, format) {
 
     return {
         characterPortrait,
+        personaPortrait,
         update(nextSnapshot, nextScope) {
             if (nextSnapshot === snapshot && nextScope === scope) return;
             const refresh = nextSnapshot !== snapshot || activeTab !== 2;

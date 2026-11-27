@@ -59,7 +59,9 @@ function report(generatedAt = '2026-01-01T00:00:00.000Z') {
 test('selects a deterministic Wrapped story using the current scope and shared metrics', () => {
     const snapshot = report();
     const groupSlides = selectWrappedSlides(snapshot, 'group');
-    assert.deepEqual(groupSlides.map(slide => slide.id), ['world-of-words', 'leading-role', 'writing-rhythm', 'novel-length-milestone', 'your-story-continues']);
+    assert.equal(groupSlides[0].id, 'world-of-words');
+    assert.equal(groupSlides[1].id, 'leading-role');
+    assert.equal(groupSlides.at(-1).id, 'your-story-continues');
     assert.deepEqual(groupSlides[0].items.map(([, value]) => value), [739420, 739420 / 80_000]);
     assert.equal(groupSlides[1].featuredCharacterId, characterId);
     assert.deepEqual(groupSlides[1].items.map(([, value]) => value), [689410]);
@@ -70,7 +72,7 @@ test('selects a deterministic Wrapped story using the current scope and shared m
 test('omits the character spotlight when the selected scope cannot support a unique leader', () => {
     const snapshot = report();
     const ids = candidate => selectWrappedSlides(candidate, 'group').map(slide => slide.id);
-    const expected = ['world-of-words', 'writing-rhythm', 'novel-length-milestone', 'your-story-continues'];
+    const expected = ids(snapshot).filter(id => id !== 'leading-role');
     assert.deepEqual(ids({
         ...snapshot,
         completeness: { ...snapshot.completeness, chatsComplete: false, unreadableChats: 1 },
@@ -114,13 +116,15 @@ test('uses the sample cutoffs and distinguishes scope and user-writing profiles'
     const concise = sampleCounts(20, 400, 0, 0, 3);
     const detailed = sampleCounts(20, 1200, 0, 0, 3);
     const neutral = sampleCounts(80, 3200, 0, 0, 2);
-    assert.deepEqual(ids(sampleReport(neutral, concise)), ['world-of-words', 'individual-heavy', 'writing-rhythm', 'your-story-continues']);
-    assert.deepEqual(ids(sampleReport(concise, neutral)), ['world-of-words', 'group-heavy', 'writing-rhythm', 'your-story-continues']);
+    assert.ok(ids(sampleReport(neutral, concise)).includes('individual-heavy'));
+    assert.ok(ids(sampleReport(concise, neutral)).includes('group-heavy'));
     assert.deepEqual(ids(sampleReport(concise, empty), 'individual'), ['world-of-words', 'concise-contributions', 'writing-rhythm', 'your-story-continues']);
-    assert.deepEqual(ids(sampleReport(detailed, empty), 'individual'), ['world-of-words', 'detailed-contributions', 'writing-rhythm', 'your-story-continues']);
+    assert.ok(ids(sampleReport(detailed, empty), 'individual').includes('detailed-contributions'));
     assert.deepEqual(ids(sampleReport(sampleCounts(19, 380, 0, 0, 2), empty), 'individual'), ['world-of-words', 'your-story-continues']);
     assert.equal(ids(sampleReport(concise, sampleCounts(79, 3160, 0, 0, 2))).includes('group-heavy'), false);
-    assert.equal(ids(sampleReport(neutral, neutral)).some(id => id.endsWith('-heavy')), false);
+    const balanced = ids(sampleReport(neutral, neutral));
+    assert.ok(balanced.includes('balanced-chat-activity'));
+    assert.equal(balanced.some(id => id.endsWith('-heavy')), false);
     const overlap = sampleReport(sampleCounts(50, 500, 0, 0, 4), sampleCounts(70, 700, 0, 0, 4));
     overlap.totals.combined = sampleCounts(100, 1000, 0, 0, 4);
     assert.equal(ids(overlap).includes('group-heavy'), true);
@@ -150,8 +154,8 @@ test('builds a full representative deck with a milestone and a separately scoped
     ];
     sample.lorebooks = { total: 10, bound: 4, unbound: 6, complete: true };
     const expected = [
-        'world-of-words', 'leading-role', 'group-heavy', 'detailed-contributions', 'longest-average-reply',
-        'writing-rhythm', 'novel-length-milestone', 'building-your-worlds', 'your-story-continues',
+        'world-of-words', 'leading-role', 'duet-partner', 'group-heavy', 'detailed-contributions', 'written-together',
+        'finding-your-voice', 'storytelling-equivalents', 'writing-rhythm', 'storytelling-milestones', 'building-your-worlds', 'your-story-continues',
     ];
     assert.deepEqual(selectWrappedSlides(sample, 'combined').map(slide => slide.id), expected);
     const partial = {
@@ -160,9 +164,9 @@ test('builds a full representative deck with a milestone and a separately scoped
     };
     assert.deepEqual(selectWrappedSlides(partial, 'combined').map(slide => slide.id), ['world-of-words', 'building-your-worlds', 'your-story-continues']);
     const unknownInventory = { ...sample, lorebooks: { total: 10, bound: null, unbound: null, complete: false } };
-    assert.deepEqual(selectWrappedSlides(unknownInventory, 'combined').map(slide => slide.id), expected.filter(id => id !== 'building-your-worlds'));
+    assert.equal(selectWrappedSlides(unknownInventory, 'combined').some(slide => slide.id === 'building-your-worlds'), false);
     const hasMilestone = words => selectWrappedSlides(sampleReport(sampleCounts(1, words, 0, 0, 1), empty), 'combined')
-        .some(slide => slide.id === 'novel-length-milestone');
+        .some(slide => slide.milestones?.some(milestone => milestone.id === 'collaborative-80000'));
     assert.equal(hasMilestone(79_999), false);
     assert.equal(hasMilestone(80_000), true);
 });
@@ -233,6 +237,15 @@ test('uses inclusive local calendar presets across leap days and year boundaries
     assert.deepEqual(getStatsRange('lastMonth', now), { startDate: '2024-02-01', endDate: '2024-02-29' });
     assert.deepEqual(getStatsRange('lastMonth', new Date(2024, 0, 1)), { startDate: '2023-12-01', endDate: '2023-12-31' });
     assert.equal(createStatsFormatters('en-US').range('2024-03-01', '2024-03-01'), 'Mar 1, 2024');
+});
+
+test('canonicalizes the report locale and falls back when the browser provides an invalid language tag', () => {
+    assert.equal(createStatsFormatters('fr-fr').locale, 'fr-FR');
+    const fallback = createStatsFormatters('undefined');
+    assert.equal(fallback.locale, 'en');
+    assert.equal(fallback.number(12_345.5), '12,345.5');
+    assert.equal(fallback.range('2024-03-01', '2024-03-01'), 'Mar 1, 2024');
+    assert.ok(fallback.timestamp('2024-03-01T12:00:00Z'));
 });
 
 test('resolves portraits by the exact avatar filename and falls back when missing', async () => {

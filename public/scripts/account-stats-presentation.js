@@ -87,15 +87,26 @@ export function deriveStatsMetrics(totals, scopes) {
     };
 }
 
-/** Formats counts, ratios as percentages, and report calendar dates in the UI locale. */
-export function createStatsFormatters(locale) {
+/** Formats statistics in the requested locale and falls back to English for an invalid tag. */
+export function createStatsFormatters(requestedLocale) {
+    let locale = 'en';
+    if (typeof requestedLocale === 'string' && requestedLocale.length <= 64) {
+        try {
+            locale = Intl.getCanonicalLocales(requestedLocale)[0] ?? locale;
+        } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+        }
+    }
     const numbers = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
     const percentages = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 });
     const dates = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeZone: 'UTC' });
+    const timestamps = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' });
     return {
+        locale,
         number: numbers.format,
         percent: percentages.format,
         range: (start, end) => dates.formatRange(parseDay(start), parseDay(end)),
+        timestamp: value => timestamps.format(new Date(value)),
     };
 }
 

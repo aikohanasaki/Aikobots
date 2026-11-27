@@ -19,10 +19,6 @@ function isPending(value) {
     return value?.state === 'queued' || value?.state === 'running';
 }
 
-function showDate(value) {
-    return new Intl.DateTimeFormat(getCurrentLocale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
-}
-
 function followStatus(next) {
     status = next;
     statusError = '';
@@ -127,7 +123,7 @@ export async function openAccountStats() {
                 ? format.range(range.startDate, range.endDate)
                 : translate('All time');
             const { totals, completeness, lorebooks } = selectStatsScope(snapshot, scope.value);
-            lines.push(t`Saved report for ${dates} · Generated ${showDate(generatedAt)}`);
+            lines.push(t`Saved report for ${dates} · Generated ${format.timestamp(generatedAt)}`);
             if (!completeness.chatsComplete) lines.push(t`Chat statistics are incomplete.`);
             if (!lorebooks.complete) lines.push(t`Lorebook statistics are incomplete.`);
             if (!totals.messages && completeness.chatsComplete) lines.push(t`No chat activity in this scope.`);
@@ -163,6 +159,7 @@ export async function openAccountStats() {
                 wrapped = createStatsWrapped(wrappedRoot, {
                     format,
                     characterPortrait: dashboard.characterPortrait,
+                    personaPortrait: dashboard.personaPortrait,
                     onReturn: returnToDashboard,
                     onExit: () => popup.completeAffirmative(),
                 });
@@ -206,7 +203,7 @@ export async function openAccountStats() {
             else if (status?.state === 'failed') message = t`Statistics report could not be generated.`;
         }
         if (cooldown && !isPending(status)) {
-            message = [message, t`You can generate another report after ${showDate(status.nextEligibleAt)}.`].filter(Boolean).join(' ');
+            message = [message, t`You can generate another report after ${format.timestamp(status.nextEligibleAt)}.`].filter(Boolean).join(' ');
         }
         panelStatus.textContent = message;
     };
@@ -228,7 +225,7 @@ export async function openAccountStats() {
                 body: JSON.stringify({
                     ...range,
                     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                    locale: getCurrentLocale(),
+                    locale: format.locale,
                 }),
             });
             if (response.ok || response.status === 429) followStatus(await response.json());

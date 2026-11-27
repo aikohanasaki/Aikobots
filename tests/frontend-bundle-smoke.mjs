@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -29,6 +30,7 @@ if (!browserType) {
     throw new Error(`Unsupported FRONTEND_SMOKE_BROWSER: ${browserName}`);
 }
 const browserPath = browserName === 'chromium' ? resolveSystemChromiumPath() : '';
+const readWrappedFixture = async name => JSON.parse(await fs.readFile(path.join(projectRoot, 'tests', 'fixtures', `${name}.json`), 'utf8'));
 
 /** Exercises the real report job, dashboard navigation and existing JSON download. */
 async function testAccountStats(page, dataRoot) {
@@ -120,17 +122,19 @@ async function testAccountStats(page, dataRoot) {
         assert.equal(await wrapped.getByRole('button', { name: 'Previous' }).isDisabled(), true);
         assert.equal(await wrapped.evaluate(node => node.scrollWidth <= node.clientWidth), true);
         await next.click();
-        await wrapped.getByRole('heading', { name: 'The Leading Role' }).waitFor();
+        await wrapped.getByRole('heading', { name: 'The Duet Partner' }).waitFor();
         assert.match(await wrapped.locator('.wrapped-featured').textContent(), /Synthetic Zeta/);
         assert.equal(await wrapped.locator('.wrapped-featured img').getAttribute('src'), 'img/ai4.png');
         await page.keyboard.press('ArrowLeft');
-        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 3');
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 4');
+        await next.click();
         await next.click();
         await next.click();
         await wrapped.getByRole('heading', { name: 'Your Story Continues' }).waitFor();
         assert.equal(await next.isDisabled(), true);
         await wrapped.getByRole('button', { name: 'Replay' }).click();
-        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 3');
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 4');
+        await next.click();
         await next.click();
         await next.click();
         await wrapped.getByRole('button', { name: 'Return to dashboard' }).click();
@@ -138,12 +142,21 @@ async function testAccountStats(page, dataRoot) {
         assert.equal(await overview.getAttribute('aria-selected'), 'true');
         await popup.locator('[name="scope"]').selectOption('combined');
         await entry.click();
-        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 4');
+        assert.equal(await wrapped.locator('.wrapped-position').textContent(), 'Slide 1 of 5');
         await next.click();
         await next.click();
         await wrapped.getByRole('heading', { name: 'More words in individual chats' }).waitFor();
         assert.deepEqual(await wrapped.locator('.wrapped-value').allTextContents(), [String(report.totals.individual.words), '0']);
         await next.click();
+        await wrapped.getByRole('heading', { name: 'Look How Far You’ve Come' }).waitFor();
+        await next.click();
+        await wrapped.getByText('The Duet Storyteller', { exact: true }).waitFor();
+        assert.equal(await wrapped.locator('.wrapped-archetypes .wrapped-value').textContent(), '100%');
+        const pendingDownload = page.waitForEvent('download');
+        await wrapped.getByRole('button', { name: 'Download statistics JSON' }).click();
+        const download = await pendingDownload;
+        assert.equal(download.suggestedFilename(), 'aikobots-stats.json');
+        assert.deepEqual(JSON.parse(await fs.readFile(await download.path(), 'utf8')), report);
         await wrapped.getByRole('button', { name: 'Return to dashboard' }).click();
         await popup.locator('[name="scope"]').selectOption('group');
         await entry.click();
@@ -163,6 +176,224 @@ async function testAccountStats(page, dataRoot) {
     }
     await page.locator('dialog.popup').filter({ has: page.locator('.userStatsButton') }).locator('.popup-button-ok').click();
     await drawer.click();
+}
+
+/** Exercises the richer golden deck with known snapshot data and a bundled character card. */
+async function testWrappedPresentation(page) {
+    const report = await readWrappedFixture('wrapped-synthetic-reference');
+    const expected = await readWrappedFixture('wrapped-synthetic-reference.expected');
+    report.characters[0].id = createHash('sha256').update('Ghost.png').digest('hex');
+    let downloads = 0;
+    const status = {
+        jobId: 'wrapped-visual-fixture',
+        state: 'completed',
+        nextEligibleAt: null,
+        reportId: 'wrapped-visual-fixture',
+        reportGeneratedAt: report.generatedAt,
+    };
+    const statusRoute = '**/api/stats/report/status';
+    const downloadRoute = '**/api/stats/report/download';
+    const portraitRoute = /\/thumbnail\?type=avatar&file=Ghost\.png&statsFixtureFailure=1$/u;
+    await page.route(statusRoute, route => route.fulfill({ json: status }));
+    await page.route(downloadRoute, route => {
+        downloads++;
+        return route.fulfill({ json: report });
+    });
+    const drawer = page.locator('#user-settings-button .drawer-toggle');
+    const popup = page.locator('dialog.popup').filter({ has: page.locator('.accountStatsForm') });
+    const wrapped = popup.locator('.wrapped-container');
+    const deck = wrapped.locator('.wrapped-slide');
+    const jump = wrapped.getByLabel('Go to slide');
+    const jumpTo = async id => {
+        const index = expected.slideIds.indexOf(id);
+        assert.ok(index >= 0);
+        await jump.selectOption(String(index));
+        assert.equal(await deck.getAttribute('data-slide-id'), id);
+    };
+    const viewport = page.viewportSize();
+    const screenshot = async name => {
+        if (process.env.WRAPPED_SMOKE_SCREENSHOTS) {
+            await wrapped.screenshot({ path: path.join(process.env.WRAPPED_SMOKE_SCREENSHOTS, `${name}.png`) });
+        }
+    };
+    try {
+        await drawer.click();
+        await page.locator('#account_button').click();
+        await page.locator('.userStatsButton').click();
+        await popup.getByText(/^Saved report for All time/).waitFor();
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await popup.getByRole('button', { name: 'Aikobots Wrapped' }).click();
+        await wrapped.getByRole('heading', { name: 'A World of Words' }).waitFor();
+        const initialDownloads = downloads;
+        assert.equal(await jump.locator('option').count(), expected.slideIds.length);
+        assert.equal(await deck.getAttribute('data-layout'), 'shelf');
+        const shelf = deck.locator('.wrapped-bookshelf');
+        assert.ok(await shelf.locator('span').count() <= 9);
+        assert.equal(await deck.evaluate(node => node.getAnimations().length), 0);
+        await screenshot('wrapped-shelf-desktop');
+        await jumpTo('leading-role');
+        assert.equal(await deck.getAttribute('data-layout'), 'spotlight');
+        const portrait = deck.locator('.wrapped-featured img');
+        await page.waitForFunction(() => document.querySelector('.wrapped-featured img')?.getAttribute('src') === '/thumbnail?type=avatar&file=Ghost.png');
+        assert.equal(await portrait.evaluate(img => img.decode().then(() => img.naturalWidth > 0)), true);
+        await screenshot('wrapped-spotlight-desktop');
+        await page.route(portraitRoute, route => route.fulfill({ status: 404 }));
+        try {
+            const failedPortrait = page.waitForResponse(response => portraitRoute.test(response.url()) && response.status() === 404);
+            await portrait.evaluate(img => { img.src += '&statsFixtureFailure=1'; });
+            await failedPortrait;
+            await page.waitForFunction(() => {
+                const img = document.querySelector('.wrapped-featured img');
+                return img?.getAttribute('src') === 'img/ai4.png' && img.complete && img.naturalWidth > 0;
+            });
+        } finally {
+            await page.unroute(portraitRoute);
+        }
+        await jumpTo('group-heavy');
+        assert.equal(await deck.locator('.wrapped-bar').count(), 2);
+        await jumpTo('provide-the-spark');
+        assert.equal(await deck.locator('.wrapped-contribution-bar').count(), 1);
+        await jumpTo('storytelling-equivalents');
+        assert.equal(await deck.getAttribute('data-layout'), 'book-stack');
+        await jumpTo('cast-of-characters');
+        assert.equal(await deck.locator('.wrapped-illustration img').count(), 4);
+        await jumpTo('storytelling-milestones');
+        assert.equal(await deck.getAttribute('data-layout'), 'milestone');
+        await jumpTo('your-story-continues');
+        assert.equal(await deck.getAttribute('data-layout'), 'finale');
+        assert.equal(await deck.locator('.wrapped-illustration img').evaluate(img => img.decode().then(() => img.naturalWidth > 0)), true);
+        assert.match(await deck.locator('.wrapped-summary-highlights').textContent(), /Synthetic Ensemble/);
+        await screenshot('wrapped-finale-desktop');
+
+        await page.setViewportSize({ width: 390, height: 740 });
+        await screenshot('wrapped-finale-mobile');
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        assert.equal(await wrapped.locator('.wrapped-navigation').evaluate(node => {
+            const controls = node.getBoundingClientRect();
+            const scrollport = node.closest('.popup-body').getBoundingClientRect();
+            const stage = node.previousElementSibling.getBoundingClientRect();
+            return controls.top >= stage.bottom && controls.bottom <= scrollport.bottom + 1;
+        }), true, 'Finale controls should fit below the mobile slide scrollport.');
+        assert.ok(await wrapped.locator('.wrapped-stage').evaluate(node => {
+            node.scrollTop = node.scrollHeight;
+            return node.scrollTop;
+        }) > 0);
+        await jumpTo('world-of-words');
+        const down = { pointerType: 'touch', pointerId: 1, isPrimary: true, clientX: 180, clientY: 100 };
+        await deck.dispatchEvent('pointerdown', down);
+        await deck.dispatchEvent('pointerup', { ...down, clientX: 175, clientY: 200 });
+        assert.equal(await deck.getAttribute('data-slide-id'), 'world-of-words');
+        await deck.dispatchEvent('pointerdown', down);
+        await deck.dispatchEvent('pointerup', { ...down, clientX: 70, clientY: 105 });
+        assert.equal(await deck.getAttribute('data-slide-id'), 'leading-role');
+        await jumpTo('world-of-words');
+        const originalTheme = await page.locator('#themes').inputValue();
+        const originalCss = await page.locator('#customCSS').inputValue();
+        const applyTheme = theme => page.evaluate(value => globalThis.jQuery('#themes').val(value).trigger('change'), theme);
+        await applyTheme('Dark Lite');
+        assert.equal(await shelf.evaluate(node => getComputedStyle(node).borderBottomColor), 'rgb(225, 138, 36)');
+        const baseFont = await deck.evaluate(node => parseFloat(getComputedStyle(node).fontSize));
+        await applyTheme('Synthetic Light');
+        assert.equal(await shelf.evaluate(node => getComputedStyle(node).borderBottomColor), 'rgb(22, 66, 82)');
+        assert.ok(await deck.evaluate(node => parseFloat(getComputedStyle(node).fontSize)) > baseFont);
+        const applyCss = value => page.evaluate(css => globalThis.jQuery('#customCSS').val(css).trigger('input'), value);
+        await applyCss(`${originalCss}\n.wrapped-container { --wrapped-accent: rgb(32, 67, 107); --wrapped-surface: transparent; font-family: Georgia, serif; }`);
+        assert.equal(await shelf.evaluate(node => getComputedStyle(node).borderBottomColor), 'rgb(32, 67, 107)');
+        assert.equal(await deck.evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
+        assert.match(await deck.evaluate(node => getComputedStyle(node).fontFamily), /Georgia/);
+        await jumpTo('your-story-continues');
+        assert.equal(await deck.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        await applyTheme(originalTheme);
+        await applyCss(originalCss);
+        assert.equal(downloads, initialDownloads);
+        await wrapped.getByRole('button', { name: 'Exit Wrapped' }).click();
+        await popup.waitFor({ state: 'detached' });
+
+        const largeWords = 1_000_000_000_000;
+        for (let index = 0; index < 64; index++) {
+            const words = index === 0 ? largeWords : 1;
+            const counts = { ...report.unattributed.combined, characterWords: words, words, characterMessages: 1, messages: 1, activeDays: 1, activeChats: 1 };
+            report.characters.push({
+                id: createHash('sha256').update(`extra-stats-${index}`).digest('hex'),
+                name: `Synthetic extra ${index}`, combined: counts, group: counts, individual: report.unattributed.individual,
+            });
+            for (const scope of ['combined', 'group']) {
+                const totals = report.totals[scope];
+                totals.characterWords += words;
+                totals.words += words;
+                totals.characterMessages++;
+                totals.messages++;
+            }
+        }
+        report.generatedAt = '2026-01-02T00:00:00.000Z';
+        status.reportGeneratedAt = report.generatedAt;
+        status.reportId = status.jobId = 'wrapped-large-fixture';
+        await page.locator('.userStatsButton').click();
+        const totalWords = new Intl.NumberFormat('en-US').format(report.totals.combined.words);
+        await popup.getByRole('tabpanel').getByText(totalWords, { exact: true }).waitFor();
+        await popup.getByRole('tab', { name: 'Characters' }).click();
+        assert.equal(await popup.locator('.stats-character-row').count(), 24);
+        await popup.getByRole('button', { name: 'Show more characters' }).click();
+        assert.equal(await popup.locator('.stats-character-row').count(), 48);
+        await popup.locator('.popup-button-ok').click();
+        await popup.waitFor({ state: 'detached' });
+        await page.locator('dialog.popup').filter({ has: page.locator('.userStatsButton') }).locator('.popup-button-ok').click();
+        await drawer.click();
+    } finally {
+        await page.unroute(statusRoute);
+        await page.unroute(downloadRoute);
+        await page.emulateMedia({ reducedMotion: 'no-preference' });
+        await page.setViewportSize(viewport);
+    }
+}
+
+/** Opens Wrapped in locales with long controls and reordered progress placeholders. */
+async function testWrappedLocalization(page) {
+    const report = await readWrappedFixture('wrapped-synthetic-reference');
+    report.range.startDate = '2026-02-01';
+    report.range.endDate = '2026-05-31';
+    report.counting.undated = 'excluded';
+    const statusRoute = '**/api/stats/report/status';
+    const downloadRoute = '**/api/stats/report/download';
+    await page.route(statusRoute, route => route.fulfill({ json: {
+        jobId: 'wrapped-localized-fixture', state: 'completed', reportId: 'wrapped-localized-fixture',
+        reportGeneratedAt: report.generatedAt, nextEligibleAt: null,
+    } }));
+    await page.route(downloadRoute, route => route.fulfill({ json: report }));
+    try {
+        await page.setViewportSize({ width: 390, height: 740 });
+        for (const language of ['fr-fr', 'ja-jp']) {
+            const locale = JSON.parse(await fs.readFile(path.join(projectRoot, 'public', 'locales', `${language}.json`), 'utf8'));
+            await page.evaluate(value => localStorage.setItem('language', value), language);
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await page.waitForFunction(() => Boolean(globalThis.SillyTavern?.getContext().SlashCommandParser.commands['stmb-highest']));
+            await page.locator('#user-settings-button .drawer-toggle').click();
+            await page.locator('#account_button').click();
+            await page.locator('.userStatsButton').click();
+            const popup = page.locator('dialog.popup').filter({ has: page.locator('.accountStatsForm') });
+            const entry = popup.getByRole('button', { name: 'Aikobots Wrapped' });
+            await entry.click();
+            const wrapped = popup.locator('.wrapped-container');
+            await wrapped.getByRole('heading', { name: locale['A World of Words'] }).waitFor();
+            const expected = await page.evaluate(localeName => ({
+                words: new Intl.NumberFormat(localeName).format(952935),
+                share: new Intl.NumberFormat(localeName, { style: 'percent', maximumFractionDigits: 1 }).format(739420 / 952935),
+                dates: new Intl.DateTimeFormat(localeName, { dateStyle: 'medium', timeZone: 'UTC' }).formatRange(new Date('2026-02-01'), new Date('2026-05-31')),
+            }), language);
+            assert.equal(await wrapped.locator('.wrapped-value').first().textContent(), expected.words);
+            assert.ok((await wrapped.locator('.wrapped-selection').textContent()).includes(expected.dates));
+            assert.equal(await wrapped.locator('.wrapped-position').textContent(), locale['Slide ${0} of ${1}'].replace('${0}', '1').replace('${1}', '12'));
+            await wrapped.getByLabel(locale['Go to slide']).selectOption('11');
+            assert.equal(await wrapped.locator('.wrapped-archetype .wrapped-value').first().textContent(), expected.share);
+            const longControl = wrapped.getByRole('button', { name: locale['Return to dashboard'] });
+            assert.equal(await longControl.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+            await wrapped.getByRole('button', { name: locale['Exit Wrapped'] }).click();
+            await popup.waitFor({ state: 'detached' });
+        }
+    } finally {
+        await page.unroute(statusRoute);
+        await page.unroute(downloadRoute);
+    }
 }
 
 /** Exercises the shared parameters dialog and provider isolation using the production bundle. */
@@ -1042,6 +1273,15 @@ try {
     settings.stmb_settings.profiles[settings.stmb_settings.defaultProfile].modelOverride = 'gpt-4o-mini';
     settings.extension_settings.disabledExtensions = ['tts'];
     await fs.writeFile(settingsPath, `${JSON.stringify(settings, null, 4)}\n`);
+    if (accountStatsOnly) {
+        const themePath = path.join(dataRoot, 'default-user', 'themes');
+        const theme = JSON.parse(await fs.readFile(path.join(themePath, 'Dark Lite.json'), 'utf8'));
+        await fs.writeFile(path.join(themePath, 'Synthetic Light.json'), JSON.stringify({
+            ...theme, name: 'Synthetic Light', main_text_color: 'rgba(28, 37, 46, 1)',
+            blur_tint_color: 'rgba(245, 244, 240, 1)', quote_text_color: 'rgba(22, 66, 82, 1)',
+            font_scale: 1.35, mobile_font_scale: 1.35,
+        }));
+    }
     const worldsPath = path.join(dataRoot, 'default-user', 'worlds');
     await fs.mkdir(worldsPath, { recursive: true });
     await fs.writeFile(path.join(worldsPath, '9Z Universe Smoke.json'), JSON.stringify({ entries: { 0: { uid: 0, content: 'SYNTHETIC_SECURE_DIRECTORY_ENTRY' } } }));
@@ -1110,6 +1350,8 @@ try {
     if (accountStatsOnly) {
         assert.equal(requests.some(request => request.includes('/account-stats-')), false);
         await testAccountStats(page, dataRoot);
+        await testWrappedPresentation(page);
+        await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
     } else if (process.argv.includes('--stmb-clips')) {
         await testChatExtractor(page);

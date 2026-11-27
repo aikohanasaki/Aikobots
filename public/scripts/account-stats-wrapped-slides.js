@@ -1,19 +1,13 @@
 import { deriveStatsMetrics, selectStatsScope, statsRatio } from './account-stats-presentation.js';
+import { CONCISE_WORDS, DETAILED_WORDS, WRAPPED_MINIMUMS as MINIMUMS, dominantChatScope, selectWrappedArchetypes, selectWrappedMilestones } from './account-stats-wrapped-insights.js';
 import { selectWrappedCandidates } from './account-stats-wrapped-selection.js';
 
 const ALL_SCOPES = ['combined', 'individual', 'group'];
-const MINIMUMS = {
-    characterMessages: 1,
-    characterAverageMessages: 10,
-    userStyleMessages: 20,
-    chatPreferenceMessages: 100,
-    activeDays: 3,
-};
-const CONCISE_WORDS = 20;
-const DETAILED_WORDS = 60;
 const DOMINANT_SHARE = 0.65;
-const DOMINANT_MARGIN = 0.20;
-const MIN_LOREBOOK_COLLECTION = 10;
+const scopeAwards = {
+    individual: { id: 'duet-partner', title: 'The Duet Partner', label: 'Character words in individual chats', icon: 'fa-user' },
+    group: { id: 'ensemble-star', title: 'The Ensemble Star', label: 'Character words in group chats', icon: 'fa-users' },
+};
 
 /** Finds a unique leader whose rank would survive assigning every unattributed word to a rival. */
 function leadingCharacter(characters, scope, unattributedWords) {
@@ -53,10 +47,17 @@ function longestAverageReply(characters, scope) {
     return qualifying >= 2 ? winner : null;
 }
 
-function scopePreference(id, title, scopeName, icon) {
-    const scopeMetric = `${scopeName}WordProportion`;
-    const otherName = scopeName === 'group' ? 'individual' : 'group';
-    const advantage = ({ metrics }) => statsRatio(metrics[`${scopeName}Words`] - metrics[`${otherName}Words`], metrics.words);
+function scopeComparison({ metrics }) {
+    return {
+        items: [
+            ['Words in individual chats', metrics.individualWords],
+            ['Words in group chats', metrics.groupWords],
+        ],
+        note: 'Activity can overlap between chat scopes.',
+    };
+}
+
+function scopePreference(id, title, scopeName, icon, description) {
     return {
         id,
         category: 'adaptive',
@@ -64,25 +65,19 @@ function scopePreference(id, title, scopeName, icon) {
         position: 20,
         priority: 15,
         scopes: ['combined'],
-        requiredMetrics: [scopeMetric],
+        requiredMetrics: ['scopeWordLead'],
         minimums: { messages: MINIMUMS.chatPreferenceMessages },
         redundancyGroup: 'chat-scope-preference',
         requireCompleteChats: true,
         title,
         icon,
-        eligible: context => context.metrics[scopeMetric] >= DOMINANT_SHARE && advantage(context) >= DOMINANT_MARGIN,
-        relevance: advantage,
-        render: ({ metrics }) => ({
-            items: [
-                ['Words in individual chats', metrics.individualWords],
-                ['Words in group chats', metrics.groupWords],
-            ],
-            note: 'Activity can overlap between chat scopes.',
-        }),
+        eligible: ({ metrics }) => dominantChatScope(metrics, DOMINANT_SHARE) === scopeName,
+        relevance: ({ metrics }) => Math.abs(metrics.scopeWordLead),
+        render: context => ({ ...scopeComparison(context), description }),
     };
 }
 
-function writingStyle(id, title, eligible) {
+function writingStyle(id, title, description, eligible) {
     return {
         id,
         category: 'adaptive',
@@ -102,7 +97,74 @@ function writingStyle(id, title, eligible) {
                 ['Average words per user message', metrics.averageUserMessageLength],
                 ['User-authored words', metrics.userWords],
             ],
+            description,
         }),
+    };
+}
+
+/** Combines scope awards when their winner already anchors this spotlight. */
+function wordAwards(character, scopes) {
+    return {
+        awardIds: scopes.map(scope => scopeAwards[scope].id),
+        items: scopes.map(scope => [scopeAwards[scope].label, character[scope].characterWords]),
+    };
+}
+
+function scopeSpotlight(scopeName, position) {
+    const award = scopeAwards[scopeName];
+    return {
+        id: award.id,
+        category: 'adaptive',
+        insightCategory: 'character-awards',
+        position,
+        priority: 17,
+        scopes: ['combined'],
+        requiredMetrics: ['characterWords'],
+        requireCompleteChats: true,
+        redundancyGroup: `character-output-ranking-${scopeName}`,
+        title: award.title,
+        icon: award.icon,
+        eligible: ({ leader, scopeLeaders }) => {
+            const winner = scopeLeaders[scopeName];
+            return winner && winner.id !== leader?.id
+                && (scopeName === 'group' || winner.id !== scopeLeaders.group?.id);
+        },
+        featuredCharacter: ({ scopeLeaders }) => scopeLeaders[scopeName].id,
+        render: ({ scopeLeaders }) => {
+            const winner = scopeLeaders[scopeName];
+            const scopes = Object.keys(scopeAwards).filter(scope => scopeLeaders[scope]?.id === winner.id);
+            return { characterName: winner.name, ...wordAwards(winner, scopes) };
+        },
+    };
+}
+
+function contributionSlide(id, title, isSpark) {
+    return {
+        id,
+        category: 'adaptive',
+        insightCategory: 'collaborative-writing',
+        position: 32,
+        priority: isSpark ? 17 : 11,
+        scopes: ALL_SCOPES,
+        requiredMetrics: ['userWordContribution', 'characterWordContribution', 'characterToUserWordRatio'],
+        minimums: { userMessages: MINIMUMS.userStyleMessages, characterWords: 1 },
+        requireCompleteChats: true,
+        redundancyGroup: 'writing-contribution',
+        title,
+        icon: isSpark ? 'fa-bolt' : 'fa-pen-nib',
+        eligible: ({ metrics }) => !isSpark || metrics.characterToUserWordRatio >= 8,
+        render: ({ metrics }) => isSpark ? {
+            items: [
+                ['Character words per user word', metrics.characterToUserWordRatio],
+                ['User-authored words', metrics.userWords],
+            ],
+            description: 'You provide the spark. Your characters bring the fireworks.',
+        } : {
+            items: [
+                ['User share of words', metrics.userWordContribution, 'percent'],
+                ['Character share of words', metrics.characterWordContribution, 'percent'],
+            ],
+        },
     };
 }
 
@@ -138,15 +200,90 @@ const slides = [
         icon: 'fa-crown',
         eligible: ({ leader, scope }) => leader?.[scope].characterMessages >= MINIMUMS.characterMessages,
         featuredCharacter: ({ leader }) => leader.id,
-        render: ({ leader, scope }) => ({
-            characterName: leader.name,
-            items: [['Character words', leader[scope].characterWords]],
+        render: ({ leader, scope, scopeLeaders }) => {
+            if (scope !== 'combined') {
+                return { title: scopeAwards[scope].title, icon: scopeAwards[scope].icon, characterName: leader.name, ...wordAwards(leader, [scope]) };
+            }
+            const matchingScopes = Object.keys(scopeAwards).filter(name => scopeLeaders[name]?.id === leader.id);
+            const awards = wordAwards(leader, matchingScopes);
+            return {
+                characterName: leader.name,
+                awardIds: ['leading-role', ...awards.awardIds],
+                items: [['Character words', leader.combined.characterWords], ...awards.items],
+            };
+        },
+    },
+    scopeSpotlight('individual', 12),
+    scopeSpotlight('group', 13),
+    scopePreference('group-heavy', 'More words in group chats', 'group', 'fa-users', 'Three is a crowd worth writing about.'),
+    scopePreference('individual-heavy', 'More words in individual chats', 'individual', 'fa-user', 'Some stories unfold one-on-one.'),
+    {
+        id: 'balanced-chat-activity',
+        category: 'adaptive',
+        insightCategory: 'chat-scope-activity',
+        position: 20,
+        priority: 14,
+        scopes: ['combined'],
+        requiredMetrics: ['groupWordProportion', 'individualWordProportion'],
+        minimums: { messages: MINIMUMS.chatPreferenceMessages },
+        redundancyGroup: 'chat-scope-preference',
+        requireCompleteChats: true,
+        title: 'The Best of Both Worlds',
+        icon: 'fa-masks-theater',
+        eligible: ({ metrics }) => metrics.groupWordProportion >= 0.25 && metrics.individualWordProportion >= 0.25
+            && !dominantChatScope(metrics, DOMINANT_SHARE),
+        render: scopeComparison,
+    },
+    writingStyle('concise-contributions', 'Concise contributions', 'A few words from you can set a scene in motion.',
+        ({ metrics }) => metrics.averageUserMessageLength <= CONCISE_WORDS),
+    writingStyle('detailed-contributions', 'Detailed contributions', 'You give your scenes room for detail.',
+        ({ metrics }) => metrics.averageUserMessageLength >= DETAILED_WORDS),
+    contributionSlide('written-together', 'Written Together', false),
+    contributionSlide('provide-the-spark', 'You Provide the Spark', true),
+    {
+        id: 'finding-your-voice',
+        category: 'adaptive',
+        insightCategory: 'personal-writing',
+        position: 34,
+        priority: 11,
+        scopes: ALL_SCOPES,
+        requiredMetrics: ['personallyAuthoredNovels'],
+        minimums: { userWords: 1_000, userMessages: MINIMUMS.userStyleMessages },
+        requireCompleteChats: true,
+        redundancyGroup: 'personal-word-equivalents',
+        title: 'Finding Your Voice',
+        icon: 'fa-feather',
+        render: ({ metrics }) => ({
+            items: [
+                ['User-authored words', metrics.userWords],
+                ['Personally authored novel equivalents', metrics.personallyAuthoredNovels],
+            ],
+            note: 'Novel equivalents use an estimated 80,000 words per novel.',
         }),
     },
-    scopePreference('group-heavy', 'More words in group chats', 'group', 'fa-users'),
-    scopePreference('individual-heavy', 'More words in individual chats', 'individual', 'fa-user'),
-    writingStyle('concise-contributions', 'Concise contributions', ({ metrics }) => metrics.averageUserMessageLength <= CONCISE_WORDS),
-    writingStyle('detailed-contributions', 'Detailed contributions', ({ metrics }) => metrics.averageUserMessageLength >= DETAILED_WORDS),
+    {
+        id: 'storytelling-equivalents',
+        category: 'adaptive',
+        insightCategory: 'storytelling-comparisons',
+        position: 36,
+        priority: 13,
+        scopes: ALL_SCOPES,
+        requiredMetrics: ['readingMinutes', 'audiobookMinutes', 'printedPages', 'chapters'],
+        minimums: { readingMinutes: 60 },
+        requireCompleteChats: true,
+        redundancyGroup: 'collaborative-word-equivalents',
+        title: 'Quite the Reading Marathon',
+        icon: 'fa-headphones',
+        render: ({ metrics }) => ({
+            items: [
+                ['Estimated reading hours', metrics.readingMinutes / 60],
+                ['Estimated audiobook hours', metrics.audiobookMinutes / 60],
+                ['Printed page equivalents', metrics.printedPages],
+                ['Chapter equivalents', metrics.chapters],
+            ],
+            note: 'These estimates describe the text length. Actual reading and play time vary.',
+        }),
+    },
     {
         id: 'longest-average-reply',
         category: 'adaptive',
@@ -163,12 +300,28 @@ const slides = [
         featuredCharacter: ({ longestReply }) => longestReply.character.id,
         render: ({ longestReply, scope }) => ({
             characterName: longestReply.character.name,
+            awardIds: ['monologuer'],
             items: [
                 ['Average words per message', longestReply.average],
                 ['Character messages', longestReply.character[scope].characterMessages],
             ],
             note: 'Only characters with enough retained replies are compared.',
         }),
+    },
+    {
+        id: 'cast-of-characters',
+        category: 'adaptive',
+        insightCategory: 'character-cast',
+        position: 45,
+        priority: 12,
+        scopes: ALL_SCOPES,
+        requiredMetrics: ['participatingCharacters'],
+        minimums: { participatingCharacters: 3 },
+        requireCompleteChats: true,
+        redundancyGroup: 'cast-size',
+        title: 'Your Cast of Characters',
+        icon: 'fa-masks-theater',
+        render: ({ metrics }) => ({ items: [['Participating characters', metrics.participatingCharacters]] }),
     },
     {
         id: 'writing-rhythm',
@@ -191,21 +344,24 @@ const slides = [
         }),
     },
     {
-        id: 'novel-length-milestone',
+        id: 'storytelling-milestones',
         category: 'adaptive',
         insightCategory: 'milestones',
         position: 55,
         priority: 16,
         scopes: ALL_SCOPES,
-        requiredMetrics: ['collaborativeNovels'],
-        requireCompleteChats: true,
-        redundancyGroup: 'collaborative-word-equivalents',
-        title: 'A novel’s worth of words',
+        requiredMetrics: [],
+        redundancyGroup: 'storytelling-milestones',
+        title: 'Look How Far You’ve Come',
         icon: 'fa-star',
-        eligible: ({ metrics }) => metrics.collaborativeNovels >= 1,
-        render: ({ metrics }) => ({
-            items: [['Collaborative novel equivalents', metrics.collaborativeNovels]],
-            note: 'Novel equivalents use an estimated 80,000 words per novel.',
+        eligible: ({ milestones }) => milestones.length > 0,
+        featuredCharacter: ({ milestones }) => milestones.find(entry => entry.characterId)?.characterId,
+        render: ({ milestones, leader }) => ({
+            milestones,
+            characterName: milestones.some(entry => entry.characterId) ? leader.name : undefined,
+            description: milestones.find(entry => entry.family === 'collaborative')?.title,
+            items: milestones.map(entry => [entry.family === 'collaborative' ? 'Collaborative words' : entry.title, entry.threshold]),
+            note: 'Milestones use the retained activity in this report.',
         }),
     },
     {
@@ -216,13 +372,17 @@ const slides = [
         priority: 8,
         scopes: ALL_SCOPES,
         requiredMetrics: ['lorebookTotal'],
-        minimums: { lorebookTotal: MIN_LOREBOOK_COLLECTION },
+        minimums: { lorebookTotal: MINIMUMS.lorebooks },
         redundancyGroup: 'lorebook-inventory',
         title: 'Building your worlds',
         icon: 'fa-globe',
         eligible: ({ lorebooks }) => lorebooks.complete,
-        render: ({ metrics }) => ({
-            items: [['Owned and co-owned lorebooks', metrics.lorebookTotal]],
+        render: ({ metrics, collectionMilestone }) => ({
+            items: [
+                ['Owned and co-owned lorebooks', metrics.lorebookTotal],
+                ['Lorebook collection milestone', collectionMilestone.threshold],
+            ],
+            milestones: [collectionMilestone],
             note: 'This collection is independent of the selected date range and chat scope.',
         }),
     },
@@ -249,19 +409,32 @@ const slides = [
 /** Evaluates eligibility and priority before preparing the selected slides for rendering. */
 export function selectWrappedSlides(report, scope) {
     const { totals, characters, unattributed, completeness, lorebooks } = selectStatsScope(report, scope);
+    const leaderFor = name => leadingCharacter(characters, name, report.unattributed[name].characterWords);
+    const leader = completeness.chatsComplete ? leaderFor(scope) : null;
+    const scopeLeaders = completeness.chatsComplete && scope === 'combined'
+        ? { individual: leaderFor('individual'), group: leaderFor('group') }
+        : {};
     const context = {
         scope,
         lorebooks,
+        completeness,
+        leader,
+        scopeLeaders,
         metrics: {
             ...totals,
             ...deriveStatsMetrics(totals, report.totals),
             individualWords: report.totals.individual.words,
             groupWords: report.totals.group.words,
+            scopeWordLead: statsRatio(report.totals.group.words - report.totals.individual.words, report.totals.combined.words),
             lorebookTotal: lorebooks.total,
+            leaderWords: leader?.[scope].characterWords,
+            participatingCharacters: characters.filter(character => character[scope].activeChats > 0 || character[scope].messages > 0).length,
         },
-        leader: completeness.chatsComplete ? leadingCharacter(characters, scope, unattributed.characterWords) : null,
         longestReply: completeness.chatsComplete && !unattributed.characterMessages ? longestAverageReply(characters, scope) : null,
     };
+    const milestones = selectWrappedMilestones(context);
+    context.milestones = milestones.chat;
+    context.collectionMilestone = milestones.collection;
     const candidates = slides
         .filter(slide => slide.scopes.includes(scope)
             && (!slide.requireCompleteChats || completeness.chatsComplete)
@@ -279,6 +452,7 @@ export function selectWrappedSlides(report, scope) {
         title: slide.title,
         icon: slide.icon,
         featuredCharacterId: slide.featuredCharacterId,
+        ...(slide.category === 'closing' ? { archetypes: selectWrappedArchetypes(context) } : {}),
         ...slide.render(context),
     }));
 }

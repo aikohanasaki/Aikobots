@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "range": {"startDate": null, "endDate": null, "timeZone": "UTC", "locale": "en"},
+  "startedAt": "2026-01-01T00:00:00.000Z",
+  "generatedAt": "2026-01-01T00:00:00.000Z",
+  "counting": {
+    "source": "retained_selected_messages",
+    "deduplication": "uuid_text_and_speaker_per_scope",
+    "undated": "included",
+    "zoneLessDates": "stored_calendar_date",
+    "lorebooks": "current_owned_and_co_owned"
+  },
+  "totals": {
+    "combined": {"userMessages":2041,"userWords":62740,"characterMessages":2307,"characterWords":890195,"activeChats":8,"messages":4348,"words":952935,"activeDays":34},
+    "individual": {"userMessages":441,"userWords":12740,"characterMessages":507,"characterWords":200775,"activeChats":3,"messages":948,"words":213515,"activeDays":14},
+    "group": {"userMessages":1600,"userWords":50000,"characterMessages":1800,"characterWords":689420,"activeChats":5,"messages":3400,"words":739420,"activeDays":24}
+  },
+  "characters": [
+    {
+      "id": "1111111111111111111111111111111111111111111111111111111111111111",
+      "name": "Synthetic Ensemble",
+      "individual": {"userMessages":4,"userWords":140,"characterMessages":1,"characterWords":330,"activeChats":1,"messages":5,"words":470,"activeDays":1},
+      "group": {"userMessages":0,"userWords":0,"characterMessages":1200,"characterWords":463819,"activeChats":4,"messages":1200,"words":463819,"activeDays":24},
+      "combined": {"userMessages":4,"userWords":140,"characterMessages":1201,"characterWords":464149,"activeChats":5,"messages":1205,"words":464289,"activeDays":24}
+    },
+    {
+      "id": "2222222222222222222222222222222222222222222222222222222222222222",
+      "name": "Synthetic Duet",
+      "individual": {"userMessages":400,"userWords":11700,"characterMessages":490,"characterWords":193778,"activeChats":2,"messages":890,"words":205478,"activeDays":14},
+      "group": {"userMessages":0,"userWords":0,"characterMessages":0,"characterWords":0,"activeChats":0,"messages":0,"words":0,"activeDays":0},
+      "combined": {"userMessages":400,"userWords":11700,"characterMessages":490,"characterWords":193778,"activeChats":2,"messages":890,"words":205478,"activeDays":14}
+    },
+    {
+      "id": "3333333333333333333333333333333333333333333333333333333333333333",
+      "name": "Synthetic Orator",
+      "individual": {"userMessages":30,"userWords":750,"characterMessages":10,"characterWords":4000,"activeChats":1,"messages":40,"words":4750,"activeDays":7},
+      "group": {"userMessages":0,"userWords":0,"characterMessages":199,"characterWords":81063,"activeChats":2,"messages":199,"words":81063,"activeDays":10},
+      "combined": {"userMessages":30,"userWords":750,"characterMessages":209,"characterWords":85063,"activeChats":3,"messages":239,"words":85813,"activeDays":10}
+    },
+    {
+      "id": "4444444444444444444444444444444444444444444444444444444444444444",
+      "name": "Synthetic Supporting Cast",
+      "individual": {"userMessages":7,"userWords":150,"characterMessages":6,"characterWords":2667,"activeChats":1,"messages":13,"words":2817,"activeDays":3},
+      "group": {"userMessages":0,"userWords":0,"characterMessages":401,"characterWords":144538,"activeChats":2,"messages":401,"words":144538,"activeDays":18},
+      "combined": {"userMessages":7,"userWords":150,"characterMessages":407,"characterWords":147205,"activeChats":3,"messages":414,"words":147355,"activeDays":18}
+    }
+  ],
+  "unattributed": {
+    "combined": {"userMessages":0,"userWords":0,"characterMessages":0,"characterWords":0,"activeChats":0,"messages":0,"words":0,"activeDays":0},
+    "individual": {"userMessages":0,"userWords":0,"characterMessages":0,"characterWords":0,"activeChats":0,"messages":0,"words":0,"activeDays":0},
+    "group": {"userMessages":0,"userWords":0,"characterMessages":0,"characterWords":0,"activeChats":0,"messages":0,"words":0,"activeDays":0}
+  },
+  "lorebooks": {"total": 9, "bound": 7, "unbound": 2, "complete": true},
+  "completeness": {"chatsComplete": true, "unreadableDirectories": 0, "unreadableChats": 0, "unreadableRecords": 0, "undatedMessages": 0}
+}

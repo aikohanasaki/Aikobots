@@ -1,0 +1,110 @@
+{
+  "slideIds": [
+    "world-of-words",
+    "leading-role",
+    "duet-partner",
+    "group-heavy",
+    "provide-the-spark",
+    "finding-your-voice",
+    "storytelling-equivalents",
+    "longest-average-reply",
+    "cast-of-characters",
+    "writing-rhythm",
+    "storytelling-milestones",
+    "your-story-continues"
+  ],
+  "archetypeId": "ensemble-director",
+  "secondaryTraitId": "saga-weaver",
+  "awards": [
+    {
+      "id": "leading-role",
+      "characterId": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "id": "ensemble-star",
+      "characterId": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "id": "duet-partner",
+      "characterId": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "id": "monologuer",
+      "characterId": "3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  ],
+  "milestones": [
+    {
+      "id": "collaborative-400000",
+      "threshold": 400000,
+      "value": 952935,
+      "characterId": null
+    },
+    {
+      "id": "personal-50000",
+      "threshold": 50000,
+      "value": 62740,
+      "characterId": null
+    }
+  ],
+  "slideValues": [
+    [
+      952935,
+      11.9116875
+    ],
+    [
+      464149,
+      463819
+    ],
+    [
+      193778
+    ],
+    [
+      213515,
+      739420
+    ],
+    [
+      14.18863563914568,
+      62740
+    ],
+    [
+      62740,
+      0.78425
+    ],
+    [
+      63.528999999999996,
+      105.88166666666666,
+      3811.74,
+      317.645
+    ],
+    [
+      407,
+      209
+    ],
+    [
+      4
+    ],
+    [
+      34,
+      28027.5
+    ],
+    [
+      400000,
+      50000
+    ],
+    [
+      952935,
+      62740,
+      4348,
+      34
+    ]
+  ],
+  "archetypeEvidence": [
+    [
+      0.7759395971393642
+    ],
+    [
+      952935
+    ]
+  ]
+}

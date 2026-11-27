@@ -73,27 +73,49 @@
             <div>
                 <h3 id="stats-wrapped-title" data-i18n="Aikobots Wrapped">Aikobots Wrapped</h3>
                 <p class="wrapped-selection"></p>
+                <p class="wrapped-incomplete" data-i18n="Chat statistics are incomplete." hidden>Chat statistics are incomplete.</p>
             </div>
             <button type="button" class="menu_button wrapped-exit" data-i18n="Exit Wrapped">Exit Wrapped</button>
         </header>
-        <p class="wrapped-incomplete" data-i18n="Chat statistics are incomplete." hidden>Chat statistics are incomplete.</p>
-        <div class="wrapped-slide">
-            <i class="wrapped-decoration" aria-hidden="true"></i>
-            <h4 class="wrapped-headline" tabindex="-1"></h4>
-            <p class="wrapped-featured" hidden></p>
-            <dl class="wrapped-values"></dl>
-            <p class="wrapped-note" hidden></p>
+        <div class="wrapped-stage">
+            <div class="wrapped-slide">
+                <header class="wrapped-slide-header">
+                    <h4 class="wrapped-headline" tabindex="-1"></h4>
+                    <p class="wrapped-description" hidden></p>
+                </header>
+                <div class="wrapped-art" aria-hidden="true">
+                    <i class="wrapped-decoration"></i>
+                    <div class="wrapped-illustration"></div>
+                </div>
+                <p class="wrapped-featured" hidden></p>
+                <div class="wrapped-metrics">
+                    <dl class="wrapped-values"></dl>
+                    <p class="wrapped-note" hidden></p>
+                </div>
+                <section class="wrapped-archetypes" hidden>
+                    <h5 data-i18n="Your Storytelling Archetype">Your Storytelling Archetype</h5>
+                    <div class="wrapped-archetype-details"></div>
+                </section>
+                <div class="wrapped-summary-highlights" hidden></div>
+            </div>
         </div>
-        <div class="wrapped-progress">
-            <progress value="1" max="1" aria-label="Slide progress" data-i18n="[aria-label]Slide progress"></progress>
-            <span class="wrapped-position"></span>
-        </div>
-        <div class="wrapped-controls">
-            <button type="button" class="menu_button wrapped-previous" data-i18n="Previous">Previous</button>
-            <button type="button" class="menu_button wrapped-next" data-i18n="Next">Next</button>
-            <div class="wrapped-finale" hidden>
-                <button type="button" class="menu_button wrapped-replay" data-i18n="Replay">Replay</button>
-                <button type="button" class="menu_button wrapped-return" data-i18n="Return to dashboard">Return to dashboard</button>
+        <div class="wrapped-navigation">
+            <div class="wrapped-progress">
+                <progress value="1" max="1" aria-label="Slide progress" data-i18n="[aria-label]Slide progress"></progress>
+                <span class="wrapped-position"></span>
+                <label>
+                    <span data-i18n="Go to slide">Go to slide</span>
+                    <select class="wrapped-jump text_pole"></select>
+                </label>
+            </div>
+            <div class="wrapped-controls">
+                <button type="button" class="menu_button wrapped-previous" data-i18n="Previous">Previous</button>
+                <button type="button" class="menu_button wrapped-next" data-i18n="Next">Next</button>
+                <div class="wrapped-finale" hidden>
+                    <button type="button" class="menu_button wrapped-replay" data-i18n="Replay">Replay</button>
+                    <button type="button" class="menu_button wrapped-return" data-i18n="Return to dashboard">Return to dashboard</button>
+                    <button type="button" class="menu_button wrapped-export" data-i18n="Download statistics JSON">Download statistics JSON</button>
+                </div>
             </div>
         </div>
     </section>

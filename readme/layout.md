@@ -2,7 +2,7 @@
 
 Account Statistics exposes `.stats-dashboard`, `.stats-toolbar`, `.stats-tabs`, `.stats-card`, `.stats-avatar`, `.stats-character-row`, `.stats-character-details`, and `.stats-bar` for custom CSS. Override `--stats-accent` and `--stats-surface` on `.stats-dashboard` to adjust the bar color and card background. The defaults follow the active smart theme.
 
-Aikobots Wrapped exposes `.wrapped-container`, `.wrapped-slide`, `.wrapped-headline`, `.wrapped-value`, and `.wrapped-controls`. Target an individual slide with `.wrapped-slide[data-slide-id="world-of-words"]` or override `--wrapped-accent` and `--wrapped-surface` on `.wrapped-container`.
+Aikobots Wrapped exposes `.wrapped-container`, `.wrapped-slide`, `.wrapped-headline`, `.wrapped-value`, and `.wrapped-controls`. The slide scrolls inside `.wrapped-stage`, with `.wrapped-navigation` below it. Target an individual slide with `.wrapped-slide[data-slide-id="world-of-words"]` or a composition with `.wrapped-slide[data-layout="shelf"]`. Artwork and the finale expose `.wrapped-bookshelf`, `.wrapped-character-portrait`, `.wrapped-bar`, `.wrapped-archetype`, and `.wrapped-summary`. Override `--wrapped-accent`, `--wrapped-surface`, or `--wrapped-wash` on `.wrapped-container`.
 
 The built-in Claude caching control is a native select (`#automatic_prompt_cache_mode`) with Server default, Automatic, and Off choices. Its cache-lifetime select is active only for Automatic; the existing smart-theme supported/unsupported colors style model eligibility.
 
