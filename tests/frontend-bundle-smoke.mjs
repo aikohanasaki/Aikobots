@@ -192,6 +192,7 @@ async function testWrappedPoster(page, wrapped, report) {
     const save = dialog.locator('.wrapped-share-save');
     const personaName = await page.evaluate(() => globalThis.SillyTavern.getContext().name1);
     let privateSummary;
+    let defaultHeader;
     const writes = [];
     const observe = request => {
         const url = new URL(request.url());
@@ -210,6 +211,17 @@ async function testWrappedPoster(page, wrapped, report) {
             for (let bit = 0; bit < 4; bit++) await inputs.nth(bit).setChecked(Boolean(mask & (1 << bit)));
             await preview.waitFor();
             const summary = await preview.getAttribute('alt');
+            if (mask === 0 || mask === 2) {
+                const header = await preview.evaluate(img => {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = canvas.height = 32;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(img, 877, 98, 80, 80, 0, 0, 32, 32);
+                    return Array.from(ctx.getImageData(0, 0, 32, 32).data);
+                });
+                if (mask === 0) defaultHeader = header;
+                else assert.ok(header.some((value, i) => Math.abs(value - defaultHeader[i]) > 32), 'Selecting the persona avatar must change the header portrait.');
+            }
             if (mask === 0) privateSummary = summary;
             assert.ok(!report.characters.some(card => summary.includes(card.id) || summary.includes(card.name)));
             assert.equal(summary.split(' · ').includes(personaName), Boolean(mask & 1));

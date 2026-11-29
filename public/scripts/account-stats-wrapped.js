@@ -234,11 +234,10 @@ export function createStatsWrapped(root, { format, characterPortrait, personaPor
                 note: entry.family === 'lorebooks' ? translate('This collection is independent of the selected date range and chat scope.') : '',
             });
         }
-        if (options.personaName || options.personaImage) {
-            const identity = shareIdentity.persona(options.personaName, options.personaImage);
-            if (identity.name || identity.src) rows.push({ label: translate('Current persona'), icon: 'fa-feather', portraitType: 'personaImage', ...identity });
-        }
+        const persona = shareIdentity.persona(options.personaName, options.personaImage);
+        if (persona.name) rows.push({ label: translate('Current persona'), icon: 'fa-feather', name: persona.name });
         return {
+            personaSrc: persona.src,
             caption: caption.textContent,
             metrics: closing.items.map(([label, amount]) => [translate(label), format.number(amount)]),
             archetype: primary && { label: translate('Your Storytelling Archetype'), title: translate(primary.title), icon: primary.icon },

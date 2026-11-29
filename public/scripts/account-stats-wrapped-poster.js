@@ -13,7 +13,7 @@ async function artwork(src) {
 }
 
 /** Paints display fields only. Measure each row before committing the canvas height. */
-function paintPoster(data, preview, logo, hasIcons, portraitLabels) {
+function paintPoster(data, preview, headerImage, hasIcons, portraitLabels) {
     const canvas = document.createElement('canvas');
     canvas.width = WIDTH;
     const ctx = canvas.getContext('2d', { alpha: false });
@@ -92,7 +92,7 @@ function paintPoster(data, preview, logo, hasIcons, portraitLabels) {
     const width = WIDTH - INSET * 2;
     text('A I K O B O T S', INSET, 50, 30, 700, 640, accent);
     text('WRAPPED', INSET - 4, 92, 110, 900, 710);
-    portrait(logo, 917, 138, 90);
+    portrait(headerImage, 917, 138, 90);
     let y = text(data.caption, INSET, 259, 32, 600, width) + 32;
     const [[headline, number], ...support] = data.metrics;
     glyph('fa-book-open', 758, y - 10, 191, accent, 0.12);
@@ -185,20 +185,23 @@ export function createWrappedPoster(root, getDisplayData) {
         const version = revision;
         const options = Object.fromEntries(controls.map(input => [input.name, input.checked]));
         try {
-            const [data, logo, fonts] = await Promise.all([
-                getDisplayData(options), artwork('img/okia.png'), document.fonts.load(ICON_FONT).catch(() => []),
+            const [data, fonts] = await Promise.all([
+                getDisplayData(options), document.fonts.load(ICON_FONT).catch(() => []),
             ]);
             if (version !== revision) return;
-            await Promise.all(data.rows.map(async row => { row.image = await artwork(row.src); }));
+            const [persona, logo] = await Promise.all([
+                artwork(data.personaSrc), artwork('img/okia.png'),
+                ...data.rows.map(async row => { row.image = await artwork(row.src); }),
+            ]);
             if (version !== revision) return;
             const labels = Object.fromEntries(controls.map(input => [input.name, input.labels[0].textContent.trim()]));
-            const { canvas, description } = paintPoster(data, preview, logo, fonts.length > 0, labels);
+            const { canvas, description } = paintPoster(data, preview, persona ?? logo, fonts.length > 0, labels);
             const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
             if (version !== revision) return;
             if (!blob) throw new Error();
             downloadUrl = URL.createObjectURL(blob);
             const image = new Image(canvas.width, canvas.height);
-            image.alt = description;
+            image.alt = persona ? `${labels.personaImage} · ${description}` : description;
             image.src = downloadUrl;
             await image.decode();
             if (version !== revision) return;

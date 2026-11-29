@@ -31,9 +31,9 @@
     },
     {
       "name": "chunks/account-stats-wrapped.js",
-      "bytes": 34282,
-      "gzipBytes": 11459,
-      "sha256": "c1c1d88c43d3ce1326bbdb64aa0c7b890c626136893eecab1b5a63821ece0636"
+      "bytes": 34299,
+      "gzipBytes": 11482,
+      "sha256": "16c7b9e77b9ea247c4c61d4dea4459373fe26a7d6ecd005d825f615de7678ee1"
     },
     {
       "name": "chunks/builtins.js",
