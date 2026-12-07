@@ -240,6 +240,41 @@ it('retries only definitive unsupported Interactions responses once with the ori
     expect(response.body.choices[0].message.content).toBe('OK');
 });
 
+it.each([['latest', true], ['preserve_compatibility', false]])('recovers from an upstream 503 in %s mode', async (mode, stream) => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response('synthetic discarded body', { status: 503 }))
+        .mockImplementationOnce(async url => googleSuccess(url, stream));
+    const result = await run('makersuite', stream, { google_api_mode: mode, google_503_retries: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1]).toEqual(fetchMock.mock.calls[0]);
+    if (stream) {
+        expect(result.chunks.join('')).toContain('"googleRetry":{"attempt":1,"limit":1}');
+        expect(result.chunks.join('')).toContain('[DONE]');
+    } else {
+        expect(result.body.choices[0].message.content).toBe('OK');
+    }
+});
+
+it.each([[502, 0], [503, 0], [502, 3]])('preserves provider diagnostics for %s with a limit of %s', async (status, limit) => {
+    expect((await run('makersuite', false, { google_503_retries: 6 })).statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({
+        error: { code: 'SYNTHETIC_PROVIDER_ERROR', message: 'Synthetic provider error.' },
+    }), { status }));
+    const result = await run('makersuite', false, { model: 'gemini-2.0-flash', google_503_retries: limit });
+    expect(fetchMock.mock.calls[0][0]).toContain(':generateContent');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.body.error).toMatchObject({ code: 'SYNTHETIC_PROVIDER_ERROR', upstream_status: status });
+});
+
+it('does not repeat an Interactions POST after a 502', async () => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(null, { status: 502 }));
+    const result = await run('makersuite', true, { model: 'gemini-new-model', google_503_retries: 3 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/interactions$/);
+    expect(result.chunks.join('')).toContain('Google Interactions request failed.');
+    expect(result.chunks.join('')).not.toContain('googleRetry');
+});
+
 it('does not retry an authentication error', async () => {
     fetchMock.mockResolvedValue(new nodeFetch.Response(JSON.stringify({ error: { message: 'SYNTHETIC_SECURE_ENTRY' } }), { status: 401 }));
     const response = await run('makersuite', false, { model: 'gemini-new-model', messages: [{ role: 'user', content: 'SYNTHETIC_SECURE_ENTRY' }] });

@@ -116,6 +116,18 @@ describe('generation job store', () => {
         expect(databaseBytes.includes(Buffer.from('unexpected-field-sentinel'))).toBe(false);
     });
 
+    it('exposes non-stream retry progress to another worker for the same running job', async () => {
+        createGenerationJob({ id: 'retry', userHandle: 'alice', requestFingerprint: 'synthetic' });
+        markGenerationJobRunning('retry', 'alice');
+        const sink = new GenerationJobResponse('retry', 'alice', false);
+        sink.setGoogleRetry(1, 3);
+        const observer = await claimFromChildProcess('retry', 'alice', {});
+        expect(observer.claimed).toBe(false);
+        expect(observer.job.googleRetry).toEqual({ attempt: 1, limit: 3 });
+        expect(observer.job.result).toBeNull();
+        expect(getGenerationJob('retry', 'bob')).toBeNull();
+    });
+
     it('rejects a missing user handle instead of sharing an ownership key', () => {
         expect(() => createGenerationJob({
             id: 'abababab-abab-4bab-8bab-abababababab',

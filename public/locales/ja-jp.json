@@ -1,4 +1,7 @@
 {
+    "Automatic retries on 503": "503 エラー時の自動再試行回数",
+    "Google AI Studio returned 503. Retrying ${0} of ${1}…": "Google AI Studio が 503 を返しました。再試行中（${0}/${1} 回目）…",
+    "Google AI Studio is temporarily unavailable. Please try again manually.": "Google AI Studio は一時的に利用できません。手動でもう一度お試しください。",
     "Preview share image": "共有画像のプレビュー",
     "Include in image": "画像に含める項目",
     "Current persona name": "現在のペルソナ名",

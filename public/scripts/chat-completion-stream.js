@@ -1,3 +1,25 @@
+import { t } from './i18n.js';
+
+/** Keeps one retry toast per generation and suppresses replayed progress. */
+export function createGoogleRetryNotice() {
+    let notice;
+    let displayedAttempt = 0;
+    return {
+        show(progress) {
+            const { attempt, limit } = progress || {};
+            if (!Number.isInteger(attempt) || !Number.isInteger(limit) || attempt <= displayedAttempt || attempt > limit || limit > 5) return;
+            displayedAttempt = attempt;
+            const message = t`Google AI Studio returned 503. Retrying ${attempt} of ${limit}…`;
+            if (notice) notice.find('.toast-message').text(message);
+            else notice = toastr.info(message, '', { timeOut: 0, extendedTimeOut: 0 });
+        },
+        clear() {
+            if (notice) toastr.clear(notice);
+            notice = null;
+        },
+    };
+}
+
 /**
  * Consume a chat-completion SSE stream and accumulate text, swipes, state, and the final chunk.
  * Caller-specific behavior remains callback-driven.
@@ -25,6 +47,7 @@ export async function consumeChatCompletionStream(response, options) {
     const eventStream = createEventStream();
     response.body.pipeThrough(eventStream);
     const reader = eventStream.readable.getReader();
+    const googleRetry = createGoogleRetryNotice();
     const state = createState();
     const swipes = [];
     let text = '';
@@ -43,6 +66,11 @@ export async function consumeChatCompletionStream(response, options) {
             }
 
             const parsed = JSON.parse(rawData);
+            if (parsed?.x_sillytavern?.googleRetry) {
+                googleRetry.show(parsed.x_sillytavern.googleRetry);
+                continue;
+            }
+            googleRetry.clear();
             const chunkError = typeof handleChunkError === 'function' ? handleChunkError(parsed, response) : null;
             if (chunkError) {
                 throw chunkError;
@@ -83,6 +111,7 @@ export async function consumeChatCompletionStream(response, options) {
             }
         }
     } finally {
+        googleRetry.clear();
         reader.releaseLock();
     }
 

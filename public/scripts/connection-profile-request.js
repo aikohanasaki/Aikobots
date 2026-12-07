@@ -2,7 +2,7 @@ import { CONNECT_API_MAP } from '../script.js';
 import { extension_settings } from './extensions.js';
 import { ChatCompletionService } from './custom-request.js';
 import { t, translate } from './i18n.js';
-import { proxies } from './openai.js';
+import { oai_settings, proxies } from './openai.js';
 import { getAdditionalParameters } from './chat-completion-parameters.js';
 import { getPresetManager } from './preset-manager.js';
 import {
@@ -103,6 +103,7 @@ export function createConnectionProfileRequestSnapshot(profileId, overrides = {}
         profileId: String(profile.id),
         profileName: String(profile.name || ''),
         source: String(apiMap.source),
+        google_503_retries: apiMap.source === 'makersuite' ? oai_settings.google_503_retries : undefined,
         model,
         temperature,
         presetName: String(profile.preset || ''),
@@ -151,6 +152,7 @@ export function applyConnectionProfileSnapshot(generateData, snapshot, overrides
         ...generateData,
         ...structuredClone(snapshot.requestOverrides || {}),
         chat_completion_source: source,
+        google_503_retries: source === 'makersuite' ? snapshot.google_503_retries ?? 3 : undefined,
         model,
         temperature,
         automatic_prompt_cache_mode: providerOptions.automatic_prompt_cache_mode ?? 'inherit',

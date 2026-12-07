@@ -102,6 +102,7 @@ import {
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { requiresLegacyGoogleApi, toGoogleInteraction, fromGoogleInteraction, streamGoogleInteraction } from '../../google-interactions.js';
 import { prepareGoogleConversation } from '../../google-conversation-state.js';
+import { createGoogleGenerationFetch, parseRetryAfterHeader } from '../../google-generation-retry.js';
 import {
     CLAUDE_API_VERSION,
     getClaudeRequestPolicy,
@@ -787,28 +788,6 @@ function sanitizeProviderErrorMetadata(metadata) {
     return Object.keys(sanitized).length ? sanitized : undefined;
 }
 
-/**
- * @param {string | null | undefined} value
- * @returns {number | null}
- */
-function parseRetryAfterHeader(value) {
-    if (typeof value !== 'string' || !value.trim()) {
-        return null;
-    }
-
-    const normalized = value.trim();
-    const seconds = Number(normalized);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-        return Math.max(0, Math.round(seconds * 1000));
-    }
-
-    const dateMs = Date.parse(normalized);
-    if (Number.isFinite(dateMs)) {
-        return Math.max(0, dateMs - Date.now());
-    }
-
-    return null;
-}
 
 /**
  * @param {any} payload
@@ -1292,13 +1271,18 @@ async function sendClaudeRequest(request) {
 /**
  * Sends a request to Google AI API.
  * @param {express.Request} request Express request
+ * @param {(attempt: number, limit: number) => void} onRetry Publishes content-free retry progress.
  */
-async function sendMakerSuiteRequest(request) {
+async function sendMakerSuiteRequest(request, onRetry) {
     const useVertexAi = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.VERTEXAI;
     const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
     const serviceTier = request.body.service_tier;
     if (!useVertexAi && serviceTier !== undefined && serviceTier !== '' && !['standard', 'flex', 'priority'].includes(serviceTier)) {
         return createProviderJsonResult({ error: true, message: 'Invalid Gemini service tier.' }, { status: 400, ok: false });
+    }
+    const retryLimit = request.body.google_503_retries ?? 3;
+    if (!useVertexAi && (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 5)) {
+        return createProviderJsonResult({ error: { message: 'Invalid Google AI Studio retry limit.' } }, { status: 400, ok: false });
     }
     let apiUrl;
     let apiKey;
@@ -1471,6 +1455,8 @@ async function sendMakerSuiteRequest(request) {
         const controller = new AbortController();
         bindAbortControllerToRequestSocket(request, controller);
 
+        if (!useVertexAi) request.activeSessionOperation?.signal?.throwIfAborted();
+        const fetchGoogle = useVertexAi ? fetch : createGoogleGenerationFetch(retryLimit, controller.signal, onRetry);
         const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
         const responseType = (stream ? 'streamGenerateContent' : 'generateContent');
 
@@ -1573,13 +1559,13 @@ async function sendMakerSuiteRequest(request) {
                     credential: JSON.stringify(options.headers.raw()),
                 }) : null;
             options.body = JSON.stringify(finalBody);
-            let result = await fetch(interactionsUrl, options);
+            let result = await fetchGoogle(interactionsUrl, options);
             if (!result.ok && finalBody.previous_interaction_id && [400, 404, 410].includes(result.status)) {
                 const error = await result.clone().json().catch(() => null);
                 if (/(?:previous_interaction_id|interaction)[^.]{0,100}(?:expired|not found|does not exist)/i.test(String(error?.error?.message || ''))) {
                     conversation.reset();
                     options.body = JSON.stringify(finalBody);
-                    result = await fetch(interactionsUrl, options);
+                    result = await fetchGoogle(interactionsUrl, options);
                 }
             }
             if (!result.ok) {
@@ -1599,7 +1585,7 @@ async function sendMakerSuiteRequest(request) {
             }
         }
 
-        const generateResponse = await fetch(url, applyAdditionalParameters(request.body, {
+        const generateResponse = await fetchGoogle(url, applyAdditionalParameters(request.body, {
             body: body,
             method: 'POST',
             headers: headers,
@@ -1643,6 +1629,11 @@ async function sendMakerSuiteRequest(request) {
             return createProviderJsonResult(reply, { cacheUsage: extractPromptCacheUsage(generateResponseJson) });
         }
     } catch (error) {
+        if (error.code === 'GOOGLE_503_EXHAUSTED') {
+            return createProviderJsonResult({
+                error: { code: error.code, message: error.message, upstream_status: error.upstreamStatus, retryable: false },
+            }, { status: error.upstreamStatus, ok: false });
+        }
         console.error(`Error communicating with ${apiName} API:`, error);
         return createLocalProviderErrorResult(error, request, { fallbackMessage: `Error communicating with ${apiName} API.` });
     }
@@ -4108,7 +4099,14 @@ export async function handleChatCompletionsGenerate(request, response) {
                 break;
             case CHAT_COMPLETION_SOURCES.MAKERSUITE:
             case CHAT_COMPLETION_SOURCES.VERTEXAI:
-                providerResult = await sendMakerSuiteRequest(request);
+                providerResult = await sendMakerSuiteRequest(request, (attempt, limit) => {
+                    if (request.body.stream) {
+                        response.write(`data: ${JSON.stringify({ x_sillytavern: { googleRetry: { attempt, limit } } })}\n\n`);
+                        response.flush?.();
+                    } else if (response instanceof GenerationJobResponse) {
+                        response.setGoogleRetry(attempt, limit);
+                    }
+                });
                 break;
             case CHAT_COMPLETION_SOURCES.MISTRALAI:
                 providerResult = await sendMistralAIRequest(request);
@@ -5054,7 +5052,7 @@ router.get('/generations/:id/result', function (request, response) {
         return response.sendStatus(404);
     }
     if (!['completed', 'cancelled', 'failed'].includes(job.state)) {
-        return response.status(202).send({ id: job.id, state: job.state });
+        return response.status(202).send({ id: job.id, state: job.state, googleRetry: job.googleRetry });
     }
     for (const [name, value] of Object.entries(job.responseHeaders || {})) {
         response.setHeader(name, value);

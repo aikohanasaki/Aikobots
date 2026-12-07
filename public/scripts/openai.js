@@ -80,7 +80,7 @@ import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { LatestTask } from './util/LatestTask.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL } from './constants.js';
-import { consumeChatCompletionStream } from './chat-completion-stream.js';
+import { consumeChatCompletionStream, createGoogleRetryNotice } from './chat-completion-stream.js';
 import { getOpenRouterPricingDisplay } from './openrouter-pricing.js';
 import { createResumableGenerationResponse } from './resumable-generation.js';
 import { fetchGenerationResponse, generationResponseError, generationRetryDelay, readGenerationJson, retryGenerationTransport } from './generation-transport.js';
@@ -694,6 +694,7 @@ export const settingsToUpdate = {
     automatic_prompt_cache_ttl: ['#automatic_prompt_cache_ttl', 'automatic_prompt_cache_ttl', false, false],
     gemini_service_tier: ['#gemini_service_tier', 'gemini_service_tier', false, true],
     google_api_mode: ['#google_api_mode', 'google_api_mode', false, true],
+    google_503_retries: ['#google_503_retries', 'google_503_retries', false, true],
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
     video_inlining: ['#openai_video_inlining', 'video_inlining', true, false],
     audio_inlining: ['#openai_audio_inlining', 'audio_inlining', true, false],
@@ -805,6 +806,7 @@ const default_settings = {
     automatic_prompt_cache_ttl: '5m',
     gemini_service_tier: '',
     google_api_mode: 'latest',
+    google_503_retries: 3,
     inline_image_quality: 'auto',
     video_inlining: true,
     audio_inlining: true,
@@ -1625,6 +1627,9 @@ function isTimeoutErrorCode(code) {
 }
 
 function formatProviderErrorMessage(error, fallbackMessage) {
+    if (error?.code === 'GOOGLE_502_EXHAUSTED' || error?.code === 'GOOGLE_503_EXHAUSTED') {
+        return t`Google AI Studio is temporarily unavailable. Please try again manually.`;
+    }
     const message = String(error?.message || fallbackMessage || '').trim();
     const type = typeof error?.type === 'string' || typeof error?.type === 'number' ? String(error.type).trim() : '';
     const code = typeof error?.code === 'string' || typeof error?.code === 'number' ? String(error.code).trim() : '';
@@ -2866,6 +2871,7 @@ async function buildOpenAIGenerateData(type, messages, { jsonSchema = null } = {
         generate_data['stop'] = getCustomStoppingStrings(stopStringsLimit).slice(0, stopStringsLimit).filter(x => x.length >= 1 && x.length <= 16);
         generate_data['use_makersuite_sysprompt'] = oai_settings.use_makersuite_sysprompt;
         generate_data['google_api_mode'] = oai_settings.google_api_mode;
+        if (isGoogle) generate_data.google_503_retries = oai_settings.google_503_retries;
         if (isGoogle && oai_settings.gemini_service_tier) {
             generate_data['service_tier'] = oai_settings.gemini_service_tier;
         }
@@ -3133,6 +3139,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         void cancelGeneration();
     };
     signal.addEventListener('abort', onAbort, { once: true });
+    const googleRetry = createGoogleRetryNotice();
     let transportNotice;
     const onTransportRetry = () => {
         transportNotice ||= toastr.info(t`Connection interrupted. Retrying generation…`, '', { timeOut: 0, extendedTimeOut: 0 });
@@ -3219,11 +3226,12 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                     onActivity: clearTransportNotice,
                     checkStatus: connectionSignal => readGenerationStatus(generationId, connectionSignal),
                 })
-                : await waitForGenerationResult(generationId, signal, onTransportRetry, clearTransportNotice);
+                : await waitForGenerationResult(generationId, signal, onTransportRetry, clearTransportNotice, googleRetry.show);
         }
     } catch (error) {
         signal.removeEventListener('abort', onAbort);
         clearTransportNotice();
+        googleRetry.clear();
         throw error;
     } finally {
         if (hasForcedActivations) {
@@ -3232,6 +3240,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
     }
 
     if (!stream) {
+        googleRetry.clear();
         clearTransportNotice();
         signal.removeEventListener('abort', onAbort);
         applyAssemblyResponseMetadata(response.headers, requestId, type);
@@ -3488,7 +3497,7 @@ async function waitForDetachedGeneration(url, generationId, signal) {
 }
 
 /** Polls a detached result without restarting a failed provider job. */
-async function waitForGenerationResult(generationId, signal, onRetry, onActivity) {
+async function waitForGenerationResult(generationId, signal, onRetry, onActivity, onGoogleRetry) {
     const resultUrl = `/api/backends/chat-completions/generations/${generationId}/result`;
     while (true) {
         signal.throwIfAborted();
@@ -3505,6 +3514,7 @@ async function waitForGenerationResult(generationId, signal, onRetry, onActivity
             // Validate pending responses too; a proxy's HTML response is not a job acknowledgement.
             const body = await readGenerationJson(result.clone());
             if (result.status === 202 && body?.id !== generationId) throw generationResponseError(new Response(null, { status: 409 }));
+            if (result.status === 202) onGoogleRetry(body.googleRetry);
             return result;
         }, { signal, onRetry }).catch(error => { error.generationId = generationId; throw error; });
         onActivity?.();
@@ -5271,6 +5281,7 @@ async function onExportPresetClick() {
 
     delete preset.gemini_service_tier;
     delete preset.google_api_mode;
+    delete preset.google_503_retries;
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
     const presetJsonString = JSON.stringify(preset, null, 4);
     const presetFileName = `${oai_settings.preset_settings_openai}.json`;
@@ -7497,6 +7508,10 @@ export function initOpenAI() {
 
     $('#gemini_service_tier').on('change', function () {
         oai_settings.gemini_service_tier = String($(this).val());
+        saveSettingsDebounced();
+    });
+    $('#google_503_retries').on('change', function () {
+        oai_settings.google_503_retries = Number($(this).val());
         saveSettingsDebounced();
     });
     $('#google_api_mode').on('change', function () {

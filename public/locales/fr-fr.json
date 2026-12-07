@@ -1,4 +1,7 @@
 {
+    "Automatic retries on 503": "Tentatives automatiques en cas d’erreur 503",
+    "Google AI Studio returned 503. Retrying ${0} of ${1}…": "Google AI Studio a renvoyé une erreur 503. Nouvelle tentative ${0} sur ${1}…",
+    "Google AI Studio is temporarily unavailable. Please try again manually.": "Google AI Studio est temporairement indisponible. Veuillez réessayer manuellement.",
     "Preview share image": "Aperçu de l’image à partager",
     "Include in image": "Inclure dans l’image",
     "Current persona name": "Nom du persona actuel",

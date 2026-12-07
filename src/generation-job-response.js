@@ -4,6 +4,7 @@ import {
     appendGenerationEvent,
     setGenerationJobResponseHeaders,
     setGenerationJobResult,
+    setGenerationGoogleRetry,
     touchGenerationJob,
 } from './generation-job-store.js';
 
@@ -59,6 +60,11 @@ export class GenerationJobResponse extends EventEmitter {
     }
 
     flush() {}
+
+    /** Records progress while the client polls for the final JSON response. */
+    setGoogleRetry(attempt, limit) {
+        setGenerationGoogleRetry(this.id, this.userHandle, attempt, limit);
+    }
 
     write(chunk) {
         if (this.writableEnded) {

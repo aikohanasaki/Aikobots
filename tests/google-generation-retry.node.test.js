@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Response } from 'node-fetch';
+import { createGoogleGenerationFetch, parseRetryAfterHeader } from '../src/google-generation-retry.js';
+
+test('shares five retries across Google API calls and honors backoff and Retry-After', async () => {
+    const statuses = [503, 400, 503, 503, 503, 503, 503];
+    const waits = [];
+    const progress = [];
+    const send = createGoogleGenerationFetch(5, new AbortController().signal, (attempt, limit) => {
+        progress.push(attempt);
+        assert.equal(limit, 5);
+    }, {
+        fetchImpl: async () => new Response(null, { status: statuses.shift(), headers: { 'Retry-After': '10' } }),
+        wait: async ms => { waits.push(ms); },
+    });
+    assert.equal((await send('interactions')).status, 400);
+    await assert.rejects(send('generateContent'), { code: 'GOOGLE_503_EXHAUSTED', upstreamStatus: 503 });
+    assert.deepEqual(statuses, []);
+    assert.deepEqual(progress, [1, 2, 3, 4, 5]);
+    for (const [i, ms] of waits.entries()) {
+        const base = 2000 * 2 ** i;
+        assert.ok(ms >= Math.max(base, 10000) && ms < Math.max(base, 10000) + base / 4);
+    }
+    const future = new Date(Date.now() + 60000).toUTCString();
+    assert.ok(parseRetryAfterHeader(future) > 58000);
+});
+
+test('falls back to normal backoff for malformed or unrepresentable Retry-After values', async () => {
+    for (const header of ['1e308', '0x10', '-1', '9007199254741']) {
+        assert.equal(parseRetryAfterHeader(header), null);
+    }
+    assert.equal(parseRetryAfterHeader('2.5'), 2500);
+
+    let calls = 0;
+    const send = createGoogleGenerationFetch(1, new AbortController().signal, () => {}, {
+        fetchImpl: async () => ++calls === 1
+            ? new Response(null, { status: 503, headers: { 'Retry-After': '1e308' } })
+            : new Response(null),
+        wait: async ms => { assert.ok(ms >= 2000 && ms < 2500); },
+    });
+    assert.equal((await send('interactions')).status, 200);
+    assert.equal(calls, 2);
+});
+
+test('stopping during backoff cancels the timer and prevents another provider call', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const send = createGoogleGenerationFetch(3, controller.signal, () => queueMicrotask(() => controller.abort()), {
+        fetchImpl: async () => {
+            calls++;
+            return new Response(null, { status: 503 });
+        },
+    });
+    await assert.rejects(send('interactions'), { name: 'AbortError' });
+    assert.equal(calls, 1);
+});
+
+test('returns gateway failures, rate limits, and successful streams without entering backoff', async () => {
+    for (const status of [502, 429, 200]) {
+        const response = new Response('synthetic', { status });
+        const send = createGoogleGenerationFetch(3, new AbortController().signal, assert.fail, {
+            fetchImpl: async () => response,
+        });
+        assert.equal(await send('generateContent'), response);
+        assert.equal(response.bodyUsed, false);
+    }
+});

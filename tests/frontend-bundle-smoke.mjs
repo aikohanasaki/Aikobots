@@ -557,6 +557,53 @@ async function testAdditionalParameters(page) {
     }, originalSource);
 }
 
+/** Verifies a direct streaming chat updates one toast and never renders retry progress as a reply. */
+async function testGoogleRetryProgress(page) {
+    await page.evaluate(async () => {
+        const context = globalThis.SillyTavern.getContext();
+        const originalFetch = window.fetch;
+        let streamController;
+        const stream = new ReadableStream({ start(controller) { streamController = controller; } });
+        const encoder = new TextEncoder();
+        const send = data => streamController.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+        window.fetch = (url, ...args) => url === '/api/backends/chat-completions/generate'
+            ? Promise.resolve(new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } }))
+            : originalFetch(url, ...args);
+        try {
+            const read = await context.sendGenerationRequest('normal', { prompt: [] }, {
+                signal: new AbortController().signal,
+                preparedRequest: { stream: true, generateData: { chat_completion_source: 'makersuite', stream: true } },
+            });
+            const reader = read();
+            const first = reader.next();
+            let notice;
+            for (const attempt of [1, 2]) {
+                send({ x_sillytavern: { googleRetry: { attempt, limit: 2 } } });
+                const expected = `Google AI Studio returned 503. Retrying ${attempt} of 2…`;
+                await new Promise((resolve, reject) => {
+                    const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Missing retry toast')); }, 3000);
+                    const observer = new MutationObserver(() => {
+                        const current = [...document.querySelectorAll('.toast-message')].find(node => node.textContent === expected);
+                        if (!current) return;
+                        clearTimeout(timer);
+                        observer.disconnect();
+                        if (notice && notice !== current) return reject(new Error('Duplicate retry toast'));
+                        notice = current;
+                        resolve();
+                    });
+                    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+                });
+            }
+            streamController.enqueue(encoder.encode('data: [DONE]\n\n'));
+            streamController.close();
+            if (!(await first).done) throw new Error('Retry progress appeared as model output');
+        } finally {
+            window.fetch = originalFetch;
+        }
+    });
+    await page.getByText('Google AI Studio returned 503. Retrying 2 of 2…', { exact: true }).waitFor({ state: 'hidden' });
+}
+
 /** Checks Google mode changes against the real sampler controls without changing saved preferences. */
 async function testGoogleInteractionsSampling(page) {
     await page.evaluate(() => {
@@ -1479,6 +1526,9 @@ try {
         await testWrappedPresentation(page);
         await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
+    } else if (process.argv.includes('--google-retry')) {
+        await testGoogleRetryProgress(page);
+        assert.deepEqual(pageErrors, [], 'Google retry progress produced browser errors.');
     } else if (process.argv.includes('--stmb-clips')) {
         await testChatExtractor(page);
         await testStmbClipJobs(page);
@@ -1512,6 +1562,7 @@ try {
         await testAccountStats(page, dataRoot);
         await testAdditionalParameters(page);
         await testGoogleInteractionsSampling(page);
+        await testGoogleRetryProgress(page);
         await testDataMaidMultiSelect(page, fatalBrowserDiagnostics);
         await testStmbSettingsControls(page);
         assert.deepEqual(fatalBrowserDiagnostics, [], `Unexpected Data Maid browser diagnostics: ${fatalBrowserDiagnostics.join('\n')}`);

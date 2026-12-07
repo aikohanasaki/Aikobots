@@ -85,6 +85,7 @@ function openDatabase() {
         ensureGenerationJobColumn(database, 'recovery_json', 'recovery_json TEXT');
         ensureGenerationJobColumn(database, 'resolved_at', 'resolved_at INTEGER');
         ensureGenerationJobColumn(database, 'slot_type', 'slot_type TEXT');
+        ensureGenerationJobColumn(database, 'google_retry_json', 'google_retry_json TEXT');
     });
     migrate.immediate();
     database.exec(`
@@ -122,6 +123,7 @@ function serializeJob(row) {
         requestId: row.request_id || null,
         responseHeaders: parseJson(row.response_headers_json, {}),
         result: parseJson(row.result_json),
+        googleRetry: parseJson(row.google_retry_json),
         recovery: parseJson(row.recovery_json),
         resolvedAt: row.resolved_at || null,
         cancelRequestedAt: row.cancel_requested_at || null,
@@ -471,6 +473,14 @@ export function touchGenerationJob(id, userHandle) {
     openDatabase().prepare(`
         UPDATE generation_jobs SET updated_at = ? WHERE id = ? AND user_key = ?
     `).run(Date.now(), id, getUserKey(userHandle));
+}
+
+/** Publishes only the non-stream job's retry counters to authenticated result polling. */
+export function setGenerationGoogleRetry(id, userHandle, attempt, limit) {
+    openDatabase().prepare(`
+        UPDATE generation_jobs SET google_retry_json = ?, updated_at = ?
+        WHERE id = ? AND user_key = ? AND state = 'running'
+    `).run(JSON.stringify({ attempt, limit }), Date.now(), id, getUserKey(userHandle));
 }
 
 /** Persists safe response headers needed by a reconnecting client. */
