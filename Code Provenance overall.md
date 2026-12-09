@@ -22,6 +22,8 @@ Aikobots adds Memory Books workflows for long-running roleplay and structured me
 
 Current code includes STMB scene capture, memory generation, summary/consolidation tiers, Topical Clips, SidePrompts, tracker/scoreboard-style side prompt behavior, queued Memory Books jobs, processed-message boundary controls, catch-up commands for long chats, profile-specific provider settings, and lorebook order defaults for auto-created memory books. Later v5 work adds message-range-aware Memory Assistance suggestions, background Topical Clip generation and auto-accept, stricter dependent-job serialization, raw provider-error display in the job UI, and locale-matched AI Reference Manual downloads. v6 adds queued Topical Clip and compaction jobs, reviewed Combine Clips generation, per-workflow Clip formatting and placement, and transactional saving that can disable combined source Clips.
 
+v6 also adds per-chat profile and consolidation defaults. Queued work keeps its selected profile, and automatic memory checks for generated replies wait for authoritative chat readback. Topical Clips have their own hidden-message option. Side Prompt history follows the copied chat when branching or creating a checkpoint. [Memory Books chat defaults](readme/sqlite.md#memory-books-chat-defaults)
+
 ### 2. Lorebook Ordering / STLO
 
 Aikobots adds lorebook ordering and budgeting workflows intended to give users more control over how lorebook entries are selected, ordered, and presented to the model.
@@ -62,6 +64,8 @@ Core preset activation manages only ordinary user lorebooks. Secure and hidden s
 
 v6 permits secure and shared secure lorebook owners to publish names for standalone universe selection. The public catalog exposes names only; entry access remains server-side. Withdrawn selections are refreshed in the client and blocked during server-side global resolution for ordinary users.
 
+Owners can also describe a published universe in directory metadata. Admins can download a manual JSON snapshot containing listing fields such as creator credit, tags and links. The exporter reads the secure indexes without opening lorebook entries. [Standalone universe directory metadata](readme/sqlite.md#standalone-universe-directory-metadata)
+
 ### 6. Character Protection and Admin Push Workflows
 
 Aikobots adds character protection behavior and admin push workflows for distributing or managing characters and related lorebook data.
@@ -78,7 +82,7 @@ The initial move from JSONL/split-tail behavior to SQLite-backed chat storage in
 
 Repository history confirms LeRobber authored key early SQLite retrieval and migration commits. Subsequent branch history shows substantial integration, migration, locking, STMB compatibility, native SQLite conversion, transactional mutation, and bugfix work by Aiko Hanasaki around the same chat-storage area.
 
-Fact-check update for the current v5.1 workspace: SQLite-backed chat storage is the current architecture. New chat paths default to `.sqlite`, legacy `.jsonl` remains a migration or import input, v2's split-tail runtime storage remains unsupported, chat imports/exports include SQLite, and migration tooling verifies SQLite integrity and logical equivalence before retiring legacy JSONL sources.
+New chat paths default to `.sqlite`. Legacy `.jsonl` remains a migration or import input, v2's split-tail runtime storage remains unsupported, chat imports/exports include SQLite, and migration tooling verifies SQLite integrity and logical equivalence before retiring legacy JSONL sources.
 
 The current chat system uses native SQLite through `better-sqlite3`, bounded SQL reads, WAL-backed transactions, durable message and swipe UUIDs, revision checks, idempotent operation receipts, active-session checks, application-level coordination locks, STMB sparse range resolution, WAL-consistent raw export, message cloning, and prompt snapshot invalidation for affected cloned messages. v5.1 also treats foreground generation as a persistence barrier, keeps pristine greetings client-only until qualifying activity occurs, and reads completed generation mutations back as canonical SQLite rows before releasing the send cycle.
 
@@ -103,6 +107,8 @@ Current code implements active-session leases with claim, take-over, heartbeat, 
 Aikobots includes provider registry work, token dry-run behavior, redacted prompt inspection/support workflows, and related utilities used to improve reliability and transparency for generation setup.
 
 Current code includes character token dry-run metadata, redacted itemized prompt display, server-side prompt inspection snapshots, prompt snapshot maintenance, connection profiles, and provider-specific prompt conversion/dispatch paths. Prompt inspection responses are sanitized before they are returned to the client. Compatible ordinary SQLite chat generation can now send a content-restricted preparation envelope so the owning worker reads the revision-checked chat, resolves secure lorebooks only in memory, assembles the prompt server-side, and dispatches the provider request without returning protected inputs to the browser. JSONL compatibility and generation paths that require client-only interceptors retain the direct route.
+
+v6 consolidates text generation around chat completions. Google connections can opt into provider-held conversation history through the Interactions API. This allows Google to retain prompt content, including any secure lorebook material sent with the request. Stateless operation remains the default. Aikobots keeps only the continuation ID, keyed digests and expiry in its shared continuation database. Google AI Studio 503 retries use the existing generation slot. [Google conversation storage](readme/sqlite.md#optional-google-stateful-conversations)
 
 ### 11. Multi-User Hosted Architecture
 
@@ -162,6 +168,8 @@ Aikobots v4 adds an initial Selenium harness contributed by LeRobber. Its first 
 
 v5.1 adds a pinned, offline-capable repository test contract around Node.js 24.18.0 and npm 12.0.1. It separates `node:test` and Jest suites, validates the environment and install-script policy with a read-only doctor, checks committed frontend reproducibility, runs a self-contained Chromium smoke test, and expands the explicit Selenium scenarios with dirty new-chat persistence and send/edit-cycle coverage.
 
+The v6 test setup uses Node.js 24.22.1 and npm 12.0.1. [Repository testing guide](readme/testing.md)
+
 ### 21. Committed Frontend Production Bundles
 
 Aikobots v5 compiles the browser sources into deterministic, source-map-free artifacts committed under `public/dist`. Ordered classic scripts, the Webpack runtime, shared vendor code, the main application, the eager 28-module STMB graph, static CSS, and one conditional built-ins chunk replace roughly 200 or more startup source requests with 10 application JavaScript/CSS requests.
@@ -173,6 +181,8 @@ Production, Docker, and PM2 workers serve those artifacts directly and do not co
 Aikobots v5.1 stores detached generation state, safe scheduling metadata, recovery routes, and replayable response events in a separate WAL-mode SQLite database under shared `DATA_ROOT`. Admission is idempotent and authenticated; client-supplied user handles are not trusted. Prompts, provider request bodies, credentials, secure lorebook entries, bindings, keys, and hidden metadata remain in the owning worker's memory rather than durable job metadata.
 
 The scheduler coordinates all PM2 workers with transactional global, per-user, and queue limits. Reserved first-generation slots protect users without running work, secondary jobs age into general-pool priority, standard accounts receive one running generation, and patrons/admins may use the configured higher concurrency. Cancellation is durable, stale ownership releases capacity safely, and graceful shutdown drains work already owned by that worker.
+
+In v6, admission of server-prepared chat jobs checks the saved revision and tail message under the shared chat lock. Retries reuse the original job identity, stream recovery resumes from the last complete event, and cancellation can reach another worker before admission. **My Generation Jobs** lets users inspect their occupied slots and cancel a job. [Generation transport recovery](readme/sqlite.md#generation-transport-recovery)
 
 ### 23. Resumable Patron Chat Workspace
 
@@ -204,6 +214,10 @@ Aikobots v5.1 adds a frontend-only notification history inspired by the observab
 
 History and exact-match suppressions exist only in the current browser tab. Stored records are capped at 200 and contain only notification severity, plain-text title and message, and timestamp; options, DOM nodes, and callbacks are not retained. The feature does not suppress live toasts, persist or transmit notification content, or replay historical actions.
 
+### 28. Account Statistics and Aikobots Wrapped
+
+v6 adds an account dashboard for individual, group and combined chat activity over a selected date range or all retained history. A background scan reads SQLite and legacy JSONL chats, and a shared lease coordinates report generation across workers. The latest successful report feeds both the dashboard and Wrapped, which selects a reproducible slide sequence for the chosen scope and offers a downloadable PNG poster. [Account statistics storage](readme/sqlite.md#account-statistics) and [Wrapped presentation checks](tests/account-stats-presentation.node.test.js)
+
 ## Forked or Integrated Third-Party Work
 
 Aikobots credits upstream and third-party work where used. Relevant examples include:
@@ -212,6 +226,7 @@ Aikobots credits upstream and third-party work where used. Relevant examples inc
 * WorldInfoInfo by Len Anderson.
 * WorldInfoPresets by Len Anderson.
 * Chat Top Bar / Top Info Bar by Cohee1207.
+* Silence Player by Cohee1207. [Aikobots credits](readme.md#license-and-credits)
 * Favorites Carousel by subzero5544.
 * SillyTavern-ModelInjection by Aiko Hanasaki, subsequently integrated and refactored into request-scoped core World Info scanning.
 * SillyTavern-ToastHistory by Len Anderson as a behavioral reference for an independently written core feature; its source was not incorporated.
