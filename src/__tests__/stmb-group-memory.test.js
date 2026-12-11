@@ -157,6 +157,34 @@ describe('STMB group consolidation metadata', () => {
         { uid: 3, comment: '[003] Third', content: 'C', characterFilter: { names: ['cara'], isExclude: true } },
     ];
 
+    it('preserves the default consolidation prompt and reorders complete blocks', () => {
+        const input = {
+            briefs: [{ title: 'First', content: 'New source' }],
+            lockedSummaries: [{ title: 'Accepted', summary: 'Locked text' }],
+            previousSummary: 'Previous text',
+            previousOrder: 2,
+            promptText: 'Summarize.',
+        };
+        const instructions = [
+            'Summarize.', '',
+            'Important: member_ids must refer to the numbered source entries below, such as "001" or "Memory 001", not character names, groups, or participants.', '',
+        ];
+        const accepted = [
+            '=== ACCEPTED ARC SUMMARIES (CANON — DO NOT REWRITE, DO NOT DUPLICATE) ===',
+            '--- Accepted ---', 'Locked text', '', '=== END ACCEPTED ARC SUMMARIES ===', '',
+        ];
+        const previous = [
+            '=== PREVIOUS ARC (CANON — DO NOT REWRITE, DO NOT INCLUDE IN YOUR NEW SUMMARY) ===',
+            'Arc 2', 'Previous text', '=== END PREVIOUS ARC ===', '',
+        ];
+        const sources = [
+            '=== MEMORIES ===', '=== Memory 001 ===', 'Title: First', 'Contents: New source', '=== end Memory 001 ===', '', '=== END MEMORIES ===', '',
+        ];
+        expect(buildSummaryAnalysisPrompt(input)).toBe([...instructions, ...accepted, ...previous, ...sources].join('\n'));
+        const reordered = buildSummaryAnalysisPrompt({ ...input, blockOrder: ['sourceEntries', 'previousSummary'] });
+        expect(reordered).toBe([...sources, ...previous, ...instructions.map(line => line.replace('entries below', 'entries')), ...accepted].join('\n'));
+    });
+
     it('keeps chronology gaps transient and out of assignments', () => {
         const gap = { __stmbGapMarker: true, id: 'gap-2', order: 2, content: 'Another participant has memory 2.' };
         const input = [sourceEntries[0], gap, sourceEntries[2]];

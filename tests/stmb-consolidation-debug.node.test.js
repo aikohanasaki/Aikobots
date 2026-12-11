@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { resolvePromptBlockOrder } from '../public/scripts/stmb-prompt-order.js';
 import * as summary from '../public/scripts/stmb-summary.js';
 
 const source = fs.readFileSync(new URL('../public/scripts/stmb.js', import.meta.url), 'utf8');
@@ -25,6 +26,8 @@ async function runAnalysis(debugLorebookName) {
             data: stage.endsWith('Full assembled prompt') ? value : JSON.parse(value),
         }) },
         getStmbOrdinaryUserLorebookNames: () => ['Ordinary book'],
+        getModuleSettings: () => ({}),
+        resolvePromptBlockOrder,
         translate: value => value,
         throwIfStmbAborted: () => {},
         estimateSummaryPromptTokens: async () => ({ total: 1000 }),

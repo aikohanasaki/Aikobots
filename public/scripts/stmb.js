@@ -40,7 +40,7 @@ import {
     saveStmbGroupMemoryEntries,
     syncStmbGroupStloMetadata,
 } from './stmb-api.js';
-import { closeActiveMemoryPreviewPopups, showAdvancedOptionsPopup, showAutoConsolidationPromptPopup, showAutoSummaryDecisionPopup, showConfirmationPopup, showConsolidationPreviewPopup, showFailedSummaryResponsePopup, showLorebookPickerPopup, showMemoryPreviewPopup, showRegenerationReviewPopup, showSummaryConsolidationOptionsPopup } from './stmb-popups.js';
+import { closeActiveMemoryPreviewPopups, showAdvancedOptionsPopup, showAutoConsolidationPromptPopup, showAutoSummaryDecisionPopup, showConfirmationPopup, showConsolidationPreviewPopup, showFailedSummaryResponsePopup, showLorebookPickerPopup, showMemoryPreviewPopup, showRegenerationReviewPopup, showStmbPromptOrderPopup, showSummaryConsolidationOptionsPopup } from './stmb-popups.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { applyLocale, getCurrentLocale, t, translate } from './i18n.js';
 import { getPromptTableSort, mountPromptTableSort } from './stmb-view-sort.js';
@@ -55,6 +55,7 @@ import { getLorebookStorageForRequest, isReservedTemplateWorldName, loadWorldInf
 import { buildOpenAIGenerateData, oai_settings } from './openai.js';
 import { SECRET_KEYS, secret_state } from './secrets.js';
 import { buildMemoryPromptText } from './stmb-prompt-assembly.js';
+import { resolvePromptBlockOrder } from './stmb-prompt-order.js';
 import {
     applyDeletedMessageToSceneState,
     applyStmbConnectionProfileSelection,
@@ -3922,6 +3923,27 @@ async function applySummaryPromptPresetToSelectedProfile(presetKey, targetProfil
     return true;
 }
 
+/** Opens the draft order editor and persists confirmed overrides in the current STMB settings. */
+function bindStmbPromptOrderButton(popup, type) {
+    popup.dlg.querySelector('[data-stmb-prompt-order]').addEventListener('click', async () => {
+        const order = await showStmbPromptOrderPopup(type, getModuleSettings().promptBlockOrders?.[type]);
+        if (!order) return;
+
+        const settings = getModuleSettings();
+        const saved = settings.promptBlockOrders;
+        const overrides = saved && typeof saved === 'object' && !Array.isArray(saved) ? { ...saved } : {};
+        const defaults = resolvePromptBlockOrder(type);
+        if (defaults.every((block, index) => block === order[index])) {
+            delete overrides[type];
+        } else {
+            overrides[type] = order;
+        }
+        if (Object.keys(overrides).length) settings.promptBlockOrders = overrides;
+        else delete settings.promptBlockOrders;
+        saveSettingsDebounced();
+    });
+}
+
 async function showSummaryPromptManagerPopup({ onChange = null, targetProfileIndex = null, sortState = null } = {}) {
     try {
         await firstRunInitSummaryPromptPresets(stmbSettings);
@@ -3937,6 +3959,7 @@ async function showSummaryPromptManagerPopup({ onChange = null, targetProfileInd
             </div>
             <div id="stmb-preset-list" class="padding10 marginBot10" style="max-height: 400px; overflow-y: auto;"></div>
             <div class="buttons_block justifyCenter gap10px whitespacenowrap">
+                <button type="button" class="menu_button whitespacenowrap" data-stmb-prompt-order data-i18n="Advanced">${escapeHtml(translate('Advanced'))}</button>
                 <button id="stmb-pm-new" class="menu_button whitespacenowrap" data-i18n="STMemoryBooks_PromptManager_New">${escapeHtml(translate('➕ New Preset', 'STMemoryBooks_PromptManager_New'))}</button>
                 <button id="stmb-pm-export" class="menu_button whitespacenowrap" data-i18n="STMemoryBooks_PromptManager_Export">${escapeHtml(translate('📤 Export JSON', 'STMemoryBooks_PromptManager_Export'))}</button>
                 <button id="stmb-pm-import" class="menu_button whitespacenowrap" data-i18n="STMemoryBooks_PromptManager_Import">${escapeHtml(translate('📥 Import JSON', 'STMemoryBooks_PromptManager_Import'))}</button>
@@ -3953,6 +3976,7 @@ async function showSummaryPromptManagerPopup({ onChange = null, targetProfileInd
             okButton: false,
             cancelButton: translate('Close', 'STMemoryBooks_Close'),
         }));
+        bindStmbPromptOrderButton(popup, 'summary');
         if (sortState) getPromptTableSort(popup.dlg, 'summary', sortState);
         try {
             applyLocale(popup.dlg);
@@ -4179,6 +4203,7 @@ async function showArcPromptManagerPopup({ onChange = null } = {}) {
             </div>
             <div id="stmb-apm-list" class="padding10 marginBot10" style="max-height: 400px; overflow-y: auto;"></div>
             <div class="buttons_block justifyCenter gap10px whitespacenowrap">
+                <button type="button" class="menu_button whitespacenowrap" data-stmb-prompt-order data-i18n="Advanced">${escapeHtml(translate('Advanced'))}</button>
                 <button id="stmb-apm-new" class="menu_button whitespacenowrap" data-i18n="New Consolidation Preset">New Consolidation Preset</button>
                 <button id="stmb-apm-export" class="menu_button whitespacenowrap" data-i18n="Export JSON">Export JSON</button>
                 <button id="stmb-apm-import" class="menu_button whitespacenowrap" data-i18n="Import JSON">Import JSON</button>
@@ -4194,6 +4219,7 @@ async function showArcPromptManagerPopup({ onChange = null } = {}) {
         okButton: false,
         cancelButton: translate('Close'),
     }));
+    bindStmbPromptOrderButton(popup, 'consolidation');
 
     const notifyChange = async () => {
         try {
@@ -5479,6 +5505,7 @@ async function showSidePromptManagerPopup({ onChange = null } = {}) {
             </div>
             <div id="stmb-sp-list" class="padding10 marginBot10" style="max-height: 400px; overflow-y: auto;"></div>
             <div class="buttons_block justifyCenter gap10px whitespacenowrap">
+                <button type="button" class="menu_button whitespacenowrap" data-stmb-prompt-order data-i18n="Advanced">${escapeHtml(translate('Advanced'))}</button>
                 <button id="stmb-sp-new" class="menu_button whitespacenowrap" data-i18n="New">New</button>
                 <button id="stmb-sp-export" class="menu_button whitespacenowrap" data-i18n="Export JSON">Export JSON</button>
                 <button id="stmb-sp-import" class="menu_button whitespacenowrap" data-i18n="Import JSON">Import JSON</button>
@@ -5494,6 +5521,7 @@ async function showSidePromptManagerPopup({ onChange = null } = {}) {
         large: true,
         allowVerticalScrolling: true,
     }));
+    bindStmbPromptOrderButton(popup, 'sidePrompt');
 
     const notifyChange = async () => {
         if (typeof onChange === 'function') {
@@ -9212,6 +9240,7 @@ async function runSequentialSummaryAnalysis(sourceEntries, options = {}, profile
         previousOrder = null,
         promptText: promptTextOverride = null,
     } = options;
+    const blockOrder = resolvePromptBlockOrder('consolidation', getModuleSettings().promptBlockOrders?.consolidation);
     const presetKey = typeof requestedPresetKey === 'string' && requestedPresetKey.trim()
         ? requestedPresetKey.trim()
         : getChatConsolidationPromptKey();
@@ -9281,6 +9310,7 @@ async function runSequentialSummaryAnalysis(sourceEntries, options = {}, profile
             promptText,
             targetTier,
             localize: translate,
+            blockOrder,
         });
         let tokenEstimate = await estimateSummaryPromptTokens(prompt, 500);
         const countRealBriefs = () => batch.filter(brief => !brief.gapMarker).length;
@@ -9306,6 +9336,7 @@ async function runSequentialSummaryAnalysis(sourceEntries, options = {}, profile
                 promptText,
                 targetTier,
                 localize: translate,
+                blockOrder,
             });
             tokenEstimate = await estimateSummaryPromptTokens(prompt, 500);
         }

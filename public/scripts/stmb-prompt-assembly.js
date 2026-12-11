@@ -6,7 +6,13 @@ import {
 import { extension_settings } from './extensions.js';
 import { getRegexScripts, runRegexScript } from './extensions/regex/engine.js';
 import { applySidePromptMacros } from './stmb-sideprompt-macros.js';
+import { resolvePromptBlockOrder } from './stmb-prompt-order.js';
 import { getRequiredSummaryPromptText } from './stmb-summary-prompt-manager.js';
+
+const PREVIOUS_CONTEXT_END_BELOW = '=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE BELOW ===';
+const PREVIOUS_CONTEXT_END = '=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE TRANSCRIPT ===';
+const FORMAT_START = '\n=== RESPONSE FORMAT ===\n';
+const FORMAT_END = '\n=== END RESPONSE FORMAT ===';
 
 function cloneRegexScriptEnabled(script) {
     try {
@@ -99,6 +105,7 @@ export function buildMemoryPromptMessages(compiledScene, profile, worldInfo, stm
     return [{ role: 'user', content: buildMemoryPromptText(compiledScene, profile, worldInfo, stmbSettings, additionalContextEntries) }];
 }
 
+/** Assembles the memory prompt with the configured order of context and transcript blocks. */
 export function buildMemoryPromptText(compiledScene, profile, worldInfo, stmbSettings = {}, additionalContextEntries = []) {
     const promptTarget = String(compiledScene?.metadata?.stmbPromptTarget || profile?.stmbPromptTarget || '').trim().toLowerCase();
     let basePrompt = typeof profile?.promptText === 'string' && profile.promptText.trim()
@@ -131,81 +138,98 @@ export function buildMemoryPromptText(compiledScene, profile, worldInfo, stmbSet
             })
             .filter(Boolean)
         : [];
-    const sceneLines = [];
-    const contextEntries = normalizeAdditionalContextEntries(additionalContextEntries?.length ? additionalContextEntries : compiledScene?.additionalContextEntries);
-
-    appendAdditionalContextSection(sceneLines, contextEntries);
+    const order = resolvePromptBlockOrder('summary', stmbSettings?.moduleSettings?.promptBlockOrders?.summary);
+    const contextLines = [];
+    const memoryLines = [];
+    appendAdditionalContextSection(contextLines, additionalContextEntries?.length ? additionalContextEntries : compiledScene?.additionalContextEntries);
 
     if (previousMemories.length > 0) {
-        sceneLines.push('=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===');
-        sceneLines.push('These are previous memories for context only. Do NOT include them in your new memory:');
-        sceneLines.push('');
+        memoryLines.push('=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===');
+        memoryLines.push('These are previous memories for context only. Do NOT include them in your new memory:');
+        memoryLines.push('');
         previousMemories.forEach((memory, index) => {
-            sceneLines.push(`Context ${index + 1} - ${memory.title || 'Memory'}:`);
-            sceneLines.push(String(memory.content || ''));
+            memoryLines.push(`Context ${index + 1} - ${memory.title || 'Memory'}:`);
+            memoryLines.push(String(memory.content || ''));
             if (Array.isArray(memory.keywords) && memory.keywords.length > 0) {
-                sceneLines.push(`Keywords: ${memory.keywords.join(', ')}`);
+                memoryLines.push(`Keywords: ${memory.keywords.join(', ')}`);
             }
-            sceneLines.push('');
+            memoryLines.push('');
         });
-        sceneLines.push('=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE BELOW ===');
-        sceneLines.push('');
+        const sceneFollows = order.indexOf('sceneTranscript') > order.indexOf('previousMemories');
+        memoryLines.push(sceneFollows ? PREVIOUS_CONTEXT_END_BELOW : PREVIOUS_CONTEXT_END, '');
     }
 
-    sceneLines.push('=== SCENE TRANSCRIPT ===');
-    sceneLines.push(...messageLines);
-    sceneLines.push('');
-    sceneLines.push('=== END SCENE ===');
-
-    return `${presetPrompt}\n\n${sceneLines.join('\n')}`;
+    const transcript = ['=== SCENE TRANSCRIPT ===', ...messageLines, '', '=== END SCENE ==='];
+    const blocks = {
+        instructions: [presetPrompt, ''],
+        additionalContext: contextLines,
+        previousMemories: memoryLines,
+        sceneTranscript: transcript,
+    };
+    const activeOrder = order.filter(block => blocks[block].length > 0);
+    if (activeOrder.at(-1) !== 'sceneTranscript') transcript.push('');
+    return activeOrder.flatMap(block => blocks[block]).join('\n');
 }
 
 /** Assembles the prompt and retains the response format sent to the model for validation. */
-export function buildSidePromptText(templatePrompt, priorContent, compiledScene, responseFormat, previousMemories = [], runtimeMacros = {}, additionalContextEntries = []) {
-    const parts = [];
-    parts.push(applySidePromptMacros(templatePrompt, runtimeMacros));
+export function buildSidePromptText(templatePrompt, priorContent, compiledScene, responseFormat, previousMemories = [], runtimeMacros = {}, additionalContextEntries = [], blockOrder) {
+    const order = resolvePromptBlockOrder('sidePrompt', blockOrder);
+    const instructions = applySidePromptMacros(templatePrompt, runtimeMacros);
+    let priorEntry = '';
     if (priorContent && String(priorContent).trim()) {
-        parts.push('\n=== PRIOR ENTRY ===\n');
-        parts.push(String(priorContent));
+        priorEntry = `\n=== PRIOR ENTRY ===\n${priorContent}`;
     }
     const contextLines = [];
     appendAdditionalContextSection(contextLines, additionalContextEntries?.length ? additionalContextEntries : compiledScene?.additionalContextEntries);
-    if (contextLines.length > 0) {
-        parts.push('\n');
-        parts.push(contextLines.join('\n'));
-    }
+    const memoryParts = [];
     if (previousMemories.length > 0) {
-        parts.push('\n=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===\n');
-        parts.push('These are previous memories for context only. Do NOT include them in your new output.\n\n');
+        memoryParts.push('\n=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===\n');
+        memoryParts.push('These are previous memories for context only. Do NOT include them in your new output.\n\n');
         previousMemories.forEach((memory, index) => {
-            parts.push(`Context ${index + 1} - ${memory.title || 'Memory'}:\n`);
-            parts.push(`${memory.content || ''}\n`);
+            memoryParts.push(`Context ${index + 1} - ${memory.title || 'Memory'}:\n`);
+            memoryParts.push(`${memory.content || ''}\n`);
             if (Array.isArray(memory.keywords) && memory.keywords.length > 0) {
-                parts.push(`Keywords: ${memory.keywords.join(', ')}\n`);
+                memoryParts.push(`Keywords: ${memory.keywords.join(', ')}\n`);
             }
-            parts.push('\n');
+            memoryParts.push('\n');
         });
-        parts.push('=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE BELOW ===\n');
+        const sceneFollows = order.indexOf('sceneText') > order.indexOf('previousMemories');
+        memoryParts.push(sceneFollows ? PREVIOUS_CONTEXT_END_BELOW : PREVIOUS_CONTEXT_END, '\n');
     }
-    parts.push('\n=== SCENE TEXT ===\n');
-    parts.push(compiledSceneToText(compiledScene));
-    const formatSeparator = '\n=== RESPONSE FORMAT ===\n';
-    let resolvedFormat = '';
-    if (responseFormat && String(responseFormat).trim()) {
-        parts.push(formatSeparator);
-        resolvedFormat = applySidePromptMacros(responseFormat, runtimeMacros).trim();
-        parts.push(resolvedFormat);
-    }
-    const prompt = parts.join('');
+    const hasResponseFormat = Boolean(responseFormat && String(responseFormat).trim());
+    let resolvedFormat = hasResponseFormat ? applySidePromptMacros(responseFormat, runtimeMacros).trim() : '';
+    const blocks = {
+        instructions,
+        priorEntry,
+        additionalContext: contextLines.length ? `\n${contextLines.join('\n')}` : '',
+        previousMemories: memoryParts.join(''),
+        sceneText: `\n=== SCENE TEXT ===\n${compiledSceneToText(compiledScene)}`,
+        responseFormat: hasResponseFormat ? FORMAT_START + resolvedFormat : '',
+    };
+    const activeOrder = order.filter(block => blocks[block]);
+    if (activeOrder.indexOf('instructions') > 0) blocks.instructions = '\n' + instructions;
+    const formatIsBounded = hasResponseFormat && activeOrder.at(-1) !== 'responseFormat';
+    if (formatIsBounded) blocks.responseFormat += FORMAT_END;
+    const prompt = activeOrder.map(block => blocks[block]).join('');
     const finalPrompt = applyConfiguredStmbRegex(prompt, 'selectedRegexOutgoing', 'STMB sideprompt outgoing regex');
     if (resolvedFormat && finalPrompt !== prompt) {
-        const formatIndex = finalPrompt.lastIndexOf(formatSeparator);
-        // If a regex removes the separator or makes it ambiguous, the format cannot be isolated reliably.
-        const hasFormatSection = formatIndex !== -1 && formatIndex === finalPrompt.indexOf(formatSeparator)
-            && prompt.indexOf(formatSeparator) === prompt.lastIndexOf(formatSeparator);
-        resolvedFormat = hasFormatSection ? finalPrompt.slice(formatIndex + formatSeparator.length) : '';
+        resolvedFormat = readSidePromptFormat(prompt, formatIsBounded) === null
+            ? ''
+            : readSidePromptFormat(finalPrompt, formatIsBounded) ?? '';
     }
     return { finalPrompt, resolvedFormat };
+}
+
+/** Reads the response format only when its framing is intact and unambiguous. */
+function readSidePromptFormat(prompt, bounded) {
+    const start = prompt.indexOf(FORMAT_START);
+    if (start === -1 || start !== prompt.lastIndexOf(FORMAT_START)) return null;
+    const contentStart = start + FORMAT_START.length;
+    if (!bounded) return prompt.slice(contentStart);
+
+    const end = prompt.indexOf(FORMAT_END);
+    if (end < contentStart || end !== prompt.lastIndexOf(FORMAT_END) || prompt[end + FORMAT_END.length] !== '\n') return null;
+    return prompt.slice(contentStart, end);
 }
 
 /** Matches literal header parts with at least one character per placeholder. */

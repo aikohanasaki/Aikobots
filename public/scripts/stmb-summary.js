@@ -4,6 +4,7 @@ import {
     parseSequenceFromTitle,
 } from './stmb-core.js';
 import { collectNarratorSourceMetadata } from './stmb-narrator-mode.js';
+import { resolvePromptBlockOrder } from './stmb-prompt-order.js';
 
 export const MIN_SUMMARY_CHILDREN = 1;
 const DEFAULT_MIN_CHILDREN = 5;
@@ -1360,6 +1361,7 @@ export function buildBriefsFromEntries(entries, localize = source => source) {
     return briefs;
 }
 
+/** Builds the consolidation prompt with the selected block order and numbered sources. */
 export function buildSummaryAnalysisPrompt({
     briefs,
     lockedSummaries = [],
@@ -1368,6 +1370,7 @@ export function buildSummaryAnalysisPrompt({
     promptText = null,
     targetTier = 1,
     localize = source => source,
+    blockOrder,
 }) {
     if (!(typeof promptText === 'string' && promptText.trim())) {
         throw new Error('STMB consolidation prompt text is required before building an AI request.');
@@ -1381,7 +1384,10 @@ export function buildSummaryAnalysisPrompt({
     const childTierLabel = getSummaryTierLabel(getSourceTierForTarget(targetTier));
     const childPlural = /y$/i.test(childTierLabel) ? `${childTierLabel.slice(0, -1)}ies` : `${childTierLabel}s`;
     const childPluralLabel = childPlural.toUpperCase();
-    const lines = [];
+    const order = resolvePromptBlockOrder('consolidation', blockOrder);
+    const accepted = [];
+    const previous = [];
+    const sources = [];
     const numberedSourceExample = `${childTierLabel} 001`;
     const locked = Array.isArray(lockedSummaries) ? lockedSummaries : [];
     const frame = (source, key, replacements = {}) => {
@@ -1392,15 +1398,21 @@ export function buildSummaryAnalysisPrompt({
         return result;
     };
 
-    lines.push(frame(
-        'Important: member_ids must refer to the numbered source entries below, such as "001" or "{{example}}", not character names, groups, or participants.',
-        'STMemoryBooks_Consolidation_MemberIdsInstruction',
-        { example: numberedSourceExample },
-    ));
-    lines.push('');
+    const sourcesFollow = order.indexOf('sourceEntries') > order.indexOf('instructions');
+    const memberIdsInstruction = sourcesFollow
+        ? frame(
+            'Important: member_ids must refer to the numbered source entries below, such as "001" or "{{example}}", not character names, groups, or participants.',
+            'STMemoryBooks_Consolidation_MemberIdsInstruction',
+            { example: numberedSourceExample },
+        )
+        : frame(
+            'Important: member_ids must refer to the numbered source entries, such as "001" or "{{example}}", not character names, groups, or participants.',
+            'STMemoryBooks_PromptOrder_MemberIdsInstruction',
+            { example: numberedSourceExample },
+        );
 
     if (locked.length > 0) {
-        lines.push(frame(
+        accepted.push(frame(
             '=== ACCEPTED {{tier}} SUMMARIES (CANON — DO NOT REWRITE, DO NOT DUPLICATE) ===',
             'STMemoryBooks_Consolidation_AcceptedSummariesStart',
             { tier: targetLabel },
@@ -1411,63 +1423,67 @@ export function buildSummaryAnalysisPrompt({
             if (!summary) {
                 return;
             }
-            lines.push(`--- ${title} ---`);
-            lines.push(summary);
-            lines.push('');
+            accepted.push(`--- ${title} ---`, summary, '');
         });
-        lines.push(frame(
+        accepted.push(frame(
             '=== END ACCEPTED {{tier}} SUMMARIES ===',
             'STMemoryBooks_Consolidation_AcceptedSummariesEnd',
             { tier: targetLabel },
         ));
-        lines.push('');
+        accepted.push('');
     }
 
     if (previousSummary) {
-        lines.push(frame(
+        previous.push(frame(
             '=== PREVIOUS {{tier}} (CANON — DO NOT REWRITE, DO NOT INCLUDE IN YOUR NEW SUMMARY) ===',
             'STMemoryBooks_Consolidation_PreviousSummaryStart',
             { tier: targetLabel },
         ));
         if (previousOrder !== null && previousOrder !== undefined) {
-            lines.push(`${getSummaryTierLabel(targetTier)} ${previousOrder}`);
+            previous.push(`${getSummaryTierLabel(targetTier)} ${previousOrder}`);
         }
-        lines.push(String(previousSummary).trim());
-        lines.push(frame(
+        previous.push(String(previousSummary).trim());
+        previous.push(frame(
             '=== END PREVIOUS {{tier}} ===',
             'STMemoryBooks_Consolidation_PreviousSummaryEnd',
             { tier: targetLabel },
         ));
-        lines.push('');
+        previous.push('');
     }
 
-    lines.push(frame(
+    sources.push(frame(
         '=== {{tier}} ===',
         'STMemoryBooks_Consolidation_SourceEntriesStart',
         { tier: childPluralLabel },
     ));
     briefs.forEach((brief, index) => {
         const sequence = String(index + 1).padStart(3, '0');
-        lines.push(`=== ${childTierLabel} ${sequence} ===`);
-        lines.push(`${localize('Title', 'STMemoryBooks_Consolidation_TitleLabel')}: ${String(brief.title || '').trim()}`);
-        lines.push(`${brief.gapMarker
+        sources.push(`=== ${childTierLabel} ${sequence} ===`);
+        sources.push(`${localize('Title', 'STMemoryBooks_Consolidation_TitleLabel')}: ${String(brief.title || '').trim()}`);
+        sources.push(`${brief.gapMarker
             ? localize('Note', 'STMemoryBooks_Consolidation_NoteLabel')
             : localize('Contents', 'STMemoryBooks_Consolidation_ContentsLabel')}: ${String(brief.content || '').trim()}`);
-        lines.push(frame(
+        sources.push(frame(
             '=== end {{tier}} {{number}} ===',
             'STMemoryBooks_Consolidation_SourceEntryEnd',
             { tier: childTierLabel, number: sequence },
         ));
-        lines.push('');
+        sources.push('');
     });
-    lines.push(frame(
+    sources.push(frame(
         '=== END {{tier}} ===',
         'STMemoryBooks_Consolidation_SourceEntriesEnd',
         { tier: childPluralLabel },
     ));
-    lines.push('');
+    sources.push('');
 
-    return `${header}\n\n${lines.join('\n')}`;
+    const blocks = {
+        instructions: [header, '', memberIdsInstruction, ''],
+        acceptedSummaries: accepted,
+        previousSummary: previous,
+        sourceEntries: sources,
+    };
+    return order.flatMap(block => blocks[block]).join('\n');
 }
 
 export function parseSummaryJsonResponse(response, { responseShape = 'summary' } = {}) {

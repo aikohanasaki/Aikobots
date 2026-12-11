@@ -646,6 +646,66 @@ async function testGoogleInteractionsSampling(page) {
     });
 }
 
+/** Verifies all prompt-order entry points and a complete keyboard save/reset cycle. */
+async function testStmbPromptOrderControls(page) {
+    const openOrder = async manager => {
+        await page.locator('#stmb-menu-item').evaluate(element => element.click());
+        await page.locator(manager).click();
+        await page.locator('dialog[open] [data-stmb-prompt-order]').click();
+        const dialog = page.locator('dialog[open]').filter({ has: page.locator('[data-stmb-prompt-blocks]') });
+        await dialog.waitFor();
+        return dialog;
+    };
+    const readBlocks = dialog => dialog.locator('[data-stmb-block]').evaluateAll(rows => rows.map(row => row.dataset.stmbBlock));
+    const waitForOrderSave = predicate => page.waitForResponse(response => response.url().endsWith('/api/settings/save')
+        && response.request().method() === 'POST'
+        && predicate(response.request().postDataJSON().stmb_settings?.moduleSettings?.promptBlockOrders));
+    const closeManagers = async () => {
+        while (await page.locator('dialog[open]').count()) {
+            const dialog = page.locator('dialog[open]').last();
+            const id = await dialog.getAttribute('data-id');
+            await page.keyboard.press('Escape');
+            await page.locator(`dialog[data-id="${id}"]`).waitFor({ state: 'detached' });
+        }
+    };
+    for (const [manager, expected] of [
+        ['#stmb-settings-open-sideprompt-manager', ['instructions', 'priorEntry', 'additionalContext', 'previousMemories', 'sceneText', 'responseFormat']],
+        ['#stmb-settings-open-arc-prompt-manager', ['instructions', 'acceptedSummaries', 'previousSummary', 'sourceEntries']],
+    ]) {
+        const dialog = await openOrder(manager);
+        assert.deepEqual(await readBlocks(dialog), expected);
+        await closeManagers();
+    }
+
+    const manager = '#stmb-settings-open-prompt-manager';
+    let dialog = await openOrder(manager);
+    const instructionsDown = dialog.locator('[data-stmb-block="instructions"] [data-stmb-move="down"]');
+    await instructionsDown.focus();
+    await instructionsDown.press('Space');
+    const reordered = ['additionalContext', 'instructions', 'previousMemories', 'sceneTranscript'];
+    assert.deepEqual(await readBlocks(dialog), reordered);
+    const saved = waitForOrderSave(orders => orders?.summary?.[0] === 'additionalContext');
+    await dialog.locator('.popup-button-ok').click();
+    assert.equal((await saved).ok(), true);
+
+    await page.reload();
+    await page.waitForFunction(() => Boolean(globalThis.SillyTavern?.getContext().SlashCommandParser.commands['stmb-highest']));
+    dialog = await openOrder(manager);
+    assert.deepEqual(await readBlocks(dialog), reordered);
+    await dialog.locator('[data-stmb-prompt-order-reset]').click();
+    assert.deepEqual(await readBlocks(dialog), ['instructions', 'additionalContext', 'previousMemories', 'sceneTranscript']);
+    await dialog.locator('.popup-button-cancel').click();
+    await dialog.waitFor({ state: 'detached' });
+    await page.locator('dialog[open] [data-stmb-prompt-order]').click();
+    await dialog.waitFor();
+    assert.deepEqual(await readBlocks(dialog), reordered);
+    await dialog.locator('[data-stmb-prompt-order-reset]').click();
+    const reset = waitForOrderSave(orders => !orders?.summary);
+    await dialog.locator('.popup-button-ok').click();
+    assert.equal((await reset).ok(), true);
+    await closeManagers();
+}
+
 /** Exercises the actual STMB change listener, keyboard toggles, and saved settings payload. */
 async function testStmbSettingsControls(page) {
     const closeAndWait = async () => {
@@ -1533,6 +1593,9 @@ try {
         await testChatExtractor(page);
         await testStmbClipJobs(page);
         assert.deepEqual(pageErrors, [], 'Clip jobs produced browser errors.');
+    } else if (process.argv.includes('--stmb-prompt-order')) {
+        await testStmbPromptOrderControls(page);
+        assert.deepEqual(pageErrors, [], 'STMB prompt ordering produced browser errors.');
     } else if (process.argv.includes('--manage-chats')) {
         await testManageChatsSorting(page);
         assert.deepEqual(pageErrors, [], 'Manage Chats sorting produced browser errors.');
@@ -1565,6 +1628,7 @@ try {
         await testGoogleRetryProgress(page);
         await testDataMaidMultiSelect(page, fatalBrowserDiagnostics);
         await testStmbSettingsControls(page);
+        await testStmbPromptOrderControls(page);
         assert.deepEqual(fatalBrowserDiagnostics, [], `Unexpected Data Maid browser diagnostics: ${fatalBrowserDiagnostics.join('\n')}`);
         await testWorldInfoPresetSelectionUi(page);
         await testUniverseDirectory(page);

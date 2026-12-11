@@ -14,7 +14,10 @@ jest.unstable_mockModule('../public/scripts/extensions.js', () => ({
 }));
 
 jest.unstable_mockModule('../public/scripts/extensions/regex/engine.js', () => ({
-    getRegexScripts: () => [{ replace: text => text.replaceAll('Tracker', 'Report') }],
+    getRegexScripts: () => [
+        { replace: text => text.replaceAll('Tracker', 'Report') },
+        { replace: text => text.replace('\n=== END RESPONSE FORMAT ===', '') },
+    ],
     runRegexScript: (script, text) => script.replace(text),
 }));
 
@@ -55,7 +58,7 @@ describe('STMB prompt additional context assembly', () => {
         expect(prompt).toContain('=== SCENE TRANSCRIPT ===');
     });
 
-    it('injects memory additional context before previous memories and scene transcript', () => {
+    it('preserves the complete default memory prompt', () => {
         const prompt = buildMemoryPromptText(compiledScene, { promptText: 'Prompt' }, {
             entries: {
                 1: { comment: 'Previous', content: 'Old memory', key: ['old'] },
@@ -64,16 +67,49 @@ describe('STMB prompt additional context assembly', () => {
             moduleSettings: { defaultMemoryCount: 1 },
         }, contextEntries);
 
-        expect(prompt.indexOf('=== ADDITIONAL CONTEXT FOR REFERENCE ===')).toBeGreaterThan(-1);
-        expect(prompt.indexOf('=== ADDITIONAL CONTEXT FOR REFERENCE ===')).toBeLessThan(prompt.indexOf('=== PREVIOUS SCENE CONTEXT'));
-        expect(prompt.indexOf('=== PREVIOUS SCENE CONTEXT')).toBeLessThan(prompt.indexOf('=== SCENE TRANSCRIPT ==='));
+        expect(prompt).toBe([
+            'Prompt', '',
+            '=== ADDITIONAL CONTEXT FOR REFERENCE ===',
+            'These lorebook entries are reference material only. Do NOT rewrite or summarize them unless directly relevant to the requested output.', '',
+            'Reference 1 - Town Notes (Lore #7):', 'The town is called Brightfall.', '', '=== END ADDITIONAL CONTEXT ===', '',
+            '=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===',
+            'These are previous memories for context only. Do NOT include them in your new memory:', '',
+            'Context 1 - Previous:', 'Old memory', 'Keywords: old', '',
+            '=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE BELOW ===', '',
+            '=== SCENE TRANSCRIPT ===', 'User: Hello', '', '=== END SCENE ===',
+        ].join('\n'));
     });
 
-    it('injects side prompt additional context before scene text', () => {
-        const { finalPrompt: prompt } = buildSidePromptText('Update tracker', '', compiledScene, '', [], {}, contextEntries);
+    it('moves the transcript ahead of previous memories and skips empty context', () => {
+        const prompt = buildMemoryPromptText(compiledScene, { promptText: 'Prompt' }, {
+            entries: { 1: { comment: 'Previous', content: 'Old memory' } },
+        }, {
+            moduleSettings: { defaultMemoryCount: 1, promptBlockOrders: { summary: ['unknown', 'sceneTranscript', 'sceneTranscript', 'previousMemories'] } },
+        });
+        expect(prompt.startsWith('=== SCENE TRANSCRIPT ===')).toBe(true);
+        expect(prompt.match(/=== SCENE TRANSCRIPT ===/g)).toHaveLength(1);
+        expect(prompt).toContain('=== END SCENE ===\n\n=== PREVIOUS SCENE CONTEXT');
+        expect(prompt).toContain('PROCESS ONLY THE SCENE TRANSCRIPT');
+        expect(prompt).not.toContain('ADDITIONAL CONTEXT');
+    });
 
-        expect(prompt.indexOf('=== ADDITIONAL CONTEXT FOR REFERENCE ===')).toBeGreaterThan(-1);
-        expect(prompt.indexOf('=== ADDITIONAL CONTEXT FOR REFERENCE ===')).toBeLessThan(prompt.indexOf('=== SCENE TEXT ==='));
+    it('preserves the complete default side prompt', () => {
+        const { finalPrompt, resolvedFormat } = buildSidePromptText('Update tracker', 'Prior', compiledScene, 'Format', [
+            { title: 'Previous', content: 'Old memory', keywords: ['old'] },
+        ], {}, contextEntries);
+        expect(resolvedFormat).toBe('Format');
+        expect(finalPrompt).toBe([
+            'Update tracker', '=== PRIOR ENTRY ===', 'Prior',
+            '=== ADDITIONAL CONTEXT FOR REFERENCE ===',
+            'These lorebook entries are reference material only. Do NOT rewrite or summarize them unless directly relevant to the requested output.', '',
+            'Reference 1 - Town Notes (Lore #7):', 'The town is called Brightfall.', '', '=== END ADDITIONAL CONTEXT ===', '',
+            '=== PREVIOUS SCENE CONTEXT (DO NOT PROCESS) ===',
+            'These are previous memories for context only. Do NOT include them in your new output.', '',
+            'Context 1 - Previous:', 'Old memory', 'Keywords: old', '',
+            '=== END PREVIOUS SCENE CONTEXT - PROCESS ONLY THE SCENE BELOW ===', '',
+            '=== SCENE TEXT ===', 'User: Hello',
+            '=== RESPONSE FORMAT ===', 'Format',
+        ].join('\n'));
     });
 
 });
@@ -126,16 +162,36 @@ describe('STMB side prompt response format', () => {
         expect(hasCompleteSidePromptFormat(`${exampleFormat}\n=== Tracker ===\nPartial update`, exampleFormat)).toBe(false);
     });
 
-    it('validates the response format after the configured outgoing regex', async () => {
+    it.each([undefined, ['responseFormat', 'sceneText', 'instructions']])('validates the response format after outgoing regex with order %j', async blockOrder => {
         const { extension_settings } = await import('../public/scripts/extensions.js');
         const settings = extension_settings.STMemoryBooks.moduleSettings;
         settings.useRegex = true;
         settings.selectedRegexOutgoing = ['idx:0'];
         try {
-            const { finalPrompt, resolvedFormat } = buildSidePromptText('Update the tracker', '', {}, format);
+            const { finalPrompt, resolvedFormat } = buildSidePromptText('Update the tracker', '', {}, format, [], {}, [], blockOrder);
             expect(finalPrompt).toContain('=== End Report ===');
+            if (blockOrder) {
+                expect(finalPrompt).toContain('=== End Report ===\n=== END RESPONSE FORMAT ===\n=== SCENE TEXT ===');
+                expect(finalPrompt).toMatch(/\nUpdate the tracker$/u);
+            }
+            expect(resolvedFormat).toBe(format.replaceAll('Tracker', 'Report'));
             expect(hasCompleteSidePromptFormat('=== Report ===\nNew details\n=== End Report ===', resolvedFormat)).toBe(true);
             expect(hasCompleteSidePromptFormat('=== Report ===\nPartial update', resolvedFormat)).toBe(false);
+        } finally {
+            delete settings.useRegex;
+            delete settings.selectedRegexOutgoing;
+        }
+    });
+
+    it('skips format validation when outgoing regex removes the closing boundary', async () => {
+        const { extension_settings } = await import('../public/scripts/extensions.js');
+        const settings = extension_settings.STMemoryBooks.moduleSettings;
+        settings.useRegex = true;
+        settings.selectedRegexOutgoing = ['idx:1'];
+        try {
+            const { finalPrompt, resolvedFormat } = buildSidePromptText('Instructions', '', {}, format, [], {}, [], ['responseFormat']);
+            expect(finalPrompt).toContain('=== End Tracker ===\nInstructions');
+            expect(resolvedFormat).toBe('');
         } finally {
             delete settings.useRegex;
             delete settings.selectedRegexOutgoing;

@@ -4,8 +4,9 @@ import {
 } from '../lib.js';
 import { playMessageSound } from './power-user.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
+import { resolvePromptBlockOrder } from './stmb-prompt-order.js';
 import { parseSummaryJsonResponse } from './stmb-summary.js';
-import { escapeHtml, withGoBackButton } from './utils.js';
+import { escapeHtml, getSortableDelay, withGoBackButton } from './utils.js';
 
 const STMB_POPUP_RESULTS = Object.freeze({
     ADVANCED: POPUP_RESULT.CUSTOM1,
@@ -14,6 +15,77 @@ const STMB_POPUP_RESULTS = Object.freeze({
     RETRY: POPUP_RESULT.CUSTOM4,
 });
 const activePreviewPopups = new Set();
+
+/** Edits a draft block order and returns it only on Save. */
+export async function showStmbPromptOrderPopup(type, savedOrder) {
+    const defaults = resolvePromptBlockOrder(type);
+    const labels = {
+        instructions: translate('Instructions', 'STMemoryBooks_PromptOrder_Instructions'),
+        additionalContext: translate('Additional Context', 'STMemoryBooks_PromptOrder_AdditionalContext'),
+        previousMemories: translate('Previous Memories', 'STMemoryBooks_PromptOrder_PreviousMemories'),
+        sceneTranscript: translate('Scene Transcript', 'STMemoryBooks_PromptOrder_SceneTranscript'),
+        priorEntry: translate('Prior Entry', 'STMemoryBooks_PromptOrder_PriorEntry'),
+        sceneText: translate('Scene Text', 'STMemoryBooks_PromptOrder_SceneText'),
+        responseFormat: translate('Response Format', 'STMemoryBooks_PromptOrder_ResponseFormat'),
+        acceptedSummaries: translate('Accepted Summaries', 'STMemoryBooks_PromptOrder_AcceptedSummaries'),
+        previousSummary: translate('Previous Summary', 'STMemoryBooks_PromptOrder_PreviousSummary'),
+        sourceEntries: translate('Source Entries', 'STMemoryBooks_PromptOrder_SourceEntries'),
+    };
+    const moveUp = escapeHtml(translate('Move up'));
+    const moveDown = escapeHtml(translate('Move down'));
+    const popup = new Popup(`
+        <h3>${escapeHtml(translate('Prompt Block Order', 'STMemoryBooks_PromptOrder_Title'))}</h3>
+        <p>${escapeHtml(translate('This order applies to every prompt of this type.', 'STMemoryBooks_PromptOrder_Help'))}</p>
+        <div role="list" data-stmb-prompt-blocks></div>
+        <button type="button" class="menu_button" data-stmb-prompt-order-reset>${escapeHtml(translate('Reset to Default', 'STMemoryBooks_PromptOrder_Reset'))}</button>
+    `, POPUP_TYPE.CONFIRM, '', {
+        okButton: translate('Save'),
+        cancelButton: translate('Cancel'),
+        onClose: () => {
+            if (sortable.sortable('instance')) sortable.sortable('destroy');
+        },
+    });
+    const list = popup.dlg.querySelector('[data-stmb-prompt-blocks]');
+    const sortable = $(list);
+
+    const updateMoveButtons = () => {
+        for (const row of list.children) {
+            row.querySelector('[data-stmb-move="up"]').disabled = !row.previousElementSibling;
+            row.querySelector('[data-stmb-move="down"]').disabled = !row.nextElementSibling;
+        }
+    };
+    const renderRows = order => {
+        list.innerHTML = order.map(block => `
+            <div class="flex-container alignitemscenter gap10px marginTop5" role="listitem" data-stmb-block="${block}">
+                <span class="fa-solid fa-grip-lines drag-handle" aria-hidden="true"></span>
+                <span id="stmb-prompt-block-${block}" class="flex1">${escapeHtml(labels[block])}</span>
+                <button type="button" class="menu_button" data-stmb-move="up" aria-label="${moveUp}" title="${moveUp}" aria-describedby="stmb-prompt-block-${block}"><span class="fa-solid fa-arrow-up" aria-hidden="true"></span></button>
+                <button type="button" class="menu_button" data-stmb-move="down" aria-label="${moveDown}" title="${moveDown}" aria-describedby="stmb-prompt-block-${block}"><span class="fa-solid fa-arrow-down" aria-hidden="true"></span></button>
+            </div>
+        `).join('');
+        updateMoveButtons();
+    };
+    renderRows(resolvePromptBlockOrder(type, savedOrder));
+    popup.dlg.querySelector('[data-stmb-prompt-order-reset]').addEventListener('click', () => renderRows(defaults));
+    list.addEventListener('click', event => {
+        const button = event.target.closest('[data-stmb-move]');
+        if (!button) return;
+        const row = button.closest('[data-stmb-block]');
+        const up = button.dataset.stmbMove === 'up';
+        const neighbor = up ? row.previousElementSibling : row.nextElementSibling;
+        if (!neighbor) return;
+        if (up) neighbor.before(row);
+        else neighbor.after(row);
+        updateMoveButtons();
+        const focusButton = button.disabled ? row.querySelector(`[data-stmb-move="${up ? 'down' : 'up'}"]`) : button;
+        focusButton.focus({ preventScroll: true });
+    });
+
+    const shown = popup.show();
+    sortable.sortable({ delay: getSortableDelay(), handle: '.drag-handle', update: updateMoveButtons });
+    const result = await shown;
+    return result === POPUP_RESULT.AFFIRMATIVE ? Array.from(list.children, row => row.dataset.stmbBlock) : null;
+}
 
 function safePlayMessageSound() {
     try {

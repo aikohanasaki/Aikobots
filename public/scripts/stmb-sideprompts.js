@@ -680,6 +680,7 @@ async function prepareSidePromptRun({
         previousMemories,
         runtimeMacros,
         additionalContextEntries,
+        settings?.moduleSettings?.promptBlockOrders?.sidePrompt,
     );
     const overrideIndex = template?.settings?.overrideProfileEnabled
         ? Number(template?.settings?.overrideProfileIndex)
