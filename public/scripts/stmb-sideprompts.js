@@ -22,7 +22,7 @@ import {
 } from './stmb-core.js';
 import { buildStmbSceneContext, captureStmbSceneRange, fetchStmbChatRangeInfo } from './stmb-scene.js';
 import { resolveManualLorebookForCharacter } from './stmb-character-memory-book-locks.js';
-import { applyStmbIncomingRegex, buildSidePromptText, fetchPreviousMemories } from './stmb-prompt-assembly.js';
+import { applyStmbIncomingRegex, buildSidePromptText, fetchPreviousMemories, hasCompleteSidePromptFormat } from './stmb-prompt-assembly.js';
 import {
     applySidePromptMacros,
     collectTemplateRuntimeMacros,
@@ -604,8 +604,7 @@ async function runTextGeneration(prompt, settings, profile = null, signal = null
         error.code = truncationCode;
         throw error;
     }
-    const cleanedText = removeReasoningFromString(String(result?.text ?? ''));
-    return applyStmbIncomingRegex(cleanedText);
+    return removeReasoningFromString(String(result?.text ?? ''));
 }
 
 function getSidePromptTaskKey(template) {
@@ -615,9 +614,8 @@ function getSidePromptTaskKey(template) {
 async function runSidePromptAttempt({
     template,
     taskLabel,
-    finalPrompt,
+    prepared,
     settings,
-    profile = null,
     signal = null,
     onRateLimitWait = null,
 }) {
@@ -634,10 +632,15 @@ async function runSidePromptAttempt({
     }
 
     try {
-        const text = await runTextGeneration(finalPrompt, settings, profile, task.signal, onRateLimitWait);
+        const text = await runTextGeneration(prepared.finalPrompt, settings, prepared.profile, task.signal, onRateLimitWait);
         throwIfStmbAborted(signal);
         task.throwIfAborted();
-        return text;
+        if (!hasCompleteSidePromptFormat(text, prepared.resolvedFormat)) {
+            const error = new Error(translate('The side prompt response is missing its expected header or footer.'));
+            error.code = 'STMB_SIDE_PROMPT_FORMAT_INCOMPLETE';
+            throw error;
+        }
+        return applyStmbIncomingRegex(text);
     } finally {
         if (signal) {
             signal.removeEventListener?.('abort', forwardAbort);
@@ -669,7 +672,7 @@ async function prepareSidePromptRun({
         : String(priorContentOverride || '');
     const previousMemories = fetchPreviousMemories(lorebookData, Number(template?.settings?.previousMemoriesCount ?? 0));
     const additionalContextEntries = await resolveSidePromptAdditionalContextEntries(template, { contextSettingKey });
-    const finalPrompt = buildSidePromptText(
+    const prompt = buildSidePromptText(
         template.prompt,
         priorContent,
         compiledScene,
@@ -689,7 +692,7 @@ async function prepareSidePromptRun({
         sidePromptHistory,
         existing,
         priorContent,
-        finalPrompt: String(finalPrompt || ''),
+        ...prompt,
         profile: resolvedProfile,
     };
 }
@@ -737,9 +740,8 @@ export async function generateSidePromptFromSnapshot({
     const content = await runSidePromptAttempt({
         template,
         taskLabel: `SidePrompt:regenerate:${getSidePromptTaskKey(template)}`,
-        finalPrompt: prepared.finalPrompt,
+        prepared,
         settings,
-        profile: prepared.profile,
         signal,
     });
     if (!String(content || '').trim()) {
@@ -1580,9 +1582,8 @@ async function executeSidePromptJob(job, context) {
     let resultText = await runSidePromptAttempt({
         template,
         taskLabel: `SidePrompt:${payload.trigger || 'queued'}:${getSidePromptTaskKey(template)}`,
-        finalPrompt: prepared.finalPrompt,
+        prepared,
         settings,
-        profile: prepared.profile,
         signal,
         onRateLimitWait: wait => context.setState('generating', {
             detail: `Rate limited, retrying in ${formatRateLimitDelay(wait?.delayMs)}`,
@@ -1613,9 +1614,8 @@ async function executeSidePromptJob(job, context) {
             resultText = await runSidePromptAttempt({
                 template,
                 taskLabel: `SidePrompt:${payload.trigger || 'queued'}:retry:${getSidePromptTaskKey(template)}`,
-                finalPrompt: prepared.finalPrompt,
+                prepared,
                 settings,
-                profile: prepared.profile,
                 signal,
                 onRateLimitWait: wait => context.setState('generating', {
                     detail: `Rate limited, retrying in ${formatRateLimitDelay(wait?.delayMs)}`,
@@ -1739,9 +1739,8 @@ async function executeSidePromptBatchJob(job, context) {
             const resultText = await runSidePromptAttempt({
                 template,
                 taskLabel: `SidePrompt:${payload.trigger || 'batch'}:${getSidePromptTaskKey(template)}`,
-                finalPrompt: prepared.finalPrompt,
+                prepared,
                 settings,
-                profile: prepared.profile,
                 signal,
                 onRateLimitWait: wait => context.setState('generating', {
                     detail: `Rate limited, retrying in ${formatRateLimitDelay(wait?.delayMs)} (${template?.name || 'Side Prompt'})`,
@@ -1810,17 +1809,25 @@ async function executeSidePromptBatchJob(job, context) {
                 { detail: template?.name || 'Side Prompt' },
             );
             if (approvalResult?.decision === 'retry') {
-                resultText = await runSidePromptAttempt({
-                    template,
-                    taskLabel: `SidePrompt:${payload.trigger || 'batch'}:retry:${getSidePromptTaskKey(template)}`,
-                    finalPrompt: prepared.finalPrompt,
-                    settings,
-                    profile: prepared.profile,
-                    signal,
-                    onRateLimitWait: wait => context.setState('generating', {
-                        detail: `Rate limited, retrying in ${formatRateLimitDelay(wait?.delayMs)} (${template?.name || 'Side Prompt'})`,
-                    }),
-                });
+                try {
+                    resultText = await runSidePromptAttempt({
+                        template,
+                        taskLabel: `SidePrompt:${payload.trigger || 'batch'}:retry:${getSidePromptTaskKey(template)}`,
+                        prepared,
+                        settings,
+                        signal,
+                        onRateLimitWait: wait => context.setState('generating', {
+                            detail: `Rate limited, retrying in ${formatRateLimitDelay(wait?.delayMs)} (${template?.name || 'Side Prompt'})`,
+                        }),
+                    });
+                } catch (error) {
+                    if (error?.code !== 'STMB_SIDE_PROMPT_FORMAT_INCOMPLETE') throw error;
+                    failures.push({
+                        templateName: String(input?.displayName || template?.name || 'Unknown'),
+                        message: error.message,
+                    });
+                    continue;
+                }
             }
             if (!ensureSidePromptTextNotBlank(resultText, template, `${payload.trigger || 'batch'}-retry`)) {
                 failures.push({

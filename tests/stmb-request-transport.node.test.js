@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { applyStmbRequestTransport } from '../public/scripts/stmb-request-transport.js';
-import { applyStmbProfileConnection } from '../public/scripts/stmb-core.js';
+import { applyStmbMaxTokensToGenerateData, applyStmbProfileConnection } from '../public/scripts/stmb-core.js';
 
 test('connection-profile fields survive the STMB request allowlist', () => {
     const request = applyStmbRequestTransport({
@@ -34,6 +34,23 @@ test('Navy reasoning effort survives the STMB request allowlist and is normalize
     });
 
     assert.equal(request.reasoning_effort, 'xhigh');
+});
+
+test('STMB sends its token limit using the field supported by the effective endpoint', () => {
+    const cases = [
+        { chat_completion_source: 'openai', model: 'synthetic-model', expectedField: 'max_completion_tokens' },
+        { chat_completion_source: 'custom', model: 'gpt-5', custom_url: 'https://api.openai.com/v1', expectedField: 'max_completion_tokens' },
+        { chat_completion_source: 'custom', model: 'gpt-5', custom_url: 'https://api.openai.com.example.invalid/v1', expectedField: 'max_tokens' },
+        { chat_completion_source: 'openai', model: 'synthetic-model', reverse_proxy: 'https://proxy.example.invalid/v1', expectedField: 'max_tokens' },
+        { chat_completion_source: 'azure_openai', model: 'gpt-5', expectedField: 'max_completion_tokens' },
+    ];
+
+    for (const { expectedField, ...connection } of cases) {
+        const request = applyStmbRequestTransport(applyStmbMaxTokensToGenerateData({ max_tokens: 300, ...connection }, 1000));
+        assert.deepEqual(Object.fromEntries(Object.entries(request).filter(([key]) => ['max_tokens', 'max_completion_tokens'].includes(key))), {
+            [expectedField]: 1000,
+        });
+    }
 });
 
 test('STMB forwards only the selected cache and Gemini tier options', () => {

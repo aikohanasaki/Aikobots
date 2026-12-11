@@ -6625,6 +6625,7 @@
     ,"{{count}} linked memory entries regenerated successfully.": "Связанные записи памяти успешно перегенерированы: {{count}}."
     ,"Model response appears truncated (provider finish reason). Please increase Max Response Length.": "Ответ модели, вероятно, обрезан (причина завершения от провайдера). Увеличьте максимальную длину ответа."
     ,"Model response appears truncated (provider flag). Please increase Max Response Length.": "Ответ модели, вероятно, обрезан (флаг провайдера). Увеличьте максимальную длину ответа."
+    ,"The side prompt response is missing its expected header or footer.": "В ответе на дополнительный промпт отсутствует ожидаемый заголовок или завершающая строка."
     ,"Choose a Memory Book below to run consolidation without changing the chat assignment.": "Выберите Книгу Памяти ниже, чтобы запустить консолидацию без изменения привязки чата."
     ,"The user message could not be saved. Its text was restored to the composer.": "Не удалось сохранить сообщение пользователя. Текст восстановлен в поле ввода."
     ,"Notification history": "История уведомлений"

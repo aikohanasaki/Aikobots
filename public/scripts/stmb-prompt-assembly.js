@@ -160,6 +160,7 @@ export function buildMemoryPromptText(compiledScene, profile, worldInfo, stmbSet
     return `${presetPrompt}\n\n${sceneLines.join('\n')}`;
 }
 
+/** Assembles the prompt and retains the response format sent to the model for validation. */
 export function buildSidePromptText(templatePrompt, priorContent, compiledScene, responseFormat, previousMemories = [], runtimeMacros = {}, additionalContextEntries = []) {
     const parts = [];
     parts.push(applySidePromptMacros(templatePrompt, runtimeMacros));
@@ -188,9 +189,67 @@ export function buildSidePromptText(templatePrompt, priorContent, compiledScene,
     }
     parts.push('\n=== SCENE TEXT ===\n');
     parts.push(compiledSceneToText(compiledScene));
+    const formatSeparator = '\n=== RESPONSE FORMAT ===\n';
+    let resolvedFormat = '';
     if (responseFormat && String(responseFormat).trim()) {
-        parts.push('\n=== RESPONSE FORMAT ===\n');
-        parts.push(applySidePromptMacros(responseFormat, runtimeMacros).trim());
+        parts.push(formatSeparator);
+        resolvedFormat = applySidePromptMacros(responseFormat, runtimeMacros).trim();
+        parts.push(resolvedFormat);
     }
-    return applyConfiguredStmbRegex(parts.join(''), 'selectedRegexOutgoing', 'STMB sideprompt outgoing regex');
+    const prompt = parts.join('');
+    const finalPrompt = applyConfiguredStmbRegex(prompt, 'selectedRegexOutgoing', 'STMB sideprompt outgoing regex');
+    if (resolvedFormat && finalPrompt !== prompt) {
+        const formatIndex = finalPrompt.lastIndexOf(formatSeparator);
+        // If a regex removes the separator or makes it ambiguous, the format cannot be isolated reliably.
+        const hasFormatSection = formatIndex !== -1 && formatIndex === finalPrompt.indexOf(formatSeparator)
+            && prompt.indexOf(formatSeparator) === prompt.lastIndexOf(formatSeparator);
+        resolvedFormat = hasFormatSection ? finalPrompt.slice(formatIndex + formatSeparator.length) : '';
+    }
+    return { finalPrompt, resolvedFormat };
+}
+
+/** Matches literal header parts with at least one character per placeholder. */
+function matchesPlaceholderHeader(value, parts) {
+    const suffix = parts.at(-1);
+    if (!value.startsWith(parts[0]) || !value.endsWith(suffix)) return false;
+
+    let offset = parts[0].length;
+    for (const part of parts.slice(1, -1)) {
+        const index = value.indexOf(part, offset + 1);
+        if (index === -1) return false;
+        offset = index + part.length;
+    }
+    return offset < value.length - suffix.length;
+}
+
+/** Checks tracker header and footer order when the format specifies both. */
+export function hasCompleteSidePromptFormat(text, responseFormat) {
+    if (!text.trim()) return true;
+
+    const marker = /^===(?:(.+)===)?$/u;
+    const formatLines = responseFormat.trim().split(/\r?\n/u).map(line => line.trim());
+    const footer = formatLines.at(-1).match(marker);
+    const header = formatLines.slice(0, -1).map(line => line.match(marker)).find(match => match?.[1]);
+    if (!header || !footer) return true;
+
+    const placeholder = /\[[^[\]\n]+\]|\{\{[^{}\n]+\}\}|<\w[^<>\n]*>/u;
+    if (placeholder.test(footer[1] ?? '')) return true;
+
+    const normalize = match => (match[1] ?? '').replace(/\s+/gu, ' ').trim().toLowerCase();
+    const responseMarkers = text.split(/\r?\n/u).map(line => line.trim().match(marker)).filter(Boolean).map(normalize);
+    const footerMarker = normalize(footer);
+    const footerIndex = responseMarkers.lastIndexOf(footerMarker);
+    const headerMarker = normalize(header);
+    const headerParts = headerMarker.split(placeholder);
+    if (headerParts.length > 1) {
+        const headerIndex = responseMarkers.findLastIndex(value => value !== footerMarker && matchesPlaceholderHeader(value, headerParts));
+        return headerIndex !== -1 && footerIndex > headerIndex;
+    }
+
+    if (headerMarker === footerMarker) {
+        const markerCount = responseMarkers.filter(value => value === headerMarker).length;
+        return markerCount > 0 && markerCount % 2 === 0;
+    }
+    const headerIndex = responseMarkers.lastIndexOf(headerMarker);
+    return headerIndex !== -1 && footerIndex > headerIndex;
 }

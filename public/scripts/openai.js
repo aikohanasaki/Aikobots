@@ -4,7 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
-import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, setAdditionalParameters } from './chat-completion-parameters.js';
+import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, isDirectOpenAIRequest, setAdditionalParameters } from './chat-completion-parameters.js';
 
 import {
     abortStatusCheck,
@@ -3005,9 +3005,14 @@ async function buildOpenAIGenerateData(type, messages, { jsonSchema = null } = {
         generate_data['seed'] = oai_settings.seed;
     }
 
-    if ((isOAI && /^(o1|o3|o4)/.test(model)) || (isAzureOpenAI && /^(o1|o3|o4)/.test(model))) {
+    const isOSeries = (isOAI || isAzureOpenAI) && /^(o1|o3|o4)/.test(model);
+    const isGpt5 = (isOAI || isAzureOpenAI) && /^gpt-5/.test(model);
+    if (isOSeries || isGpt5 || isDirectOpenAIRequest(generate_data)) {
         generate_data.max_completion_tokens = generate_data.max_tokens;
         delete generate_data.max_tokens;
+    }
+
+    if (isOSeries) {
         delete generate_data.logprobs;
         delete generate_data.top_logprobs;
         delete generate_data.stop;
@@ -3030,9 +3035,7 @@ async function buildOpenAIGenerateData(type, messages, { jsonSchema = null } = {
         }
     }
 
-    if ((isOAI && /^gpt-5/.test(model)) || (isAzureOpenAI && /^gpt-5/.test(model))) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
+    if (isGpt5) {
         delete generate_data.logprobs;
         delete generate_data.top_logprobs;
         if (/gpt-5-chat-latest/.test(model)) {

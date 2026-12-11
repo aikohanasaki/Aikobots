@@ -4,6 +4,20 @@ export const ADDITIONAL_PARAMETER_KEYS = Object.freeze([
     'custom_include_headers',
 ]);
 
+/** Identifies requests sent to OpenAI's own API, including custom connections to it. */
+export function isDirectOpenAIRequest({ chat_completion_source, reverse_proxy, custom_url }) {
+    const provider = String(chat_completion_source || '').toLowerCase();
+    if (provider === 'openai' && !reverse_proxy) return true;
+    const endpoint = provider === 'openai' ? reverse_proxy : provider === 'custom' ? custom_url : undefined;
+    if (!endpoint) return false;
+    try {
+        const url = new URL(endpoint);
+        return url.protocol === 'https:' && url.host === 'api.openai.com';
+    } catch {
+        return false;
+    }
+}
+
 /** Resolves only the selected provider's parameters, preserving legacy custom settings. */
 export function getAdditionalParameters(settings, source = settings.chat_completion_source) {
     const values = source === 'custom'

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, setAdditionalParameters } from '../public/scripts/chat-completion-parameters.js';
+import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, isDirectOpenAIRequest, setAdditionalParameters } from '../public/scripts/chat-completion-parameters.js';
 import { applyAdditionalParameters } from '../src/endpoints/backends/chat-completion-parameters.js';
 import { mergeConnectionProfilePayloadOverrides } from '../public/scripts/connection-profile-request-policy.js';
 import { applyStmbProfileConnection } from '../public/scripts/stmb-core.js';
@@ -16,6 +16,31 @@ const actualSettingsToUpdate = vm.runInNewContext(openaiSource.slice(openaiSourc
 function browserFunction(source, start, end, name, context) {
     return vm.runInNewContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))).replace(/^export /gm, '') + `\n${name}`, { updateGoogleSamplingControls() {}, ...context });
 }
+
+test('regular Generate selects the output token field for its actual endpoint', async () => {
+    const settings = { openai_max_tokens: 512, openai_model: 'synthetic', azure_openai_model: 'synthetic' };
+    const build = browserFunction(openaiSource, 'async function buildOpenAIGenerateData(', 'async function sendOpenAIRequest(', 'buildOpenAIGenerateData', {
+        oai_settings: settings, chat_completion_sources: { OPENAI: 'openai', CUSTOM: 'custom', AZURE_OPENAI: 'azure_openai' },
+        power_user: {}, name1: '', name2: '', openai_max_stop_strings: 4,
+        assertClaudeModelAvailable() {}, beginOpenAIResponseMetadata() {}, storeServerAssemblyPromptContext() {},
+        getCustomStoppingStrings: () => [], getGroupNames: () => [], getReasoningEffort() {}, getVerbosity() {},
+        getEffectivePromptPostProcessing() {}, ToolManager: { canPerformToolCalls: () => false },
+        validateReverseProxy() {}, eventSource: { emit() {} }, event_types: {}, getAdditionalParameters, isDirectOpenAIRequest,
+    });
+    for (const [source, model, endpoint, expected] of [
+        ['openai', 'synthetic', '', 'max_completion_tokens'],
+        ['custom', 'synthetic', 'https://api.openai.com/v1', 'max_completion_tokens'],
+        ['custom', 'synthetic', 'https://example.invalid/v1', 'max_tokens'],
+        ['openai', 'synthetic', 'https://example.invalid/v1', 'max_tokens'],
+        ['azure_openai', 'gpt-5', '', 'max_completion_tokens'],
+        ['azure_openai', 'synthetic', '', 'max_tokens'],
+    ]) {
+        Object.assign(settings, { chat_completion_source: source, reverse_proxy: source === 'openai' ? endpoint : '', custom_url: endpoint });
+        const { generateData } = await build('normal', { promptContext: { model } });
+        assert.equal(generateData[expected], 512);
+        assert.equal(Object.hasOwn(generateData, expected === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens'), false);
+    }
+});
 
 test('saved presets apply cache mode and subsequent settings without confirmation', async () => {
     for (const legacy of [false, true]) {

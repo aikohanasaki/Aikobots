@@ -1,4 +1,5 @@
 import { createAikobotsUuid } from './chat-identities.js';
+import { isDirectOpenAIRequest } from './chat-completion-parameters.js';
 import { cloneStloSettings } from './stlo-utils.js';
 import { normalizeCharacterMemoryBookLocks } from './stmb-character-memory-book-locks.js';
 import { normalizeMemoryAssistanceMode } from './stmb-clip-review-policy.js';
@@ -1456,11 +1457,12 @@ export function applyStmbMaxTokensToGenerateData(generateData, stmbMaxTokens) {
     const next = { ...generateData };
     const provider = String(next.chat_completion_source || '').toLowerCase();
     const modelId = String(next.model || '').toLowerCase();
-    const usesMaxCompletionTokens = (
+    const isOpenAICompatible = (
         isOpenAICompatibleStmbRequest(provider)
         || Boolean(generateData[STMB_OPENAI_COMPAT_GENERATE_DATA])
-    )
-        && usesOpenAIMaxCompletionTokens(modelId);
+    );
+    const usesMaxCompletionTokens = isDirectOpenAIRequest(next)
+        || (isOpenAICompatible && usesOpenAIMaxCompletionTokens(modelId));
 
     if (usesMaxCompletionTokens) {
         next.max_completion_tokens = parsedMaxTokens;
