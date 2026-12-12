@@ -168,11 +168,12 @@ describe('STMB side prompt response format', () => {
         settings.useRegex = true;
         settings.selectedRegexOutgoing = ['idx:0'];
         try {
-            const { finalPrompt, resolvedFormat } = buildSidePromptText('Update the tracker', '', {}, format, [], {}, [], blockOrder);
+            const scene = { messages: [{ name: 'User', mes: 'Hello' }] };
+            const { finalPrompt, resolvedFormat } = buildSidePromptText('Update the tracker', '', scene, format, [], {}, [], blockOrder);
             expect(finalPrompt).toContain('=== End Report ===');
             if (blockOrder) {
                 expect(finalPrompt).toContain('=== End Report ===\n=== END RESPONSE FORMAT ===\n=== SCENE TEXT ===');
-                expect(finalPrompt).toMatch(/\nUpdate the tracker$/u);
+                expect(finalPrompt).toMatch(/User: Hello\n=== INSTRUCTIONS ===\nUpdate the tracker$/u);
             }
             expect(resolvedFormat).toBe(format.replaceAll('Tracker', 'Report'));
             expect(hasCompleteSidePromptFormat('=== Report ===\nNew details\n=== End Report ===', resolvedFormat)).toBe(true);
@@ -190,7 +191,7 @@ describe('STMB side prompt response format', () => {
         settings.selectedRegexOutgoing = ['idx:1'];
         try {
             const { finalPrompt, resolvedFormat } = buildSidePromptText('Instructions', '', {}, format, [], {}, [], ['responseFormat']);
-            expect(finalPrompt).toContain('=== End Tracker ===\nInstructions');
+            expect(finalPrompt).toContain('=== End Tracker ===\n=== INSTRUCTIONS ===\nInstructions');
             expect(resolvedFormat).toBe('');
         } finally {
             delete settings.useRegex;

@@ -245,7 +245,7 @@ test('runs a real background scan and serves only the authenticated account’s 
     jsonl(path.join(user.directories.chats, 'Card', 'http.jsonl'), [
         { chat_metadata: {} },
         { mes: 'example text', is_user: true, send_date: '2026-11-01' },
-        { extra: { display_text: 'synthetic display text' } },
+        ...Array(23).fill({ extra: { display_text: 'synthetic display text' } }),
     ]);
     const app = express();
     app.use(express.json(), (req, _res, next) => {
@@ -281,12 +281,17 @@ test('runs a real background scan and serves only the authenticated account’s 
         assert.match(download.headers.get('content-disposition'), /aikobots-stats\.json/);
         const report = await download.json();
         assert.equal(report.totals.combined.userWords, 2);
-        assert.equal(report.completeness.unreadableRecords, 1);
-        const diagnostic = warn.mock.calls.find(call => call.arguments[0] === '[Account Stats] Unreadable record');
-        assert.deepEqual(JSON.parse(diagnostic.arguments[1]), {
+        assert.equal(report.completeness.unreadableRecords, 23);
+        const diagnostics = warn.mock.calls.filter(call => call.arguments[0] === '[Account Stats] Unreadable record');
+        assert.equal(diagnostics.length, 20);
+        assert.deepEqual(JSON.parse(diagnostics[0].arguments[1]), {
             handle: user.profile.handle, jobId: state.jobId, chatPath: path.join('chats', 'Card', 'http.jsonl'),
             format: 'jsonl', lineNumber: 3, reason: 'missing-or-non-string-mes',
         });
+        const summaries = warn.mock.calls.filter(call => call.arguments[0] === '[Account Stats] Additional unreadable records');
+        assert.deepEqual(summaries.map(call => JSON.parse(call.arguments[1])), [
+            { handle: user.profile.handle, jobId: state.jobId, suppressed: 3 },
+        ]);
         assert.equal((await fetch(`${base}/download`, { headers: { 'x-test-user': 'peer' } })).status, 404);
         assert.equal((await submit(ALL_TIME)).status, 429);
         assert.equal((await fetch(`${base}/download`, { headers })).status, 200);

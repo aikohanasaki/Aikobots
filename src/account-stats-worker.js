@@ -58,6 +58,9 @@ export function pollAccountStatsJobs() {
                 console.warn('[Account Stats] Unreadable record', JSON.stringify({ handle: job.handle, jobId: job.id, ...result.diagnostic }));
             } else {
                 report = result.report;
+                if (result.suppressed > 0) {
+                    console.warn('[Account Stats] Additional unreadable records', JSON.stringify({ handle: job.handle, jobId: job.id, suppressed: result.suppressed }));
+                }
             }
         });
         child.once('error', stopChild);

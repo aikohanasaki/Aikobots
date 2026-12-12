@@ -698,8 +698,10 @@ An incomplete reference scan withholds the bound and unbound counts.
 
 ### Locate unreadable statistics records
 
-Each rejected record produces an `[Account Stats] Unreadable record` warning
-in the server logs. Match it by account handle and job ID. The chat path is
+The first 20 rejected records per scan produce individual `[Account Stats] Unreadable record`
+warnings in the server logs. If more were rejected, one final warning gives the
+number suppressed. The report counts every rejected record. Match warnings by
+account handle and job ID. The chat path is
 relative to the account directory. For JSONL, `lineNumber` is the physical
 one-based line number, including blank lines. For SQLite, `rowId` identifies
 the row in `messages` and `orderIndex` gives its stored position. Diagnose

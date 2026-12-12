@@ -2,6 +2,8 @@ import os from 'node:os';
 import process from 'node:process';
 import { setConfigFilePath } from './util.js';
 
+const MAX_RECORD_WARNINGS = 20;
+
 // The parent may exit without running its shutdown hook. Do not leave an orphan scan.
 process.once('disconnect', () => process.exit(1));
 process.once('message', async ({ dataRoot, configPath, handle, options, leaseUntil }) => {
@@ -24,10 +26,16 @@ process.once('message', async ({ dataRoot, configPath, handle, options, leaseUnt
             import('./account-stats-report.js'),
         ]);
         const directories = getUserDirectories(handle);
+        let warningsSent = 0;
         const report = await buildAccountStatsReport({ profile: { handle }, directories }, options, {
-            onUnreadableRecord: diagnostic => process.send({ diagnostic }, () => {}),
+            onUnreadableRecord: diagnostic => {
+                if (warningsSent >= MAX_RECORD_WARNINGS) return;
+                warningsSent++;
+                process.send({ diagnostic }, () => {});
+            },
         });
-        process.send({ report }, error => process.exit(error ? 1 : 0));
+        const suppressed = report.completeness.unreadableRecords - warningsSent;
+        process.send({ report, suppressed }, error => process.exit(error ? 1 : 0));
     } catch {
         process.exit(1);
     }

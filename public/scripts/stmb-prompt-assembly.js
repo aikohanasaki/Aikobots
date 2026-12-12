@@ -207,7 +207,7 @@ export function buildSidePromptText(templatePrompt, priorContent, compiledScene,
         responseFormat: hasResponseFormat ? FORMAT_START + resolvedFormat : '',
     };
     const activeOrder = order.filter(block => blocks[block]);
-    if (activeOrder.indexOf('instructions') > 0) blocks.instructions = '\n' + instructions;
+    if (activeOrder.indexOf('instructions') > 0) blocks.instructions = `\n=== INSTRUCTIONS ===\n${instructions}`;
     const formatIsBounded = hasResponseFormat && activeOrder.at(-1) !== 'responseFormat';
     if (formatIsBounded) blocks.responseFormat += FORMAT_END;
     const prompt = activeOrder.map(block => blocks[block]).join('');

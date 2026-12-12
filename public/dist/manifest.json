@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "initialRequestCount": 10,
-  "initialGzipBytes": 1742561,
+  "initialGzipBytes": 1742571,
   "builtinExtensionCount": 13,
   "stmbModuleCount": 40,
   "assets": [
@@ -55,9 +55,9 @@
     },
     {
       "name": "stmb.js",
-      "bytes": 820249,
-      "gzipBytes": 208287,
-      "sha256": "533466ad7a6cc867501aa3ab14d82048ec22b6abdff1bbf52b8701793729241c"
+      "bytes": 820273,
+      "gzipBytes": 208297,
+      "sha256": "c9210abceb12f5a54280d398af370cf5e1d81bae50bac1b1c2c3582968554014"
     },
     {
       "name": "vendor.js",
