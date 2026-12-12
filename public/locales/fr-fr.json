@@ -1,4 +1,8 @@
 {
+    "Gemini cache writes": "Écritures dans le cache Gemini",
+    "Google default": "Valeur par défaut de Google",
+    "Disable new writes": "Désactiver les nouvelles écritures",
+    "Gemini cache writes help": "S’applique à Gemini 4. Les lectures servies par le cache existant peuvent toujours bénéficier d’une réduction. Créez ou mettez à jour le profil de connexion pour enregistrer ce choix.",
     "Advanced": "Avancé",
     "STMemoryBooks_PromptOrder_Title": "Ordre des blocs du prompt",
     "STMemoryBooks_PromptOrder_Help": "Cet ordre s’applique à tous les prompts de ce type.",

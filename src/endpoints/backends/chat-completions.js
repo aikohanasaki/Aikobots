@@ -1280,6 +1280,10 @@ async function sendMakerSuiteRequest(request, onRetry) {
     if (!useVertexAi && serviceTier !== undefined && serviceTier !== '' && !['standard', 'flex', 'priority'].includes(serviceTier)) {
         return createProviderJsonResult({ error: true, message: 'Invalid Gemini service tier.' }, { status: 400, ok: false });
     }
+    const cacheWriteMode = request.body.gemini_cache_write_mode;
+    if (!useVertexAi && cacheWriteMode !== undefined && !['default', 'off'].includes(cacheWriteMode)) {
+        return createProviderJsonResult({ error: { message: 'Invalid Gemini cache write mode.' } }, { status: 400, ok: false });
+    }
     const retryLimit = request.body.google_503_retries ?? 3;
     if (!useVertexAi && (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 5)) {
         return createProviderJsonResult({ error: { message: 'Invalid Google AI Studio retry limit.' } }, { status: 400, ok: false });
@@ -1316,6 +1320,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
     }
 
     const model = String(request.body.model);
+    const disableCacheWrites = !useVertexAi && cacheWriteMode === 'off' && /^gemini-4(?:[.-]|$)/i.test(model);
     const stream = Boolean(request.body.stream);
     const enableWebSearch = Boolean(request.body.enable_web_search);
     const requestImages = Boolean(request.body.request_images);
@@ -1547,6 +1552,10 @@ async function sendMakerSuiteRequest(request, onRetry) {
             finalBody.model = model;
             finalBody.stream = stream;
             finalBody.store = false;
+            if (disableCacheWrites) {
+                delete finalBody.cacheControl;
+                finalBody.cache_control = { mode: 'off' };
+            }
             delete finalBody.previous_interaction_id;
             delete finalBody.background;
             const chatScope = getPromptInspectionInfo(request)?.chatScope;
@@ -1585,12 +1594,19 @@ async function sendMakerSuiteRequest(request, onRetry) {
             }
         }
 
-        const generateResponse = await fetchGoogle(url, applyAdditionalParameters(request.body, {
+        const options = applyAdditionalParameters(request.body, {
             body: body,
             method: 'POST',
             headers: headers,
             signal: controller.signal,
-        }));
+        });
+        if (disableCacheWrites) {
+            const finalBody = JSON.parse(options.body);
+            delete finalBody.cache_control;
+            finalBody.cacheControl = { mode: 'OFF' };
+            options.body = JSON.stringify(finalBody);
+        }
+        const generateResponse = await fetchGoogle(url, options);
 
         if (stream) {
             return createProviderStreamResult(generateResponse);

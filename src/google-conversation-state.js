@@ -31,8 +31,8 @@ export function prepareGoogleConversation(body, { root, user, chat, endpoint, cr
     const hash = value => createHmac('sha256', credential).update(JSON.stringify(value)).digest('hex');
     const input = body.input;
     const config = { ...body };
-    // Sampling and service tier are interaction-scoped and are resent, including random seeds.
-    for (const key of ['input', 'stream', 'store', 'generation_config', 'service_tier']) delete config[key];
+    // Sampling, service tier and cache-write mode are sent on each turn.
+    for (const key of ['input', 'stream', 'store', 'generation_config', 'service_tier', 'cache_control']) delete config[key];
     const scope = hash([user, chat, endpoint, config]);
     const hashes = input.map(hash);
     let previous;

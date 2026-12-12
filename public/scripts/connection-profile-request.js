@@ -24,6 +24,7 @@ const REQUEST_OVERRIDE_KEYS = Object.freeze([
     'vertexai_express_project_id',
     'google_api_mode',
     'gemini_service_tier',
+    'gemini_cache_write_mode',
     'zai_endpoint',
 ]);
 
@@ -158,6 +159,7 @@ export function applyConnectionProfileSnapshot(generateData, snapshot, overrides
         automatic_prompt_cache_mode: providerOptions.automatic_prompt_cache_mode ?? 'inherit',
         automatic_prompt_cache_ttl: providerOptions.automatic_prompt_cache_ttl ?? '5m',
         service_tier: source === 'makersuite' ? (snapshot.requestOverrides?.gemini_service_tier ?? providerOptions.gemini_service_tier) || undefined : undefined,
+        gemini_cache_write_mode: source === 'makersuite' ? snapshot.requestOverrides?.gemini_cache_write_mode ?? 'default' : undefined,
         google_api_mode: ['makersuite', 'vertexai'].includes(source) ? snapshot.requestOverrides?.google_api_mode ?? providerOptions.google_api_mode ?? 'latest' : undefined,
         custom_url: snapshot.apiUrl || undefined,
         reverse_proxy: snapshot.proxyUrl || undefined,

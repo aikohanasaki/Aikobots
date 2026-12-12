@@ -6,6 +6,8 @@ STMB connection snapshots contain preset cache mode/lifetime in `providerOptions
 
 Connection Profiles store `gemini_service_tier` and `google_api_mode` in their existing `request-overrides` object. On connection-manager initialization, missing fields are copied once from the profile's named completion preset; a selected profile without a named preset uses current connection settings, and other missing values use the defaults above. Explicit profile values, including an empty service tier, take precedence. Later sampler preset changes do not modify these fields, and preset saves/exports omit them. Create/Update captures them from the API connection panel; normal profile activation and background snapshots both use the profile values. Migration uses the existing settings save path and server locking, without new files, locks, or chat identity changes.
 
+Google AI Studio connection profiles also store `gemini_cache_write_mode` in `request-overrides`. Profile activation and background requests, including STMB, use the saved value. Existing profiles and queued snapshots with no value use Google's default. The opt-out is sent per Gemini 4 request and is excluded from the Google continuation fingerprint. This field needs no database migration or queued-job rewrite.
+
 This document records Aikobots’ native SQLite storage decisions, the current transitional mutation model, and the target mutation contract.
 
 `AGENTS.md` is the governing project directive. This file must not be treated as proof that every current mutation path already satisfies the target architecture. Claims in this document must remain consistent with verified code and tests.
@@ -693,6 +695,39 @@ reads across chats and settings, so it does not represent one simultaneous
 account snapshot. Unreadable records are flagged. Lorebook classification
 uses current account ownership and durable references, including presets.
 An incomplete reference scan withholds the bound and unbound counts.
+
+### Locate unreadable statistics records
+
+Each rejected record produces an `[Account Stats] Unreadable record` warning
+in the server logs. Match it by account handle and job ID. The chat path is
+relative to the account directory. For JSONL, `lineNumber` is the physical
+one-based line number, including blank lines. For SQLite, `rowId` identifies
+the row in `messages` and `orderIndex` gives its stored position. Diagnose
+against the same snapshot when possible, since later edits can move records.
+An incomplete report still completes the job and can be regenerated after
+the ordinary cooldown.
+
+To reproduce the scan without submitting a job or saving a report, run this
+from the repository with a consistent copy of the account's chat storage
+(include committed SQLite WAL data). Use the matching server config and
+adjust the handle and report range as needed.
+
+```bash
+node --input-type=module - /path/to/copied-data-root /path/to/config.yaml HANDLE <<'JS'
+import { setConfigFilePath } from './src/util.js';
+const [dataRoot, config, handle] = process.argv.slice(2);
+globalThis.DATA_ROOT = dataRoot;
+setConfigFilePath(config);
+const { getUserDirectories } = await import('./src/users.js');
+const { buildAccountStatsReport } = await import('./src/account-stats-report.js');
+const report = await buildAccountStatsReport(
+    { profile: { handle }, directories: getUserDirectories(handle) },
+    { startDate: null, endDate: null, timeZone: 'UTC', locale: 'en' },
+    { onUnreadableRecord: record => console.log(JSON.stringify(record)) },
+);
+console.log(JSON.stringify(report.completeness));
+JS
+```
 
 ## JSONL Migration
 

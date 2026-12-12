@@ -18,9 +18,9 @@ function browserFunction(source, start, end, name, context) {
 }
 
 test('regular Generate selects the output token field for its actual endpoint', async () => {
-    const settings = { openai_max_tokens: 512, openai_model: 'synthetic', azure_openai_model: 'synthetic' };
+    const settings = { openai_max_tokens: 512, openai_model: 'synthetic', azure_openai_model: 'synthetic', gemini_cache_write_mode: 'off' };
     const build = browserFunction(openaiSource, 'async function buildOpenAIGenerateData(', 'async function sendOpenAIRequest(', 'buildOpenAIGenerateData', {
-        oai_settings: settings, chat_completion_sources: { OPENAI: 'openai', CUSTOM: 'custom', AZURE_OPENAI: 'azure_openai' },
+        oai_settings: settings, chat_completion_sources: { OPENAI: 'openai', CUSTOM: 'custom', AZURE_OPENAI: 'azure_openai', MAKERSUITE: 'makersuite', VERTEXAI: 'vertexai' },
         power_user: {}, name1: '', name2: '', openai_max_stop_strings: 4,
         assertClaudeModelAvailable() {}, beginOpenAIResponseMetadata() {}, storeServerAssemblyPromptContext() {},
         getCustomStoppingStrings: () => [], getGroupNames: () => [], getReasoningEffort() {}, getVerbosity() {},
@@ -34,11 +34,14 @@ test('regular Generate selects the output token field for its actual endpoint', 
         ['openai', 'synthetic', 'https://example.invalid/v1', 'max_tokens'],
         ['azure_openai', 'gpt-5', '', 'max_completion_tokens'],
         ['azure_openai', 'synthetic', '', 'max_tokens'],
+        ['makersuite', 'gemini-4-neon', '', 'max_tokens'],
+        ['vertexai', 'gemini-4-neon', '', 'max_tokens'],
     ]) {
         Object.assign(settings, { chat_completion_source: source, reverse_proxy: source === 'openai' ? endpoint : '', custom_url: endpoint });
         const { generateData } = await build('normal', { promptContext: { model } });
         assert.equal(generateData[expected], 512);
         assert.equal(Object.hasOwn(generateData, expected === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens'), false);
+        assert.equal(generateData.gemini_cache_write_mode, source === 'makersuite' ? 'off' : undefined);
     }
 });
 
@@ -48,11 +51,11 @@ test('saved presets apply cache mode and subsequent settings without confirmatio
         let saves = 0;
         const applications = [];
         const completed = [];
-        const settings = { automatic_prompt_cache_mode: 'inherit', reasoning_effort: 'low', gemini_service_tier: 'flex', google_api_mode: 'preserve_compatibility' };
+        const settings = { automatic_prompt_cache_mode: 'inherit', reasoning_effort: 'low', gemini_service_tier: 'flex', google_api_mode: 'preserve_compatibility', gemini_cache_write_mode: 'off' };
         const context = {
             structuredClone, oai_settings: settings,
             openai_settings: [
-                { automatic_prompt_cache: true, ...(legacy ? {} : { automatic_prompt_cache_mode: 'automatic' }), reasoning_effort: 'high', gemini_service_tier: 'priority', google_api_mode: 'stateful' },
+                { automatic_prompt_cache: true, ...(legacy ? {} : { automatic_prompt_cache_mode: 'automatic' }), reasoning_effort: 'high', gemini_service_tier: 'priority', google_api_mode: 'stateful', gemini_cache_write_mode: 'default' },
             ],
             openai_setting_names: { First: 0 },
             settingsToUpdate: {
@@ -60,6 +63,7 @@ test('saved presets apply cache mode and subsequent settings without confirmatio
                 reasoning_effort: ['#reasoning', 'reasoning_effort', false, false],
                 gemini_service_tier: actualSettingsToUpdate.gemini_service_tier,
                 google_api_mode: actualSettingsToUpdate.google_api_mode,
+                gemini_cache_write_mode: actualSettingsToUpdate.gemini_cache_write_mode,
             },
             $: () => ({ find: () => ({ text: () => selected }), prop() { return this; }, val() { return this; }, trigger() { return this; } }),
             event_types: { OAI_PRESET_CHANGED_BEFORE: 'before', PRESET_CHANGED: 'changed' },
@@ -83,6 +87,7 @@ test('saved presets apply cache mode and subsequent settings without confirmatio
         assert.equal(settings.reasoning_effort, 'high');
         assert.equal(settings.gemini_service_tier, 'flex');
         assert.equal(settings.google_api_mode, 'preserve_compatibility');
+        assert.equal(settings.gemini_cache_write_mode, 'off');
         await applications[0];
         assert.deepEqual(completed, ['First']);
         assert.equal(saves, 1);
@@ -171,15 +176,20 @@ test('normal profile activation restores Google options and clears the previous 
     for (const source of ['makersuite', 'vertexai']) {
         settings.chat_completion_source = source;
         for (const [tier, mode] of [['flex', 'preserve_compatibility'], ['', 'latest'], ['priority', 'stateful']]) {
-            await apply({ mode: 'cc', 'request-overrides': { gemini_service_tier: tier, google_api_mode: mode } });
+            const cacheWriteMode = source === 'makersuite' && tier === 'flex' ? 'off' : 'default';
+            await apply({ mode: 'cc', 'request-overrides': { gemini_service_tier: tier, google_api_mode: mode, gemini_cache_write_mode: cacheWriteMode } });
             assert.equal(settings.gemini_service_tier, tier);
             assert.equal(settings.google_api_mode, mode);
             assert.equal(controls['#gemini_service_tier'], tier);
             assert.equal(controls['#google_api_mode'], mode);
+            assert.equal(settings.gemini_cache_write_mode, cacheWriteMode);
+            assert.equal(controls['#gemini_cache_write_mode'], cacheWriteMode);
         }
+        if (source === 'makersuite') await apply({ mode: 'cc', 'request-overrides': { gemini_cache_write_mode: 'off' } });
         await apply({ mode: 'cc' });
         assert.equal(settings.gemini_service_tier, '');
         assert.equal(settings.google_api_mode, 'latest');
+        assert.equal(settings.gemini_cache_write_mode, 'default');
     }
 });
 
@@ -207,7 +217,7 @@ test('empty and malformed YAML preserve existing requests; invalid headers do no
 });
 
 test('completion preset save/load preserves independent parameter maps without aliasing', async () => {
-    const settings = { preset_settings_openai: 'Example', gemini_service_tier: 'flex', google_api_mode: 'stateful' };
+    const settings = { preset_settings_openai: 'Example', gemini_service_tier: 'flex', google_api_mode: 'stateful', gemini_cache_write_mode: 'off' };
     const applications = [];
     setAdditionalParameters(settings, 'openai', { custom_include_body: 'example: true' });
     let saved;
@@ -229,6 +239,7 @@ test('completion preset save/load preserves independent parameter maps without a
     assert.deepEqual(saved.additional_parameters, settings.additional_parameters);
     assert.equal(saved.gemini_service_tier, undefined);
     assert.equal(saved.google_api_mode, undefined);
+    assert.equal(saved.gemini_cache_write_mode, undefined);
     const apply = browserFunction(openaiSource, 'function onSettingsPresetChange()', '\nfunction getMaxContextOpenAI', 'onSettingsPresetChange', context);
     context.openai_settings[0] = saved;
     setAdditionalParameters(settings, 'openai', {});
@@ -282,6 +293,9 @@ test('connection profile capture and request snapshots isolate background reques
     profile['request-overrides'].additional_parameters.claude.custom_include_body = 'changed: true';
     assert.equal(requestOverrides.custom_include_body, 'claude_option: true');
     assert.equal(copy({ 'request-overrides': { custom_include_body: 'legacy: true' } }, 'openai').custom_include_body, '');
+    Object.assign(settings, { chat_completion_source: 'makersuite', gemini_cache_write_mode: 'off' });
+    capture(profile);
+    assert.equal(copy(profile, 'makersuite').gemini_cache_write_mode, 'off');
     assert.equal(copy({ 'request-overrides': { custom_include_body: 'legacy: true' } }, 'custom').custom_include_body, 'legacy: true');
 
     const apiSource = fs.readFileSync(new URL('../public/scripts/stmb-api.js', import.meta.url), 'utf8');
@@ -336,20 +350,23 @@ test('STMB saved profile options override active settings and older snapshots us
     const providerOptions = getOptions('Saved');
     assert.equal(providerOptions.gemini_service_tier, undefined);
     assert.equal(providerOptions.google_api_mode, undefined);
-    const snapshot = { source: 'makersuite', model: 'synthetic-gemini', requestOverrides: { gemini_service_tier: 'flex', google_api_mode: 'preserve_compatibility' }, providerOptions };
-    const selected = apply(active, snapshot);
+    const snapshot = { source: 'makersuite', model: 'synthetic-gemini', requestOverrides: { gemini_service_tier: 'flex', google_api_mode: 'preserve_compatibility', gemini_cache_write_mode: 'off' }, providerOptions };
+    const selected = applyStmbProfileConnection(active, { connectionSnapshot: snapshot, skipCaching: false }, { applyConnectionProfileSnapshot: apply });
     assert.equal(selected.automatic_prompt_cache_mode, 'automatic');
     assert.equal(selected.automatic_prompt_cache_ttl, '1h');
     assert.equal(selected.service_tier, 'flex');
     assert.equal(selected.google_api_mode, 'preserve_compatibility');
     assert.equal(apply(active, { ...snapshot, requestOverrides: { gemini_service_tier: '' } }).service_tier, undefined);
     assert.equal(apply(active, { ...snapshot, source: 'vertexai' }).service_tier, undefined);
+    assert.equal(apply(active, { ...snapshot, source: 'vertexai' }).gemini_cache_write_mode, undefined);
     const older = apply(active, { ...snapshot, requestOverrides: {}, providerOptions: undefined });
     assert.equal(older.automatic_prompt_cache_mode, 'inherit');
     assert.equal(older.automatic_prompt_cache_ttl, '5m');
     assert.equal(older.service_tier, undefined);
+    assert.equal(older.gemini_cache_write_mode, 'default');
     assert.equal(applyStmbRequestTransport(selected).service_tier, 'flex');
     assert.equal(applyStmbRequestTransport(selected).google_api_mode, 'preserve_compatibility');
+    assert.equal(applyStmbRequestTransport(selected).gemini_cache_write_mode, 'off');
     const queued = apply(active, { ...snapshot, requestOverrides: {}, providerOptions: { gemini_service_tier: 'priority', google_api_mode: 'stateful' } });
     assert.equal(queued.service_tier, 'priority');
     assert.equal(queued.google_api_mode, 'stateful');
@@ -362,7 +379,7 @@ test('preset export retains parameters only when sensitive connection settings a
             static show = { confirm: async () => stripSensitive ? 1 : 0 };
             async show() {}
         }
-        const preset = { additional_parameters: { openai: { custom_include_headers: 'X-Example: enabled' } }, gemini_service_tier: 'flex', google_api_mode: 'stateful' };
+        const preset = { additional_parameters: { openai: { custom_include_headers: 'X-Example: enabled' } }, gemini_service_tier: 'flex', google_api_mode: 'stateful', gemini_cache_write_mode: 'off' };
         const context = {
             structuredClone, oai_settings: { preset_settings_openai: 'Example' }, openai_settings: [preset], openai_setting_names: { Example: 0 },
             sensitiveFields: ['additional_parameters'], settingsToUpdate: { additional_parameters: ['', 'additional_parameters', false, true] },
@@ -376,6 +393,7 @@ test('preset export retains parameters only when sensitive connection settings a
         assert.equal(Boolean(exported.additional_parameters), !stripSensitive && includeConnection);
         assert.equal(exported.gemini_service_tier, undefined);
         assert.equal(exported.google_api_mode, undefined);
+        assert.equal(exported.gemini_cache_write_mode, undefined);
         assert.ok(preset.additional_parameters, 'Export must not mutate the saved preset');
     }
 });

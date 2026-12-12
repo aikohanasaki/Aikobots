@@ -604,16 +604,23 @@ async function testGoogleRetryProgress(page) {
     await page.getByText('Google AI Studio returned 503. Retrying 2 of 2…', { exact: true }).waitFor({ state: 'hidden' });
 }
 
-/** Checks Google mode changes against the real sampler controls without changing saved preferences. */
+/** Checks Google API mode, sampler controls, and Gemini cache settings in the built UI. */
 async function testGoogleInteractionsSampling(page) {
     await page.evaluate(() => {
         const settings = globalThis.SillyTavern.getContext().chatCompletionSettings;
         const ids = ['temp_openai', 'top_p_openai', 'top_k_openai', 'pres_pen_openai', 'freq_pen_openai'];
-        const original = Object.fromEntries(['chat_completion_source', 'google_api_mode', ...ids].map(key => [key, settings[key]]));
+        const original = Object.fromEntries(['chat_completion_source', 'google_api_mode', 'gemini_cache_write_mode', ...ids].map(key => [key, settings[key]]));
+        const cacheControl = document.getElementById('gemini_cache_write_mode');
         const check = (value, message) => { if (!value) throw new Error(message); };
         try {
             for (const source of ['makersuite', 'vertexai']) {
                 globalThis.jQuery('#chat_completion_source').val(source).trigger('change');
+                const cacheControlShown = getComputedStyle(cacheControl.closest('[data-source]')).display !== 'none';
+                check(cacheControlShown === (source === 'makersuite'), 'Gemini cache control visibility did not follow the provider');
+                if (cacheControlShown) {
+                    globalThis.jQuery(cacheControl).val('off').trigger('change');
+                    check(settings.gemini_cache_write_mode === 'off', 'Gemini cache control did not update the active connection');
+                }
                 Object.assign(settings, { temp_openai: 0.4, top_p_openai: 0.6, top_k_openai: 40, pres_pen_openai: 0.7, freq_pen_openai: 0.8 });
                 for (const mode of ['latest', 'stateful', 'preserve_compatibility']) {
                     globalThis.jQuery('#google_api_mode').val(mode).trigger('change');
@@ -642,6 +649,7 @@ async function testGoogleInteractionsSampling(page) {
             globalThis.jQuery('#chat_completion_source').val(original.chat_completion_source).trigger('change');
             for (const id of ids) globalThis.jQuery(`#${id}`).val(original[id]).trigger('input');
             globalThis.jQuery('#google_api_mode').val(original.google_api_mode).trigger('change');
+            globalThis.jQuery(cacheControl).val(original.gemini_cache_write_mode).trigger('change');
         }
     });
 }

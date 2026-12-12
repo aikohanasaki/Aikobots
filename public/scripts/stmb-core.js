@@ -1430,6 +1430,7 @@ export function applyStmbProfileConnection(generateData, profile, options = {}) 
     requestData.automatic_prompt_cache_mode = 'inherit';
     requestData.automatic_prompt_cache_ttl = '5m';
     delete requestData.service_tier;
+    delete requestData.gemini_cache_write_mode;
 
     const legacyProfile = {
         ...profile,

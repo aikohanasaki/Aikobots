@@ -83,6 +83,7 @@ function* listChats(directory, group, incomplete, relative = '') {
 async function* jsonlLines(file) {
     let pieces = [];
     let length = 0;
+    let lineNumber = 0;
     const stream = fs.createReadStream(file);
     try {
         for await (const chunk of stream) {
@@ -90,7 +91,8 @@ async function* jsonlLines(file) {
             for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
                 const part = chunk.subarray(start, end);
                 const line = length + part.length > MAX_RECORD_BYTES ? null : Buffer.concat([...pieces, part]).toString('utf8').trim();
-                if (line !== '') yield line;
+                lineNumber++;
+                if (line !== '') yield [line, lineNumber];
                 pieces = [];
                 length = 0;
                 start = end + 1;
@@ -102,7 +104,7 @@ async function* jsonlLines(file) {
         }
         if (length) {
             const line = length > MAX_RECORD_BYTES ? null : Buffer.concat(pieces).toString('utf8').trim();
-            if (line !== '') yield line;
+            if (line !== '') yield [line, lineNumber + 1];
         }
     } finally {
         stream.destroy();
@@ -114,10 +116,17 @@ async function scanChat(file, consume) {
     if (path.extname(file).toLowerCase() === '.sqlite') {
         const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2000 });
         try {
-            const statement = db.prepare('SELECT order_index, CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content END AS content FROM messages ORDER BY order_index');
+            const statement = db.prepare(`
+                SELECT rowid AS row_id, order_index, content IS NULL AS missing,
+                    CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content END AS content
+                FROM messages ORDER BY order_index
+            `);
             let count = 0;
             for (const row of statement.iterate(MAX_RECORD_BYTES)) {
-                consume(row.content, row.order_index === 0);
+                consume(row.content, row.order_index === 0, file, {
+                    rowId: row.row_id,
+                    orderIndex: Number.isFinite(row.order_index) ? row.order_index : null,
+                }, row.missing ? 'missing-content' : undefined);
                 if (++count % YIELD_INTERVAL === 0) await setImmediate();
             }
         } finally {
@@ -128,13 +137,13 @@ async function scanChat(file, consume) {
 
     let count = 0;
     let split = null;
-    for await (const line of jsonlLines(file)) {
+    for await (const [line, lineNumber] of jsonlLines(file)) {
         if (count === 0 && line !== null) {
             const header = JSON.parse(line);
             if (header?.chat_storage?.mode === 'split-tail') split = header.chat_storage;
             else if (header?.split_part) throw new Error('Unsupported legacy split history');
         }
-        consume(line, count++ === 0);
+        consume(line, count++ === 0, file, { lineNumber });
     }
     if (!split) return;
     const fallback = `${path.parse(file).name}.head.jsonl`;
@@ -143,7 +152,7 @@ async function scanChat(file, consume) {
     const head = path.join(path.dirname(file), name);
     if (!fs.lstatSync(head).isFile()) throw new Error('Invalid legacy split history');
     let headCount = 0;
-    for await (const line of jsonlLines(head)) {
+    for await (const [line, lineNumber] of jsonlLines(head)) {
         if (headCount++ === 0) {
             const header = JSON.parse(line);
             if (!header || typeof header !== 'object' || typeof header.mes === 'string'
@@ -152,7 +161,7 @@ async function scanChat(file, consume) {
             }
             continue;
         }
-        consume(line, false);
+        consume(line, false, head, { lineNumber });
     }
     if (!headCount || split.head_count > headCount - 1 || split.tail_count > count - 1) throw new Error('Incomplete legacy split history');
 }
@@ -174,8 +183,8 @@ function isCharacterAvatar(value) {
     return typeof value === 'string' && value !== 'none' && /^[^/\\:\0]+\.png$/i.test(value);
 }
 
-/** Aggregates saved messages and current lorebook links without exporting source records. */
-export async function buildAccountStatsReport(user, options) {
+/** Aggregates saved activity and optionally reports rejected record locations and reason codes. */
+export async function buildAccountStatsReport(user, options, { onUnreadableRecord } = {}) {
     const startedAt = new Date().toISOString();
     const dayOf = makeMessageDay(options.timeZone);
     const segmenter = new Intl.Segmenter(options.locale, { granularity: 'word' });
@@ -188,6 +197,15 @@ export async function buildAccountStatsReport(user, options) {
     const groupMembers = new Map();
     const references = new Set();
     const incomplete = { unreadableDirectories: 0, unreadableChats: 0, unreadableRecords: 0, undatedMessages: 0 };
+    const rejectRecord = (file, location, reason) => {
+        incomplete.unreadableRecords++;
+        onUnreadableRecord?.({
+            chatPath: path.relative(user.directories.root, file),
+            format: path.extname(file).toLowerCase() === '.sqlite' ? 'sqlite' : 'jsonl',
+            ...location,
+            reason,
+        });
+    };
     let referencesComplete = true;
     try {
         await collectReferencedLorebookNames(user, {
@@ -211,23 +229,27 @@ export async function buildAccountStatsReport(user, options) {
             const members = groupMembers.get(path.parse(chat.file).name);
             const type = chat.group ? 'group' : 'individual';
             try {
-                await scanChat(chat.file, (line, mayBeHeader) => {
+                await scanChat(chat.file, (line, mayBeHeader, file, location, missingReason) => {
+                    if (line === null) {
+                        rejectRecord(file, location, missingReason ?? 'record-over-16-mib');
+                        return;
+                    }
                     let message;
                     try {
-                        message = line === null ? null : JSON.parse(line);
+                        message = JSON.parse(line);
                     } catch {
-                        incomplete.unreadableRecords++;
+                        rejectRecord(file, location, 'invalid-json');
                         return;
                     }
                     if (mayBeHeader && message && typeof message === 'object' && typeof message.mes !== 'string') {
                         addChatMetadataReferences(references, message.chat_metadata);
                         if (message.chat_storage?.mode === 'split-tail' && path.extname(chat.file).toLowerCase() === '.sqlite') {
-                            incomplete.unreadableRecords++;
+                            rejectRecord(file, location, 'split-tail-header-in-sqlite');
                         }
                         return;
                     }
                     if (typeof message?.mes !== 'string') {
-                        incomplete.unreadableRecords++;
+                        rejectRecord(file, location, 'missing-or-non-string-mes');
                         return;
                     }
                     const day = dayOf(message.send_date);

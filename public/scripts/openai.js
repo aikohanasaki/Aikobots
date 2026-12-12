@@ -693,6 +693,7 @@ export const settingsToUpdate = {
     automatic_prompt_cache_mode: ['#automatic_prompt_cache_mode', 'automatic_prompt_cache_mode', false, false],
     automatic_prompt_cache_ttl: ['#automatic_prompt_cache_ttl', 'automatic_prompt_cache_ttl', false, false],
     gemini_service_tier: ['#gemini_service_tier', 'gemini_service_tier', false, true],
+    gemini_cache_write_mode: ['#gemini_cache_write_mode', 'gemini_cache_write_mode', false, true],
     google_api_mode: ['#google_api_mode', 'google_api_mode', false, true],
     google_503_retries: ['#google_503_retries', 'google_503_retries', false, true],
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
@@ -805,6 +806,7 @@ const default_settings = {
     automatic_prompt_cache_mode: 'inherit',
     automatic_prompt_cache_ttl: '5m',
     gemini_service_tier: '',
+    gemini_cache_write_mode: 'default',
     google_api_mode: 'latest',
     google_503_retries: 3,
     inline_image_quality: 'auto',
@@ -2871,7 +2873,10 @@ async function buildOpenAIGenerateData(type, messages, { jsonSchema = null } = {
         generate_data['stop'] = getCustomStoppingStrings(stopStringsLimit).slice(0, stopStringsLimit).filter(x => x.length >= 1 && x.length <= 16);
         generate_data['use_makersuite_sysprompt'] = oai_settings.use_makersuite_sysprompt;
         generate_data['google_api_mode'] = oai_settings.google_api_mode;
-        if (isGoogle) generate_data.google_503_retries = oai_settings.google_503_retries;
+        if (isGoogle) {
+            generate_data.google_503_retries = oai_settings.google_503_retries;
+            generate_data.gemini_cache_write_mode = oai_settings.gemini_cache_write_mode;
+        }
         if (isGoogle && oai_settings.gemini_service_tier) {
             generate_data['service_tier'] = oai_settings.gemini_service_tier;
         }
@@ -5283,6 +5288,7 @@ async function onExportPresetClick() {
     }
 
     delete preset.gemini_service_tier;
+    delete preset.gemini_cache_write_mode;
     delete preset.google_api_mode;
     delete preset.google_503_retries;
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
@@ -7511,6 +7517,10 @@ export function initOpenAI() {
 
     $('#gemini_service_tier').on('change', function () {
         oai_settings.gemini_service_tier = String($(this).val());
+        saveSettingsDebounced();
+    });
+    $('#gemini_cache_write_mode').on('change', function () {
+        oai_settings.gemini_cache_write_mode = String($(this).val());
         saveSettingsDebounced();
     });
     $('#google_503_retries').on('change', function () {

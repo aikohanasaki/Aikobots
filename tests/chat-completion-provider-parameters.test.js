@@ -137,6 +137,48 @@ it('does not pass the AI Studio service tier to Vertex AI', async () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty('service_tier');
 });
 
+it.each([false, true])('disables Gemini 4 cache writes across Interactions and GenerateContent fallback (stream=%s)', async stream => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ error: { message: 'Interactions unsupported for this model' } }), { status: 400 }))
+        .mockImplementationOnce(async url => googleSuccess(url, stream));
+    const response = await run('makersuite', stream, {
+        model: 'gemini-4-neon', gemini_cache_write_mode: 'off',
+        custom_include_body: 'cache_control: { mode: auto }\ncacheControl: { mode: AUTO }',
+        custom_exclude_body: '- cache_control\n- cacheControl',
+    });
+    expect(response.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [[interactionUrl, interactionOptions], [generateUrl, generateOptions]] = fetchMock.mock.calls;
+    expect(interactionUrl).toMatch(/\/interactions$/);
+    expect(generateUrl).toContain(stream ? ':streamGenerateContent' : ':generateContent');
+    const interactionBody = JSON.parse(interactionOptions.body);
+    const generateBody = JSON.parse(generateOptions.body);
+    expect(interactionBody.cache_control).toEqual({ mode: 'off' });
+    expect(interactionBody).not.toHaveProperty('cacheControl');
+    expect(generateBody.cacheControl).toEqual({ mode: 'OFF' });
+    expect(generateBody).not.toHaveProperty('cache_control');
+});
+
+it.each([
+    ['makersuite', 'gemini-4-neon', 'default'],
+    ['makersuite', 'gemini-4-neon', undefined],
+    ['makersuite', 'gemini-3.8-flash', 'off'],
+    ['vertexai', 'gemini-4-neon', 'off'],
+])('omits app cache control for %s %s with mode %s', async (source, model, mode) => {
+    fetchMock.mockImplementation(async url => googleSuccess(url, false));
+    const response = await run(source, false, { model, gemini_cache_write_mode: mode });
+    expect(response.statusCode).toBe(200);
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sent).not.toHaveProperty('cache_control');
+    expect(sent).not.toHaveProperty('cacheControl');
+});
+
+it('rejects malformed Gemini cache modes without contacting the provider or echoing the supplied value', async () => {
+    const response = await run('makersuite', false, { model: 'gemini-4-neon', gemini_cache_write_mode: { mode: 'synthetic-value' } });
+    expect(response.statusCode).toBe(400);
+    expect(response.body.error.message).toBe('Invalid Gemini cache write mode.');
+    expect(fetchMock).not.toHaveBeenCalled();
+});
+
 it('uses stateless Interactions by default and keeps only model output', async () => {
     fetchMock.mockResolvedValue(new nodeFetch.Response(JSON.stringify({
         status: 'completed', steps: [
@@ -177,6 +219,7 @@ it.each([false, true])('continues opted-in Google conversations and rebuilds mis
                 + 'data: {"event_type":"interaction.completed","interaction":{"id":"dummy-id","status":"completed"}}\n\n'
             : JSON.stringify({ id: 'dummy-id', status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }] })));
         const parameters = {
+            model: 'gemini-4-neon',
             google_api_mode: 'stateful',
             prompt_context: { promptInspection: { chatScope: 'dummy-chat', mesId: 1, swipeId: 0 } },
             messages: [{ role: 'user', content: 'SYNTHETIC_SECURE_ENTRY' }],
@@ -184,10 +227,11 @@ it.each([false, true])('continues opted-in Google conversations and rebuilds mis
         };
         await run('makersuite', stream, parameters);
         expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body)).toMatchObject({ store: true });
-        const next = { ...parameters, messages: [...parameters.messages, { role: 'assistant', content: 'OK' }, { role: 'user', content: 'Next' }] };
+        const next = { ...parameters, gemini_cache_write_mode: 'off', messages: [...parameters.messages, { role: 'assistant', content: 'OK' }, { role: 'user', content: 'Next' }] };
         const response = await run('makersuite', stream, next);
         const sent = JSON.parse(fetchMock.mock.calls.at(-1)[1].body);
         expect(sent.previous_interaction_id).toBe('dummy-id');
+        expect(sent.cache_control).toEqual({ mode: 'off' });
         expect(sent.input).toEqual([{ type: 'user_input', content: [{ type: 'text', text: 'Next' }] }]);
         expect(JSON.stringify(response.body ?? response.chunks)).not.toContain('SYNTHETIC_SECURE_ENTRY');
         // Rebuild the original prefix so the next request exercises an expired provider ID.
@@ -197,6 +241,7 @@ it.each([false, true])('continues opted-in Google conversations and rebuilds mis
         const rebuilt = JSON.parse(fetchMock.mock.calls.at(-1)[1].body);
         expect(rebuilt.previous_interaction_id).toBeUndefined();
         expect(rebuilt.input).toHaveLength(3);
+        expect(rebuilt.cache_control).toEqual({ mode: 'off' });
     } finally {
         globalThis.DATA_ROOT = previousRoot;
         rmSync(root, { recursive: true, force: true });
@@ -243,9 +288,20 @@ it('retries only definitive unsupported Interactions responses once with the ori
 it.each([['latest', true], ['preserve_compatibility', false]])('recovers from an upstream 503 in %s mode', async (mode, stream) => {
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response('synthetic discarded body', { status: 503 }))
         .mockImplementationOnce(async url => googleSuccess(url, stream));
-    const result = await run('makersuite', stream, { google_api_mode: mode, google_503_retries: 1 });
+    const result = await run('makersuite', stream, {
+        model: 'gemini-4-neon', gemini_cache_write_mode: 'off', google_api_mode: mode, google_503_retries: 1,
+        reverse_proxy: mode === 'preserve_compatibility' ? 'https://proxy.invalid' : undefined,
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1]).toEqual(fetchMock.mock.calls[0]);
+    const [url, options] = fetchMock.mock.calls[1];
+    if (mode === 'latest') {
+        expect(url).toMatch(/\/interactions$/);
+        expect(JSON.parse(options.body).cache_control).toEqual({ mode: 'off' });
+    } else {
+        expect(url).toContain(':generateContent');
+        expect(JSON.parse(options.body).cacheControl).toEqual({ mode: 'OFF' });
+    }
     if (stream) {
         expect(result.chunks.join('')).toContain('"googleRetry":{"attempt":1,"limit":1}');
         expect(result.chunks.join('')).toContain('[DONE]');

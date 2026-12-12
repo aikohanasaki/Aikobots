@@ -1,4 +1,8 @@
 {
+    "Gemini cache writes": "Gemini のキャッシュ書き込み",
+    "Google default": "Google の既定値",
+    "Disable new writes": "新規書き込みを無効にする",
+    "Gemini cache writes help": "Gemini 4 に適用されます。既存のキャッシュにヒットした場合は引き続き割引が適用されることがあります。この設定は接続プロファイルの作成または更新時に保存されます。",
     "STMemoryBooks_PromptOrder_Title": "プロンプトブロックの順序",
     "STMemoryBooks_PromptOrder_Help": "この順序は同じ種類のすべてのプロンプトに適用されます。",
     "STMemoryBooks_PromptOrder_Instructions": "指示",

@@ -1,4 +1,8 @@
 {
+    "Gemini cache writes": "Запись в кеш Gemini",
+    "Google default": "По умолчанию в Google",
+    "Disable new writes": "Отключить новые записи",
+    "Gemini cache writes help": "Применяется к Gemini 4. При чтении из существующего кеша по-прежнему может действовать скидка. Чтобы сохранить этот выбор, создайте или обновите профиль подключения.",
     "STMemoryBooks_PromptOrder_Title": "Порядок блоков промпта",
     "STMemoryBooks_PromptOrder_Help": "Этот порядок применяется ко всем промптам этого типа.",
     "STMemoryBooks_PromptOrder_Instructions": "Инструкции",

@@ -670,6 +670,12 @@
                                     <option value="flex" data-i18n="gemini_service_tier_flex">Flex</option>
                                     <option value="priority" data-i18n="gemini_service_tier_priority">Priority</option>
                                 </select>
+                                <label for="gemini_cache_write_mode" data-i18n="Gemini cache writes">Gemini cache writes</label>
+                                <select id="gemini_cache_write_mode" class="wide100p" aria-describedby="gemini_cache_write_help">
+                                    <option value="default" data-i18n="Google default">Google default</option>
+                                    <option value="off" data-i18n="Disable new writes">Disable new writes</option>
+                                </select>
+                                <div id="gemini_cache_write_help" class="toggle-description" data-i18n="Gemini cache writes help">Applies to Gemini 4. Existing cache hits can still receive a discount. Use Create or Update Connection Profile to save this choice with the connection.</div>
                             </div>
                         </div>
                         <div class="range-block" data-source="makersuite,vertexai">

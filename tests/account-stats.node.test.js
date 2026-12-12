@@ -161,6 +161,35 @@ test('streams both segments of a legacy split history without counting head file
     assert.equal(incomplete.lorebooks.unbound, null);
 });
 
+test('locates rejected records without including payloads and withholds lorebook classification', async t => {
+    const user = setup(t, 'stats-record-user');
+    const { root, chats, groupChats, worlds } = user.directories;
+    const legacy = path.join(chats, 'Card', 'split.jsonl');
+    const head = path.join(chats, 'Card', 'split.head.jsonl');
+    const database = path.join(groupChats, 'legacy.sqlite');
+    jsonl(legacy, [{ chat_storage: { mode: 'split-tail', head_count: 1, tail_count: 1 } }, { mes: '' }]);
+    write(head, '{"split_part":"head"}\n\n{"mes":"legacy message"}\n{invalid synthetic payload\n{"mes":null}');
+    const writer = sqlite(database, [{ chat_storage: { mode: 'split-tail' } }, { mes: 'legacy message' }]);
+    writer.exec('INSERT INTO messages VALUES (2, NULL), (3, zeroblob(16777217))');
+    writer.close();
+    write(path.join(worlds, 'synthetic.json'), '{}');
+
+    const diagnostics = [];
+    const report = await buildAccountStatsReport(user, ALL_TIME, { onUnreadableRecord: entry => diagnostics.push(entry) });
+    assert.equal(report.totals.combined.messages, 3);
+    assert.deepEqual(report.completeness, {
+        chatsComplete: false, unreadableDirectories: 0, unreadableChats: 0, unreadableRecords: 5, undatedMessages: 3,
+    });
+    assert.deepEqual(report.lorebooks, { total: 1, bound: null, unbound: null, complete: false });
+    assert.deepEqual(diagnostics, [
+        { chatPath: path.relative(root, head), format: 'jsonl', lineNumber: 4, reason: 'invalid-json' },
+        { chatPath: path.relative(root, head), format: 'jsonl', lineNumber: 5, reason: 'missing-or-non-string-mes' },
+        { chatPath: path.relative(root, database), format: 'sqlite', rowId: 1, orderIndex: 0, reason: 'split-tail-header-in-sqlite' },
+        { chatPath: path.relative(root, database), format: 'sqlite', rowId: 3, orderIndex: 2, reason: 'missing-content' },
+        { chatPath: path.relative(root, database), format: 'sqlite', rowId: 4, orderIndex: 3, reason: 'record-over-16-mib' },
+    ]);
+});
+
 test('shares cooldown, preserves latest result, and fences abandoned or deleted jobs across connections', t => {
     const { root, profile, onCleanup } = setup(t, 'stats-queue-user');
     const file = path.join(root, 'queue.sqlite');
@@ -181,7 +210,7 @@ test('shares cooldown, preserves latest result, and fences abandoned or deleted 
     const reclaimed = right.claim(renewed);
     assert.equal(reclaimed.id, job.id);
     assert.notEqual(reclaimed.token, job.token);
-    const result = { schemaVersion: 1, generatedAt: new Date(now).toISOString() };
+    const result = { schemaVersion: 1, generatedAt: new Date(now).toISOString(), completeness: { chatsComplete: false } };
     assert.equal(left.finish(job, result, { now: renewed + 1 }), false);
     assert.equal(right.finish(reclaimed, result, { now: renewed + 1 }), true);
     assert.deepEqual(JSON.parse(left.report(profile)), result);
@@ -212,9 +241,11 @@ test('shares cooldown, preserves latest result, and fences abandoned or deleted 
 
 test('runs a real background scan and serves only the authenticated account’s persisted download', async t => {
     const user = setup(t, 'stats-http-user');
+    const warn = t.mock.method(console, 'warn', () => {});
     jsonl(path.join(user.directories.chats, 'Card', 'http.jsonl'), [
         { chat_metadata: {} },
         { mes: 'example text', is_user: true, send_date: '2026-11-01' },
+        { extra: { display_text: 'synthetic display text' } },
     ]);
     const app = express();
     app.use(express.json(), (req, _res, next) => {
@@ -248,7 +279,14 @@ test('runs a real background scan and serves only the authenticated account’s 
         assert.equal(download.status, 200);
         assert.equal(download.headers.get('cache-control'), 'no-store');
         assert.match(download.headers.get('content-disposition'), /aikobots-stats\.json/);
-        assert.equal((await download.json()).totals.combined.userWords, 2);
+        const report = await download.json();
+        assert.equal(report.totals.combined.userWords, 2);
+        assert.equal(report.completeness.unreadableRecords, 1);
+        const diagnostic = warn.mock.calls.find(call => call.arguments[0] === '[Account Stats] Unreadable record');
+        assert.deepEqual(JSON.parse(diagnostic.arguments[1]), {
+            handle: user.profile.handle, jobId: state.jobId, chatPath: path.join('chats', 'Card', 'http.jsonl'),
+            format: 'jsonl', lineNumber: 3, reason: 'missing-or-non-string-mes',
+        });
         assert.equal((await fetch(`${base}/download`, { headers: { 'x-test-user': 'peer' } })).status, 404);
         assert.equal((await submit(ALL_TIME)).status, 429);
         assert.equal((await fetch(`${base}/download`, { headers })).status, 200);

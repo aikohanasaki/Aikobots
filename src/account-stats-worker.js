@@ -53,7 +53,13 @@ export function pollAccountStatsJobs() {
     }, RENEW_MS).unref();
     const deadline = setTimeout(stopChild, MAX_RUNTIME_MS).unref();
     const done = new Promise(resolve => {
-        child.once('message', result => { report = result; });
+        child.on('message', result => {
+            if (result.diagnostic) {
+                console.warn('[Account Stats] Unreadable record', JSON.stringify({ handle: job.handle, jobId: job.id, ...result.diagnostic }));
+            } else {
+                report = result.report;
+            }
+        });
         child.once('error', stopChild);
         child.once('close', code => {
             clearInterval(renewTimer);

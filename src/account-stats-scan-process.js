@@ -24,8 +24,10 @@ process.once('message', async ({ dataRoot, configPath, handle, options, leaseUnt
             import('./account-stats-report.js'),
         ]);
         const directories = getUserDirectories(handle);
-        const report = await buildAccountStatsReport({ profile: { handle }, directories }, options);
-        process.send(report, error => process.exit(error ? 1 : 0));
+        const report = await buildAccountStatsReport({ profile: { handle }, directories }, options, {
+            onUnreadableRecord: diagnostic => process.send({ diagnostic }, () => {}),
+        });
+        process.send({ report }, error => process.exit(error ? 1 : 0));
     } catch {
         process.exit(1);
     }

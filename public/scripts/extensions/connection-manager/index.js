@@ -233,11 +233,12 @@ function removeObsoleteProfileCommands(profile) {
 
 /** Saves provider options that are not represented by connection-manager slash commands. */
 function captureRequestOverrides(profile) {
+    const source = oai_settings.chat_completion_source;
     profile['request-overrides'] = Object.fromEntries(REQUEST_OVERRIDE_KEYS
         .filter(key => !ADDITIONAL_PARAMETER_KEYS.includes(key) && key !== 'additional_parameters')
+        .filter(key => key !== 'gemini_cache_write_mode' || source === 'makersuite')
         .filter(key => oai_settings[key] !== undefined)
         .map(key => [key, structuredClone(oai_settings[key])]));
-    const source = oai_settings.chat_completion_source;
     const parameters = getAdditionalParameters(oai_settings, source);
     if (source === 'custom') {
         Object.assign(profile['request-overrides'], parameters);
@@ -517,7 +518,7 @@ export async function applyConnectionProfile(profile) {
         }
 
         if (mode === 'cc') {
-            for (const [key, fallback] of Object.entries({ gemini_service_tier: '', google_api_mode: 'latest' })) {
+            for (const [key, fallback] of Object.entries({ gemini_service_tier: '', google_api_mode: 'latest', gemini_cache_write_mode: 'default' })) {
                 oai_settings[key] = profile['request-overrides']?.[key] ?? fallback;
                 $(`#${key}`).val(oai_settings[key]);
             }

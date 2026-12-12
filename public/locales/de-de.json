@@ -1,4 +1,8 @@
 {
+    "Gemini cache writes": "Gemini-Cache-Schreibvorgänge",
+    "Google default": "Google-Standard",
+    "Disable new writes": "Neue Schreibvorgänge deaktivieren",
+    "Gemini cache writes help": "Gilt für Gemini 4. Treffer im bestehenden Cache können weiterhin einen Preisnachlass erhalten. Speichere diese Einstellung über „Verbindungsprofil erstellen“ oder „Verbindungsprofil aktualisieren“.",
     "STMemoryBooks_PromptOrder_Title": "Reihenfolge der Prompt-Blöcke",
     "STMemoryBooks_PromptOrder_Help": "Diese Reihenfolge gilt für alle Prompts dieses Typs.",
     "STMemoryBooks_PromptOrder_Instructions": "Anweisungen",
