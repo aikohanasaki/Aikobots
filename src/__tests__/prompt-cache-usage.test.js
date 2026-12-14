@@ -52,11 +52,12 @@ describe('prompt cache usage', () => {
         expect(getAutomaticClaudeCacheTTL({ ...body, automatic_prompt_cache_ttl: '2h' }, false)).toBeNull();
     });
 
-    it('keeps legacy server behavior and validates explicit choices across server settings', () => {
+    it('requires opt-in for server caching and validates explicit choices across server settings', () => {
         const body = { model: 'claude-sonnet-4-6', chat_completion_source: 'claude', automatic_prompt_cache_ttl: '5m' };
         for (const serverEnabled of [false, true]) {
-            expect(getClaudeCacheMode(body, serverEnabled)).toEqual({ mode: 'inherit' });
-            expect(getClaudeCacheMode({ ...body, automatic_prompt_cache_mode: 'inherit' }, serverEnabled)).toEqual({ mode: 'inherit' });
+            expect(getClaudeCacheMode(body, serverEnabled)).toEqual({ mode: 'off' });
+            expect(getClaudeCacheMode({ ...body, automatic_prompt_cache_mode: 'inherit' }, serverEnabled)).toEqual({ mode: 'off' });
+            expect(getClaudeCacheMode({ ...body, automatic_prompt_cache_mode: 'server' }, serverEnabled)).toEqual({ mode: 'inherit' });
             expect(getClaudeCacheMode({ ...body, automatic_prompt_cache_mode: 'off' }, serverEnabled)).toEqual({ mode: 'off' });
             expect(getAutomaticClaudeCacheTTL({ ...body, automatic_prompt_cache_mode: 'automatic' }, serverEnabled)).toBe('5m');
             expect(getAutomaticClaudeCacheTTL({ ...body, automatic_prompt_cache_mode: 'automatic', automatic_prompt_cache_ttl: '1h' }, serverEnabled)).toBe('1h');

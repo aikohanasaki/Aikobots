@@ -74,14 +74,16 @@ export function extractPromptCacheUsageFromSseEvent(eventBlock) {
 export function getClaudeCacheMode(body, serverCachingEnabled) {
     const mode = body?.automatic_prompt_cache_mode;
     if (mode !== undefined) {
-        if (!['inherit', 'automatic', 'off'].includes(mode)) return { error: 'Invalid Claude cache mode.' };
+        if (mode === 'inherit') return { mode: 'off' };
+        if (mode === 'server') return { mode: 'inherit' };
+        if (!['automatic', 'off'].includes(mode)) return { error: 'Invalid Claude cache mode.' };
         if (mode === 'automatic' && !['5m', '1h'].includes(body.automatic_prompt_cache_ttl)) {
             return { error: 'Invalid Claude cache lifetime.' };
         }
         return { mode };
     }
     return { mode: !serverCachingEnabled && body?.automatic_prompt_cache === true
-        && ['5m', '1h'].includes(body.automatic_prompt_cache_ttl) ? 'automatic' : 'inherit' };
+        && ['5m', '1h'].includes(body.automatic_prompt_cache_ttl) ? 'automatic' : 'off' };
 }
 
 /** Validates a requested automatic cache lifetime against the Claude model source. */

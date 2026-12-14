@@ -1,4 +1,8 @@
 {
+    "OpenAI prompt caching": "OpenAI-Prompt-Caching",
+    "OpenAI default": "OpenAI-Standard",
+    "Disable prompt caching": "Prompt-Caching deaktivieren",
+    "OpenAI cache help": "Deaktiviert das Lesen und Schreiben im Cache für GPT-5.6 und neuer. Erstelle oder aktualisiere ein Verbindungsprofil, um diese Auswahl zu speichern.",
     "Gemini cache writes": "Gemini-Cache-Schreibvorgänge",
     "Google default": "Google-Standard",
     "Disable new writes": "Neue Schreibvorgänge deaktivieren",

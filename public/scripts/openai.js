@@ -4,7 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
-import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, isDirectOpenAIRequest, setAdditionalParameters } from './chat-completion-parameters.js';
+import { ADDITIONAL_PARAMETER_KEYS, getAdditionalParameters, getSavedClaudeCacheMode, isDirectOpenAIRequest, setAdditionalParameters } from './chat-completion-parameters.js';
 
 import {
     abortStatusCheck,
@@ -694,6 +694,7 @@ export const settingsToUpdate = {
     automatic_prompt_cache_ttl: ['#automatic_prompt_cache_ttl', 'automatic_prompt_cache_ttl', false, false],
     gemini_service_tier: ['#gemini_service_tier', 'gemini_service_tier', false, true],
     gemini_cache_write_mode: ['#gemini_cache_write_mode', 'gemini_cache_write_mode', false, true],
+    openai_cache_mode: ['#openai_cache_mode', 'openai_cache_mode', false, true],
     google_api_mode: ['#google_api_mode', 'google_api_mode', false, true],
     google_503_retries: ['#google_503_retries', 'google_503_retries', false, true],
     inline_image_quality: ['#openai_inline_image_quality', 'inline_image_quality', false, false],
@@ -803,10 +804,11 @@ const default_settings = {
     squash_system_messages: false,
     image_inlining: true,
     automatic_prompt_cache: false,
-    automatic_prompt_cache_mode: 'inherit',
+    automatic_prompt_cache_mode: 'off',
     automatic_prompt_cache_ttl: '5m',
     gemini_service_tier: '',
-    gemini_cache_write_mode: 'default',
+    gemini_cache_write_mode: 'off',
+    openai_cache_mode: 'off',
     google_api_mode: 'latest',
     google_503_retries: 3,
     inline_image_quality: 'auto',
@@ -2829,6 +2831,10 @@ async function buildOpenAIGenerateData(type, messages, { jsonSchema = null } = {
         generate_data['proxy_password'] = oai_settings.proxy_password;
     }
 
+    if (isOAI) {
+        generate_data.openai_cache_mode = oai_settings.openai_cache_mode;
+    }
+
     // Add logprobs request (currently OpenAI only, max 5 on their side)
     if (useLogprobs && (isOAI || isAzureOpenAI || isCustom || isZanity || isDeepSeek || isXAI || isAimlapi)) {
         generate_data['logprobs'] = 5;
@@ -4590,9 +4596,9 @@ function loadOpenAISettings(data, settings) {
         }
     }
 
-    if (!settings.automatic_prompt_cache_mode) {
-        settings.automatic_prompt_cache_mode = settings.automatic_prompt_cache === true ? 'automatic' : 'inherit';
-    }
+    settings.automatic_prompt_cache_mode = getSavedClaudeCacheMode(settings);
+    if (settings.gemini_cache_write_mode !== 'on') settings.gemini_cache_write_mode = 'off';
+    if (settings.openai_cache_mode !== 'on') settings.openai_cache_mode = 'off';
     settings.automatic_prompt_cache = settings.automatic_prompt_cache_mode === 'automatic';
     for (const key of Object.keys(default_settings)) {
         oai_settings[key] = settings[key] ?? default_settings[key];
@@ -5289,6 +5295,7 @@ async function onExportPresetClick() {
 
     delete preset.gemini_service_tier;
     delete preset.gemini_cache_write_mode;
+    delete preset.openai_cache_mode;
     delete preset.google_api_mode;
     delete preset.google_503_retries;
     await eventSource.emit(event_types.OAI_PRESET_EXPORT_READY, preset);
@@ -5414,9 +5421,7 @@ function onSettingsPresetChange() {
     oai_settings.preset_settings_openai = presetName;
 
     const preset = structuredClone(openai_settings[openai_setting_names[oai_settings.preset_settings_openai]]);
-    if (!preset.automatic_prompt_cache_mode) {
-        preset.automatic_prompt_cache_mode = preset.automatic_prompt_cache === true ? 'automatic' : 'inherit';
-    }
+    preset.automatic_prompt_cache_mode = getSavedClaudeCacheMode(preset);
 
     // Migrate old settings
     if (preset.names_in_completion === true && preset.names_behavior === undefined) {
@@ -7519,8 +7524,8 @@ export function initOpenAI() {
         oai_settings.gemini_service_tier = String($(this).val());
         saveSettingsDebounced();
     });
-    $('#gemini_cache_write_mode').on('change', function () {
-        oai_settings.gemini_cache_write_mode = String($(this).val());
+    $('#gemini_cache_write_mode, #openai_cache_mode').on('change', function () {
+        oai_settings[this.id] = String($(this).val());
         saveSettingsDebounced();
     });
     $('#google_503_retries').on('change', function () {

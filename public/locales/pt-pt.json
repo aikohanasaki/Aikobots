@@ -1,4 +1,8 @@
 {
+    "OpenAI prompt caching": "Cache de prompts da OpenAI",
+    "OpenAI default": "Predefinição da OpenAI",
+    "Disable prompt caching": "Desativar a cache de prompts",
+    "OpenAI cache help": "Desativa a leitura e a escrita na cache para o GPT-5.6 e versões posteriores. Crie ou atualize um perfil de ligação para guardar esta escolha.",
     "Gemini cache writes": "Escritas na cache do Gemini",
     "Google default": "Predefinição do Google",
     "Disable new writes": "Desativar novas escritas",

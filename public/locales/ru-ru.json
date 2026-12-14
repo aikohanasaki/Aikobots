@@ -1,4 +1,8 @@
 {
+    "OpenAI prompt caching": "Кэширование запросов OpenAI",
+    "OpenAI default": "По умолчанию (OpenAI)",
+    "Disable prompt caching": "Отключить кэширование запросов",
+    "OpenAI cache help": "Отключает чтение из кэша и запись в него для GPT-5.6 и более новых моделей. Создайте или обновите профиль подключения, чтобы сохранить выбор.",
     "Gemini cache writes": "Запись в кеш Gemini",
     "Google default": "По умолчанию в Google",
     "Disable new writes": "Отключить новые записи",

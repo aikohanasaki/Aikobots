@@ -307,9 +307,9 @@
                                         </span>
                                     </label>
                                     <select id="automatic_prompt_cache_mode" class="text_pole" aria-labelledby="automatic_prompt_cache_label">
-                                        <option value="inherit" data-i18n="Server default">Server default</option>
+                                        <option value="server" data-i18n="Server default">Server default</option>
                                         <option value="automatic" data-i18n="Automatic">Automatic</option>
-                                        <option value="off" data-i18n="Off">Off</option>
+                                        <option value="off" selected data-i18n="Off">Off</option>
                                     </select>
                                     <div class="wide100p">
                                         <label for="automatic_prompt_cache_ttl" data-i18n="Cache lifetime">Cache lifetime</label>
@@ -672,8 +672,8 @@
                                 </select>
                                 <label for="gemini_cache_write_mode" data-i18n="Gemini cache writes">Gemini cache writes</label>
                                 <select id="gemini_cache_write_mode" class="wide100p" aria-describedby="gemini_cache_write_help">
-                                    <option value="default" data-i18n="Google default">Google default</option>
-                                    <option value="off" data-i18n="Disable new writes">Disable new writes</option>
+                                    <option value="on" data-i18n="Google default">Google default</option>
+                                    <option value="off" selected data-i18n="Disable new writes">Disable new writes</option>
                                 </select>
                                 <div id="gemini_cache_write_help" class="toggle-description" data-i18n="Gemini cache writes help">Applies to Gemini 4. Existing cache hits can still receive a discount. Use Create or Update Connection Profile to save this choice with the connection.</div>
                             </div>
@@ -806,6 +806,12 @@
                             <div>
                                 <h4 data-i18n="OpenAI Model">OpenAI Model</h4>
                                 <select id="model_openai_select"></select>
+                                <label for="openai_cache_mode" data-i18n="OpenAI prompt caching">OpenAI prompt caching</label>
+                                <select id="openai_cache_mode" class="wide100p" aria-describedby="openai_cache_help">
+                                    <option value="on" data-i18n="OpenAI default">OpenAI default</option>
+                                    <option value="off" selected data-i18n="Disable prompt caching">Disable prompt caching</option>
+                                </select>
+                                <div id="openai_cache_help" class="toggle-description" data-i18n="OpenAI cache help">Disables cache reads and writes for GPT-5.6 and later. Create or update a connection profile to save this choice.</div>
                                 <label for="openai_bypass_status_check" class="checkbox_label">
                                     <input id="openai_bypass_status_check" type="checkbox" />
                                     <span data-i18n="Bypass API status check">Bypass API status check</span>

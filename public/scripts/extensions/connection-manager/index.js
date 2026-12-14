@@ -237,6 +237,7 @@ function captureRequestOverrides(profile) {
     profile['request-overrides'] = Object.fromEntries(REQUEST_OVERRIDE_KEYS
         .filter(key => !ADDITIONAL_PARAMETER_KEYS.includes(key) && key !== 'additional_parameters')
         .filter(key => key !== 'gemini_cache_write_mode' || source === 'makersuite')
+        .filter(key => key !== 'openai_cache_mode' || source === 'openai')
         .filter(key => oai_settings[key] !== undefined)
         .map(key => [key, structuredClone(oai_settings[key])]));
     const parameters = getAdditionalParameters(oai_settings, source);
@@ -518,8 +519,9 @@ export async function applyConnectionProfile(profile) {
         }
 
         if (mode === 'cc') {
-            for (const [key, fallback] of Object.entries({ gemini_service_tier: '', google_api_mode: 'latest', gemini_cache_write_mode: 'default' })) {
-                oai_settings[key] = profile['request-overrides']?.[key] ?? fallback;
+            for (const [key, fallback] of Object.entries({ gemini_service_tier: '', google_api_mode: 'latest', gemini_cache_write_mode: 'off', openai_cache_mode: 'off' })) {
+                const saved = profile['request-overrides']?.[key];
+                oai_settings[key] = saved === 'default' ? fallback : saved ?? fallback;
                 $(`#${key}`).val(oai_settings[key]);
             }
             updateGoogleSamplingControls();

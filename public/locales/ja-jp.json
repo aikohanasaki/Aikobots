@@ -1,4 +1,8 @@
 {
+    "OpenAI prompt caching": "OpenAI のプロンプトキャッシュ",
+    "OpenAI default": "OpenAI の既定値",
+    "Disable prompt caching": "プロンプトキャッシュを無効にする",
+    "OpenAI cache help": "GPT-5.6 以降でキャッシュの読み書きを無効にします。この設定を保存するには、接続プロファイルを作成または更新してください。",
     "Gemini cache writes": "Gemini のキャッシュ書き込み",
     "Google default": "Google の既定値",
     "Disable new writes": "新規書き込みを無効にする",

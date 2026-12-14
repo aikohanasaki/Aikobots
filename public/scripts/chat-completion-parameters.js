@@ -1,3 +1,10 @@
+/** Only explicit selections opt in. Older presets saved "inherit" by default. */
+export function getSavedClaudeCacheMode(settings) {
+    const mode = settings?.automatic_prompt_cache_mode;
+    if (mode === 'server' || mode === 'automatic') return mode;
+    return !mode && settings?.automatic_prompt_cache === true ? 'automatic' : 'off';
+}
+
 export const ADDITIONAL_PARAMETER_KEYS = Object.freeze([
     'custom_include_body',
     'custom_exclude_body',

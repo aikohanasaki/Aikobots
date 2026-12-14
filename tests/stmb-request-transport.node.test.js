@@ -66,12 +66,14 @@ test('STMB forwards only the selected cache and Gemini tier options', () => {
 });
 
 test('STMB caching checkbox applies after current and saved connection options', () => {
-    const active = { chat_completion_source: 'makersuite', model: 'synthetic-gemini', automatic_prompt_cache_mode: 'automatic', automatic_prompt_cache_ttl: '1h', service_tier: 'flex', gemini_cache_write_mode: 'off' };
+    const active = { chat_completion_source: 'makersuite', model: 'synthetic-gemini', automatic_prompt_cache_mode: 'automatic', automatic_prompt_cache_ttl: '1h', service_tier: 'flex', gemini_cache_write_mode: 'on' };
     const current = applyStmbProfileConnection(active, { connection: { api: 'current_st' } });
     assert.equal(applyStmbRequestTransport(current).service_tier, 'flex');
     assert.equal(applyStmbRequestTransport(current).gemini_cache_write_mode, 'off');
     assert.equal(applyStmbRequestTransport(current).automatic_prompt_cache_mode, 'off');
     assert.equal(applyStmbProfileConnection(active, { skipCaching: false, connection: { api: 'current_st' } }).automatic_prompt_cache_mode, 'automatic');
+    const openai = { chat_completion_source: 'openai', model: 'gpt-5.6', openai_cache_mode: 'on' };
+    assert.equal(applyStmbProfileConnection(openai, { connection: { api: 'current_st' } }).openai_cache_mode, 'off');
     const snapshotOptions = { chat_completion_source: 'claude', model: 'claude-sonnet-4-6', automatic_prompt_cache_mode: 'automatic', automatic_prompt_cache_ttl: '1h' };
     const saved = { connectionSnapshot: { profileId: 'synthetic' } };
     const options = { applyConnectionProfileSnapshot: () => snapshotOptions };

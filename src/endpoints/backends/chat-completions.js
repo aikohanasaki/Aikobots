@@ -1281,7 +1281,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
         return createProviderJsonResult({ error: true, message: 'Invalid Gemini service tier.' }, { status: 400, ok: false });
     }
     const cacheWriteMode = request.body.gemini_cache_write_mode;
-    if (!useVertexAi && cacheWriteMode !== undefined && !['default', 'off'].includes(cacheWriteMode)) {
+    if (!useVertexAi && cacheWriteMode !== undefined && !['default', 'on', 'off'].includes(cacheWriteMode)) {
         return createProviderJsonResult({ error: { message: 'Invalid Gemini cache write mode.' } }, { status: 400, ok: false });
     }
     const retryLimit = request.body.google_503_retries ?? 3;
@@ -1320,7 +1320,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
     }
 
     const model = String(request.body.model);
-    const disableCacheWrites = !useVertexAi && cacheWriteMode === 'off' && /^gemini-4(?:[.-]|$)/i.test(model);
+    const disableCacheWrites = !useVertexAi && cacheWriteMode !== 'on' && /^gemini-4(?:[.-]|$)/i.test(model);
     const stream = Boolean(request.body.stream);
     const enableWebSearch = Boolean(request.body.enable_web_search);
     const requestImages = Boolean(request.body.request_images);
@@ -3982,6 +3982,10 @@ export async function handleChatCompletionsGenerate(request, response) {
         const cachePolicy = getClaudeCacheMode(request.body, getConfigValue('claude.enableSystemPromptCache', false, 'boolean'));
         if (cachePolicy.error) return response.status(400).send({ error: { message: cachePolicy.error } });
     }
+    if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.OPENAI
+        && request.body.openai_cache_mode !== undefined && !['on', 'off'].includes(request.body.openai_cache_mode)) {
+        return response.status(400).send({ error: { message: 'Invalid OpenAI cache mode.' } });
+    }
 
     let heartbeat = null;
     const cleanup = () => {
@@ -4339,7 +4343,7 @@ export async function handleChatCompletionsGenerate(request, response) {
             const enableSystemPromptCache = getConfigValue('claude.enableSystemPromptCache', false, 'boolean');
             const isClaude3or4 = /claude-(3|opus-4|sonnet-4|haiku-4)/.test(request.body.model);
             const cacheTTL = getConfigValue('claude.extendedTTL', false, 'boolean') ? '1h' : '5m';
-            if (enableSystemPromptCache && isClaude3or4) {
+            if (request.body.automatic_prompt_cache_mode === 'server' && enableSystemPromptCache && isClaude3or4) {
                 bodyParams['cache_control'] = {
                     'enabled': true,
                     'ttl': cacheTTL,

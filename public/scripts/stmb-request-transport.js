@@ -16,6 +16,7 @@ const STMB_GENERATE_DATA_FIELDS = new Set([
     'automatic_prompt_cache_ttl',
     'service_tier',
     'gemini_cache_write_mode',
+    'openai_cache_mode',
     'google_api_mode',
     'google_503_retries',
     'json_schema',

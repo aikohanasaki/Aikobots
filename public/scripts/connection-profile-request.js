@@ -3,7 +3,7 @@ import { extension_settings } from './extensions.js';
 import { ChatCompletionService } from './custom-request.js';
 import { t, translate } from './i18n.js';
 import { oai_settings, proxies } from './openai.js';
-import { getAdditionalParameters } from './chat-completion-parameters.js';
+import { getAdditionalParameters, getSavedClaudeCacheMode } from './chat-completion-parameters.js';
 import { getPresetManager } from './preset-manager.js';
 import {
     mergeConnectionProfilePayloadOverrides,
@@ -25,6 +25,7 @@ const REQUEST_OVERRIDE_KEYS = Object.freeze([
     'google_api_mode',
     'gemini_service_tier',
     'gemini_cache_write_mode',
+    'openai_cache_mode',
     'zai_endpoint',
 ]);
 
@@ -71,8 +72,7 @@ function getPresetTemperature(presetName) {
 function getPresetProviderOptions(presetName) {
     const preset = presetName ? getPresetManager(ChatCompletionService.TYPE)?.getCompletionPresetByName(presetName) : null;
     return Object.freeze({
-        automatic_prompt_cache_mode: preset?.automatic_prompt_cache_mode
-            ?? (preset?.automatic_prompt_cache === true ? 'automatic' : 'inherit'),
+        automatic_prompt_cache_mode: getSavedClaudeCacheMode(preset),
         automatic_prompt_cache_ttl: preset?.automatic_prompt_cache_ttl ?? '5m',
     });
 }
@@ -156,10 +156,11 @@ export function applyConnectionProfileSnapshot(generateData, snapshot, overrides
         google_503_retries: source === 'makersuite' ? snapshot.google_503_retries ?? 3 : undefined,
         model,
         temperature,
-        automatic_prompt_cache_mode: providerOptions.automatic_prompt_cache_mode ?? 'inherit',
+        automatic_prompt_cache_mode: getSavedClaudeCacheMode(providerOptions),
         automatic_prompt_cache_ttl: providerOptions.automatic_prompt_cache_ttl ?? '5m',
         service_tier: source === 'makersuite' ? (snapshot.requestOverrides?.gemini_service_tier ?? providerOptions.gemini_service_tier) || undefined : undefined,
-        gemini_cache_write_mode: source === 'makersuite' ? snapshot.requestOverrides?.gemini_cache_write_mode ?? 'default' : undefined,
+        gemini_cache_write_mode: source === 'makersuite' ? (snapshot.requestOverrides?.gemini_cache_write_mode === 'on' ? 'on' : 'off') : undefined,
+        openai_cache_mode: source === 'openai' ? (snapshot.requestOverrides?.openai_cache_mode === 'on' ? 'on' : 'off') : undefined,
         google_api_mode: ['makersuite', 'vertexai'].includes(source) ? snapshot.requestOverrides?.google_api_mode ?? providerOptions.google_api_mode ?? 'latest' : undefined,
         custom_url: snapshot.apiUrl || undefined,
         reverse_proxy: snapshot.proxyUrl || undefined,

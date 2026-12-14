@@ -609,7 +609,7 @@ async function testGoogleInteractionsSampling(page) {
     await page.evaluate(() => {
         const settings = globalThis.SillyTavern.getContext().chatCompletionSettings;
         const ids = ['temp_openai', 'top_p_openai', 'top_k_openai', 'pres_pen_openai', 'freq_pen_openai'];
-        const original = Object.fromEntries(['chat_completion_source', 'google_api_mode', 'gemini_cache_write_mode', ...ids].map(key => [key, settings[key]]));
+        const original = Object.fromEntries(['chat_completion_source', 'google_api_mode', 'gemini_cache_write_mode', 'openai_cache_mode', ...ids].map(key => [key, settings[key]]));
         const cacheControl = document.getElementById('gemini_cache_write_mode');
         const check = (value, message) => { if (!value) throw new Error(message); };
         try {
@@ -618,8 +618,9 @@ async function testGoogleInteractionsSampling(page) {
                 const cacheControlShown = getComputedStyle(cacheControl.closest('[data-source]')).display !== 'none';
                 check(cacheControlShown === (source === 'makersuite'), 'Gemini cache control visibility did not follow the provider');
                 if (cacheControlShown) {
-                    globalThis.jQuery(cacheControl).val('off').trigger('change');
-                    check(settings.gemini_cache_write_mode === 'off', 'Gemini cache control did not update the active connection');
+                    check(cacheControl.value === 'off', 'Gemini cache writes should default to off');
+                    globalThis.jQuery(cacheControl).val('on').trigger('change');
+                    check(settings.gemini_cache_write_mode === 'on', 'Gemini cache control did not update the active connection');
                 }
                 Object.assign(settings, { temp_openai: 0.4, top_p_openai: 0.6, top_k_openai: 40, pres_pen_openai: 0.7, freq_pen_openai: 0.8 });
                 for (const mode of ['latest', 'stateful', 'preserve_compatibility']) {
@@ -644,12 +645,17 @@ async function testGoogleInteractionsSampling(page) {
             globalThis.jQuery('#google_api_mode').val('stateful').trigger('change');
             globalThis.jQuery('#chat_completion_source').val('openai').trigger('change');
             check(!document.getElementById('temp_openai').disabled, 'Switching providers left temperature disabled');
+            check(document.getElementById('openai_cache_mode').value === 'off', 'OpenAI caching should default to off');
+            check(document.getElementById('automatic_prompt_cache_mode').value === 'off', 'Claude caching should default to off');
+            globalThis.jQuery('#openai_cache_mode').val('on').trigger('change');
+            check(settings.openai_cache_mode === 'on', 'OpenAI cache control did not update the active connection');
         } finally {
             Object.assign(settings, original);
             globalThis.jQuery('#chat_completion_source').val(original.chat_completion_source).trigger('change');
             for (const id of ids) globalThis.jQuery(`#${id}`).val(original[id]).trigger('input');
             globalThis.jQuery('#google_api_mode').val(original.google_api_mode).trigger('change');
             globalThis.jQuery(cacheControl).val(original.gemini_cache_write_mode).trigger('change');
+            globalThis.jQuery('#openai_cache_mode').val(original.openai_cache_mode).trigger('change');
         }
     });
 }

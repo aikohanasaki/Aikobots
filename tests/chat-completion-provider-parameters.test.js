@@ -158,9 +158,14 @@ it.each([false, true])('disables Gemini 4 cache writes across Interactions and G
     expect(generateBody).not.toHaveProperty('cache_control');
 });
 
+it.each([undefined, 'default'])('disables Gemini writes for missing and legacy cache settings (%s)', async mode => {
+    fetchMock.mockImplementation(async url => googleSuccess(url, false));
+    await run('makersuite', false, { model: 'gemini-4-neon', gemini_cache_write_mode: mode });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).cache_control).toEqual({ mode: 'off' });
+});
+
 it.each([
-    ['makersuite', 'gemini-4-neon', 'default'],
-    ['makersuite', 'gemini-4-neon', undefined],
+    ['makersuite', 'gemini-4-neon', 'on'],
     ['makersuite', 'gemini-3.8-flash', 'off'],
     ['vertexai', 'gemini-4-neon', 'off'],
 ])('omits app cache control for %s %s with mode %s', async (source, model, mode) => {
@@ -402,6 +407,37 @@ it.each([
     const invalidTtl = await run(source, false, { model, automatic_prompt_cache_mode: 'automatic', automatic_prompt_cache_ttl: '2h' });
     expect(invalidTtl.statusCode).toBe(400);
     expect(fetchMock).toHaveBeenCalledTimes(calls);
+});
+
+it('disables OpenAI cache reads and writes even with explicit breakpoints and overrides', async () => {
+    fetchMock.mockImplementation(async () => success(false));
+    await run('openai', false, {
+        model: 'gpt-5.6', openai_cache_mode: 'off',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Hello', prompt_cache_breakpoint: { mode: 'explicit' } }] }],
+        custom_include_body: 'prompt_cache_options: {mode: implicit}\nprompt_cache_retention: 24h',
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body.prompt_cache_options).toEqual({ mode: 'explicit' });
+    expect(body).not.toHaveProperty('prompt_cache_retention');
+    expect(body.messages[0].content).toEqual([{ type: 'text', text: 'Hello' }]);
+});
+
+it.each([
+    ['openai', 'gpt-6.2-sol', 'off', true],
+    ['openai', 'gpt-5.5', 'off', false],
+    ['openai', 'gpt-5.6', 'on', false],
+    ['openai', 'gpt-5.6', undefined, true],
+    ['custom', 'gpt-5.6', 'off', false],
+])('applies cache opt-out only to supported requests (%s %s %s)', async (source, model, mode, disabled) => {
+    fetchMock.mockImplementation(async () => success(true));
+    await run(source, true, { model, openai_cache_mode: mode });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).prompt_cache_options).toEqual(disabled ? { mode: 'explicit' } : undefined);
+});
+
+it('rejects invalid OpenAI cache settings before dispatch', async () => {
+    const response = await run('openai', false, { openai_cache_mode: {} });
+    expect(response.statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
 });
 
 it('retains overrides and headers through structured-output fallback', async () => {

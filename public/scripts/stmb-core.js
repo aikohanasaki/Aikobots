@@ -1383,6 +1383,8 @@ function applyStmbCachePreference(generateData, profile) {
     if (profile?.skipCaching === false) return generateData;
     const request = Object.create(Object.getPrototypeOf(generateData), Object.getOwnPropertyDescriptors(generateData));
     request.automatic_prompt_cache_mode = 'off';
+    if (request.gemini_cache_write_mode !== undefined) request.gemini_cache_write_mode = 'off';
+    if (request.openai_cache_mode !== undefined) request.openai_cache_mode = 'off';
     return request;
 }
 
@@ -1427,10 +1429,11 @@ export function applyStmbProfileConnection(generateData, profile, options = {}) 
     }
 
     // Independent legacy profiles have no selected completion preset.
-    requestData.automatic_prompt_cache_mode = 'inherit';
+    requestData.automatic_prompt_cache_mode = 'off';
     requestData.automatic_prompt_cache_ttl = '5m';
     delete requestData.service_tier;
     delete requestData.gemini_cache_write_mode;
+    delete requestData.openai_cache_mode;
 
     const legacyProfile = {
         ...profile,
