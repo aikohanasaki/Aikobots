@@ -7250,6 +7250,7 @@ async function estimateAdvancedMemoryTokens(compiledScene, lorebookName, options
         ? options.profile
         : getChatMemoryProfile(stmbSettings, profileIndex);
     const effectiveProfile = structuredClone(sourceProfile);
+    applyStmbGroupPolicy(effectiveProfile, null, compiledScene?.metadata?.groupPolicy || captureStmbGroupPolicy(getModuleSettings(), buildStmbSceneContext()));
 
     if (promptText) {
         effectiveProfile.promptText = promptText;
@@ -10309,7 +10310,11 @@ async function runMemoryJob(job, context) {
     const range = job?.range || payload.range || null;
     const lorebookName = String(job?.lorebookName || payload.lorebookName || '').trim();
     const requestSettings = buildMemoryRequestSettings(payload.summaryCount);
-    const profile = buildEffectiveMemoryProfile(payload.profile || getChatMemoryProfile(stmbSettings, job?.profileIndex ?? null), payload.groupPolicy || payload.compiledScene?.metadata?.groupPolicy || {});
+    const groupPolicy = {
+        isGroupChat: job.sceneContext?.isGroupChat,
+        ...(payload.groupPolicy || payload.compiledScene?.metadata?.groupPolicy),
+    };
+    const profile = buildEffectiveMemoryProfile(payload.profile || getChatMemoryProfile(stmbSettings, job?.profileIndex ?? null), groupPolicy);
     const jobContextSettingKey = Object.hasOwn(payload, 'contextSettingKey')
         ? payload.contextSettingKey
         : STMB_CONTEXT_NONE_KEY;
@@ -10383,7 +10388,7 @@ async function runMemoryJob(job, context) {
         };
     }
 
-    applyStmbGroupPolicy(profile, compiledScene, payload.groupPolicy || compiledScene?.metadata?.groupPolicy);
+    applyStmbGroupPolicy(profile, compiledScene, groupPolicy);
     const operationTargets = [
         { name: lorebookName, storage: getLorebookStorageForRequest(lorebookName) },
         ...(multiCharacterSnapshot ? buildManualGroupCopyTargets(multiCharacterSnapshot, lorebookName).map(target => ({ name: target.lorebookName, storage: getLorebookStorageForRequest(target.lorebookName) })) : []),
@@ -12294,7 +12299,9 @@ async function executeRegenerationJob(job, context) {
         throw new Error('Memory regeneration supports only ordinary user lorebooks.');
     }
 
-    const groupPolicy = job.payload.groupPolicy || captureStmbGroupPolicy(getModuleSettings(), job.sceneContext);
+    const groupPolicy = job.payload.groupPolicy
+        ? { isGroupChat: job.sceneContext?.isGroupChat, ...job.payload.groupPolicy }
+        : captureStmbGroupPolicy(getModuleSettings(), job.sceneContext);
     try {
         const requestedTargets = [
             { lorebookName: primaryLorebookName, entryUid: primaryEntryUid },

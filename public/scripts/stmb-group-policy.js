@@ -1,6 +1,7 @@
 /** Captures group behavior once so queued work does not follow later settings edits. */
 export function captureStmbGroupPolicy(settings = {}, context = {}) {
     return {
+        isGroupChat: context.isGroupChat === true,
         characterAware: !context.isGroupChat || context.isNarratorMode === true || settings.characterAwareMemories !== false,
         separateSidePrompts: settings.useSeparateGroupSidePrompts !== false,
     };
@@ -8,8 +9,10 @@ export function captureStmbGroupPolicy(settings = {}, context = {}) {
 
 /** Removes group routing when this operation uses ordinary single-book processing. */
 export function applyStmbGroupPolicy(profile, compiledScene, policy) {
-    if (policy?.characterAware === false) {
+    if (policy?.isGroupChat === false || policy?.characterAware === false) {
         profile.useGroupSpecificPrompts = false;
+    }
+    if (policy?.characterAware === false) {
         if (compiledScene?.metadata) {
             delete compiledScene.metadata.characterFilterNames;
             compiledScene.metadata.stmbPromptTarget = '';
