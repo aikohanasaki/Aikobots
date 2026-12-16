@@ -1,39 +1,39 @@
 {
   "formatVersion": 1,
   "initialRequestCount": 10,
-  "initialGzipBytes": 1742793,
+  "initialGzipBytes": 1742109,
   "builtinExtensionCount": 13,
   "stmbModuleCount": 40,
   "assets": [
     {
       "name": "app.css",
-      "bytes": 517591,
-      "gzipBytes": 95723,
-      "sha256": "11379d05a9de076e62b53aa226020ee88109e5ec5bb6973a1ee55c9f4eef0690"
+      "bytes": 513113,
+      "gzipBytes": 95029,
+      "sha256": "8505bbacb979a8ac8b198e955823fbff2d38f8767fc6e52704240fb4c8c42f4b"
     },
     {
       "name": "app.js",
-      "bytes": 1958357,
-      "gzipBytes": 531621,
-      "sha256": "3597d80391fc155ecacd061dbc7f983170fb7d262cbc9e6bd14c4ac9a4b1a1b2"
+      "bytes": 1958377,
+      "gzipBytes": 531631,
+      "sha256": "56623a763b811f481daa86b934c9e0a118b6c054c1a5fbf65c8340f0aed0eb0e"
     },
     {
       "name": "chunks/account-stats-dashboard.js",
-      "bytes": 12091,
-      "gzipBytes": 4632,
-      "sha256": "38950e15f05b88ab2792330ddd78aa278d2e5fe04a4de5e5a72bce6c8622fae9"
+      "bytes": 23024,
+      "gzipBytes": 8451,
+      "sha256": "37de626cb8d460b04bb7ba17f020b171a277d13f1f23d7e410bc69a1bde9d3f8"
     },
     {
       "name": "chunks/account-stats-presentation.js",
-      "bytes": 4665,
-      "gzipBytes": 2028,
-      "sha256": "e90d8f60dbde8442d20e5a5e6050aefb2367d99eeddba4a370c7bd01dbd9db97"
+      "bytes": 5916,
+      "gzipBytes": 2452,
+      "sha256": "8457b9150ad4d58ea37d25f5074be07af41b4a2a6394df2cfbd452aada398c5f"
     },
     {
       "name": "chunks/account-stats-wrapped.js",
-      "bytes": 34299,
-      "gzipBytes": 11482,
-      "sha256": "16c7b9e77b9ea247c4c61d4dea4459373fe26a7d6ecd005d825f615de7678ee1"
+      "bytes": 27514,
+      "gzipBytes": 9669,
+      "sha256": "4b633565c03eb46d8aedfbe35cac65ad22373b34d23cd54292aa783a616b021d"
     },
     {
       "name": "chunks/builtins.js",

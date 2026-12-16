@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout } from 'node:timers/promises';
+import { rankStats, statsRankings } from '../public/scripts/account-stats-rankings.js';
+import { validateStatsReport, createStatsFormatters } from '../public/scripts/account-stats-presentation.js';
 import Database from 'better-sqlite3';
 import express from 'express';
 import { openAccountStatsStore } from '../src/account-stats-store.js';
@@ -96,6 +98,9 @@ test('counts saved versions across storage and scopes, including local dates, hi
         userMessages: 1, userWords: 2, characterMessages: 5, characterWords: 11,
         activeChats: 3, messages: 6, words: 13, activeDays: 1,
     });
+    assert.deepEqual(report.records.chats.map(chat => chat.messages), [3, 3, 3]);
+    assert.equal(report.records.combined.days['2026-11-01'].messages, 6);
+    assert.equal(report.records.combined.days['2026-11-01'].userWords, 2);
     assert.equal(report.totals.individual.characterMessages, 4);
     assert.equal(report.totals.group.userMessages, 1);
     assert.equal(report.totals.group.characterMessages, 2);
@@ -299,4 +304,170 @@ test('runs a real background scan and serves only the authenticated account’s 
         await stopAccountStatsWorker();
         await new Promise(resolve => server.close(resolve));
     }
+});
+
+test('top words retain 40 per scope with the original lexical tie-break and totals', async t => {
+    const user = setup(t, 'stats-top-words');
+    const words = Array.from({ length: 42 }, (_, i) => 'bloom' + (i < 26 ? 'a' : 'b') + String.fromCharCode(97 + i % 26));
+    const turn = { is_user: true, send_date: '2026-11-01', mes: words.toReversed().join(' ') };
+    jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{}, turn]);
+    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'violet violet' }]);
+    const report = await buildAccountStatsReport(user, DST_DAY);
+    const { combined, individual, group } = report.records;
+    assert.equal(report.totals.combined.userWords, 44);
+    assert.deepEqual(individual.topWords, words.slice(0, 40).map(word => ({ word, count: 1 })));
+    assert.deepEqual(group.topWords, [{ word: 'violet', count: 2 }]);
+    assert.deepEqual(combined.topWords, [...group.topWords, ...individual.topWords.slice(0, 39)]);
+    assert.deepEqual(combined.favorite, combined.topWords[0]);
+    assert.equal(validateStatsReport(report), true);
+    delete individual.topWords;
+    assert.equal(validateStatsReport(report), true);
+    combined.topWords.push(group.favorite);
+    assert.equal(validateStatsReport(report), false);
+});
+
+test('English favorites skip contractions and common verbs but keep fillers and roleplay words', async t => {
+    const user = setup(t, 'stats-word-filter');
+    const excluded = "I'm I’ve don't didn’t can't won’t it's you’re that's we'd she'll let’s get got go going come want know think see look feel say went thought felt";
+    const turn = { is_user: true, send_date: '2026-11-01', mes: excluded };
+    jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{}, turn]);
+    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'really really eyes' }]);
+    const { records, totals } = await buildAccountStatsReport(user, DST_DAY);
+    assert.equal(records.individual.favorite, null);
+    assert.deepEqual(records.individual.topWords, []);
+    assert.deepEqual(records.combined.favorite, { word: 'really', count: 2 });
+    assert.equal(totals.combined.userWords, excluded.split(' ').length + 3);
+    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'eyes eyes really' }]);
+    assert.deepEqual((await buildAccountStatsReport(user, DST_DAY)).records.group.favorite, { word: 'eyes', count: 2 });
+});
+
+test('favorite words exclude saved names, historical speakers and fallback character labels across scopes', async t => {
+    const user = setup(t, 'stats-word-names');
+    write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: { 'one.png': { name: 'Mae Rose' } } }));
+    const turn = { is_user: true, send_date: '2026-11-01', mes: "MAE rose Iris's iris Clover clover bluebell" };
+    jsonl(path.join(user.directories.chats, 'Clover', 'one.jsonl'), [{}, turn]);
+    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, name: 'Iris', mes: 'Rose rose' }]);
+    const { records, totals } = await buildAccountStatsReport(user, DST_DAY);
+    assert.deepEqual(records.combined.favorite, { word: 'bluebell', count: 1 });
+    assert.deepEqual(records.combined.topWords, [records.combined.favorite]);
+    assert.deepEqual(records.individual.favorite, records.combined.favorite);
+    assert.equal(records.group.favorite, null);
+    assert.equal(totals.combined.userWords, 9);
+});
+
+test('attributes replies across split boundaries and stops at unknown turns, without disclosing message or avatar data', async t => {
+    const user = setup(t, 'stats-personas');
+    const directory = path.join(user.directories.chats, 'Card');
+    write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: {
+        'one.png': { name: 'A' }, 'two.png': { name: 'B' }, 'three.png': { name: 'C' },
+    } }));
+    const turn = (file, time) => ({ mes: 'The violet violet', is_user: true, is_system: true,
+        send_date: '2026-11-01T' + time, force_avatar: '/thumbnail?type=persona&file=' + file + '.png' });
+    const reply = model => ({ mes: 'private reply', send_date: '2026-11-01', extra: { model, api: 'private-provider' } });
+    jsonl(path.join(directory, 'private.head.jsonl'), [
+        { split_part: 'head' }, reply('private-model'), { ...turn('one', '19:00'), send_date: '2025-01-01' },
+    ]);
+    jsonl(path.join(directory, 'private.jsonl'), [
+        { chat_storage: { mode: 'split-tail' } }, reply('anthropic/claude-3.5-sonnet'),
+        { ...turn('two', '23:00'), force_avatar: 'User%20Avatars/two.png' }, reply('claude-4'),
+        turn('missing', '00:00'), reply('gpt-4o'), turn('one', '01:59'), reply('google/gemini-2.5-pro'),
+        { ...turn('three', '10:30'), send_date: '2026-11-01' }, { ...reply('gpt-5'), send_date: '2026-12-01' },
+    ]);
+    const report = await buildAccountStatsReport(user, DST_DAY);
+    assert.ok(validateStatsReport(report));
+    const { combined, chats } = report.records;
+    assert.equal(chats[0].first, '2025-01-01');
+    assert.equal(chats[0].last, '2026-12-01');
+    assert.equal(chats[0].userWords, 12);
+    assert.deepEqual(combined.personas.map(p => Object.values(p.pairs)[0].messages).sort(), [1, 2, 3]);
+    assert.deepEqual(combined.favorite, { word: 'violet', count: 8 });
+    assert.deepEqual(combined.models, { Claude: 2, GPT: 1, Gemini: 1 });
+    assert.deepEqual(combined.peak, { start: 1380, count: 3 });
+    assert.doesNotMatch(JSON.stringify(report), /private|one\.png|two\.png|The violet|claude-3/);
+    const lists = statsRankings(report, 'combined', createStatsFormatters('en'));
+    assert.deepEqual(lists.filter(l => l.title.startsWith('Pairings')).map(l => l.rows[0].amount), [7, 3]);
+    assert.equal(lists.find(l => l.title === 'Longest-running chats').rows[0].amount, 699);
+    assert.equal(lists.find(l => l.title === 'Busiest weekday').rows[0].label, 'Sunday');
+    assert.ok(!lists.some(l => l.title === 'Best seven days'));
+    combined.personas.pop();
+    assert.equal(statsRankings(report, 'combined', createStatsFormatters('en')).some(l => l.title.startsWith('Pairings')), false);
+    combined.peak.start = 1440;
+    assert.equal(validateStatsReport(report), false);
+});
+
+test('keeps inherited chat lengths separate from hidden, deduplicated account records', async t => {
+    const user = setup(t, 'stats-branch');
+    const directory = path.join(user.directories.chats, 'Synthetic');
+    const rows = Array.from({ length: 1200 }, (_, i) => ({
+        mes: 'word', is_system: true, is_user: true, aikobots_message_uuid: String(i), send_date: '2026-11-01',
+    }));
+    jsonl(path.join(directory, 'original.jsonl'), rows.slice(0, 1000));
+    jsonl(path.join(directory, 'branch.jsonl'), rows);
+    const report = await buildAccountStatsReport(user, ALL_TIME);
+    assert.equal(report.totals.combined.messages, 1200);
+    assert.deepEqual(report.records.chats.map(c => c.words), [1200, 1000]);
+    assert.equal(report.records.combined.peak, null);
+    assert.equal(report.records.combined.user[0].count, 1200);
+});
+
+test('competition ranks retain ties and Muse includes eligible below-average characters', () => {
+    const ranks = values => rankStats(values.map(value => ({ value })), row => row.value).map(r => r.rank);
+    assert.deepEqual(ranks([4, 3, 2, 1, 2]), [1, 2, 3, 3]);
+    assert.deepEqual(ranks([4, 3, 3, 2]), [1, 2, 2]);
+    const report = JSON.parse(fs.readFileSync(new URL('./fixtures/wrapped-synthetic-reference.json', import.meta.url)));
+    report.characters = [9, 10, 20].map((userMessages, i) => ({
+        ...report.characters[i], individual: { ...report.characters[i].individual, userMessages, userWords: 100 },
+    }));
+    const lists = statsRankings(report, 'individual', createStatsFormatters('en'));
+    assert.deepEqual(lists.find(l => l.title === 'The Muse').rows.map(r => r.amount), [10, 5]);
+});
+
+test('filters common words in supported languages and keeps user activity separate across scopes', async t => {
+    const user = setup(t, 'stats-language');
+    write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: { 'test.png': { name: 'A' } } }));
+    const turn = { is_user: true, send_date: '2026-11-01T07:30:00Z', force_avatar: '/thumbnail?type=persona&file=test.png' };
+    jsonl(path.join(user.directories.groupChats, 'group.jsonl'), [
+        { ...turn, mes: 'Violet Violet', send_date: '2026-11-01T08:30:00Z' },
+        { mes: 'other', original_avatar: 'Somebody.png', extra: { model: 'custom-private' } },
+    ]);
+    for (const [locale, common] of Object.entries({ en: 'the', de: 'der', fr: 'les', ja: 'の', pt: 'que', ru: 'это' })) {
+        jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{ ...turn, mes: [common, common, common, 'Lilac'].join(' ') }]);
+        const { records } = await buildAccountStatsReport(user, { ...ALL_TIME, locale });
+        assert.deepEqual(records.individual.favorite, { word: 'lilac', count: 1 });
+        assert.equal(records.combined.favorite.word, 'violet');
+        assert.equal(records.combined.peak.count, 2);
+        assert.equal(records.group.personas[0].messages, 1);
+        assert.deepEqual(records.group.personas[0].pairs, {});
+        assert.deepEqual(records.group.models, {});
+    }
+});
+
+test('only one of ten independent statistics connections can hold a scan lease', t => {
+    const user = setup(t, 'stats-lease');
+    const stores = Array.from({ length: 10 }, () => openAccountStatsStore(path.join(user.root, 'shared.sqlite')));
+    user.onCleanup(() => stores.forEach(store => store.close()));
+    const now = Date.now();
+    const requests = stores.map(store => store.accept(user.profile, ALL_TIME, now));
+    assert.equal(new Set(requests.map(request => request.jobId)).size, 1);
+    assert.equal(stores.map(store => store.claim(now)).filter(Boolean).length, 1);
+});
+
+test('writing records use calendar windows, active user days and bounded report dates', () => {
+    const report = JSON.parse(fs.readFileSync(new URL('./fixtures/wrapped-synthetic-reference.json', import.meta.url)));
+    report.range.startDate = '2026-11-01';
+    report.range.endDate = '2026-11-30';
+    const days = {
+        '2026-11-01': { userMessages: 2, userWords: 1000, messages: 3 },
+        '2026-11-02': { userMessages: 1, userWords: 200, messages: 2 },
+        '2026-11-03': { userMessages: 0, userWords: 0, messages: 12 },
+        '2026-11-12': { userMessages: 1, userWords: 1100, messages: 1 },
+    };
+    report.records = { chats: [], combined: { days, models: {}, user: [], replies: [], personas: [] } };
+    const format = createStatsFormatters('en');
+    const lists = statsRankings(report, 'combined', format);
+    const rows = title => lists.find(list => list.title === title).rows;
+    assert.deepEqual(rows('Best seven days'), [{ amount: 1200, label: format.range('2026-11-01', '2026-11-07') }]);
+    assert.equal(rows('Busiest day')[0].amount, 12);
+    assert.equal(rows('Busiest weekday')[0].amount, 2);
+    assert.deepEqual(rows('Your writing').map(row => row.amount), [2, 2, 1, 650, 1000]);
 });

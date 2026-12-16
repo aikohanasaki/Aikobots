@@ -31,22 +31,26 @@
                     <option value="group" data-i18n="Group chats">Group chats</option>
                 </select>
             </label>
-            <button type="submit" class="menu_button menu_button_icon" data-i18n="Generate statistics report" disabled>Generate statistics report</button>
-            <a class="accountStatsDownload" href="/api/stats/report/download" data-i18n="Download statistics JSON" hidden>Download statistics JSON</a>
+            <button type="submit" class="menu_button menu_button_icon" disabled><i aria-hidden="true" class="fa-solid fa-chart-column"></i><span data-i18n="Generate statistics report">Generate statistics report</span></button>
+            <a class="accountStatsDownload" href="/api/stats/report/download" hidden><i aria-hidden="true" class="fa-solid fa-file-arrow-down"></i><span data-i18n="Download statistics JSON">Download statistics JSON</span></a>
         </div>
+        <small data-i18n="The saved JSON includes up to 40 of your most-used words per chat scope.">The saved JSON includes up to 40 of your most-used words per chat scope.</small>
         <div class="accountStatsStatus" role="status"></div>
         <div class="accountStatsSaved" role="status"></div>
         <div class="accountStatsRetry" hidden>
-            <button type="button" class="menu_button" data-i18n="Retry loading statistics">Retry loading statistics</button>
+            <button type="button" class="menu_button"><i aria-hidden="true" class="fa-solid fa-rotate-right"></i><span data-i18n="Retry loading statistics">Retry loading statistics</span></button>
         </div>
         <div class="stats-dashboard" hidden>
             <div class="stats-toolbar">
                 <div class="stats-tabs" role="tablist" aria-label="Account Statistics" data-i18n="[aria-label]Account Statistics">
                     <button type="button" class="menu_button" role="tab" id="stats-overview-tab" aria-controls="stats-overview" aria-selected="true" data-i18n="Overview">Overview</button>
                     <button type="button" class="menu_button" role="tab" id="stats-characters-tab" aria-controls="stats-characters" aria-selected="false" tabindex="-1" data-i18n="Characters">Characters</button>
+                    <button type="button" class="menu_button" role="tab" id="stats-personas-tab" aria-controls="stats-personas" aria-selected="false" tabindex="-1" data-i18n="Personas">Personas</button>
+                    <button type="button" class="menu_button" role="tab" id="stats-records-tab" aria-controls="stats-records" aria-selected="false" tabindex="-1" data-i18n="Records">Records</button>
+                    <button type="button" class="menu_button" role="tab" id="stats-activity-tab" aria-controls="stats-activity" aria-selected="false" tabindex="-1" data-i18n="Activity">Activity</button>
                     <button type="button" class="menu_button" role="tab" id="stats-lorebooks-tab" aria-controls="stats-lorebooks" aria-selected="false" tabindex="-1" data-i18n="Lorebooks">Lorebooks</button>
                 </div>
-                <button type="button" class="menu_button stats-wrapped-entry" data-i18n="Aikobots Wrapped">Aikobots Wrapped</button>
+                <button type="button" class="menu_button stats-wrapped-entry"><i aria-hidden="true" class="fa-solid fa-star"></i><span data-i18n="Aikobots Wrapped">Aikobots Wrapped</span></button>
             </div>
             <div role="tabpanel" id="stats-overview" aria-labelledby="stats-overview-tab" tabindex="0"></div>
             <div role="tabpanel" id="stats-characters" aria-labelledby="stats-characters-tab" tabindex="0" hidden>
@@ -63,8 +67,11 @@
                 </label>
                 <p class="stats-character-note"></p>
                 <div class="stats-character-list"></div>
-                <div hidden><button type="button" class="menu_button stats-more" data-i18n="Show more characters">Show more characters</button></div>
+                <div hidden><button type="button" class="menu_button stats-more"><i aria-hidden="true" class="fa-solid fa-plus"></i><span data-i18n="Show more characters">Show more characters</span></button></div>
             </div>
+            <div role="tabpanel" id="stats-personas" aria-labelledby="stats-personas-tab" tabindex="0" hidden></div>
+            <div role="tabpanel" id="stats-records" aria-labelledby="stats-records-tab" tabindex="0" hidden></div>
+            <div role="tabpanel" id="stats-activity" aria-labelledby="stats-activity-tab" tabindex="0" hidden></div>
             <div role="tabpanel" id="stats-lorebooks" aria-labelledby="stats-lorebooks-tab" tabindex="0" hidden></div>
         </div>
     </div>
@@ -75,64 +82,29 @@
                 <p class="wrapped-selection"></p>
                 <p class="wrapped-incomplete" data-i18n="Chat statistics are incomplete." hidden>Chat statistics are incomplete.</p>
             </div>
-            <button type="button" class="menu_button wrapped-exit" data-i18n="Exit Wrapped">Exit Wrapped</button>
+            <button type="button" class="menu_button wrapped-exit"><i aria-hidden="true" class="fa-solid fa-xmark"></i><span data-i18n="Exit Wrapped">Exit Wrapped</span></button>
         </header>
-        <div class="wrapped-stage">
-            <div class="wrapped-slide">
-                <header class="wrapped-slide-header">
-                    <h4 class="wrapped-headline" tabindex="-1"></h4>
-                    <p class="wrapped-description" hidden></p>
-                </header>
-                <div class="wrapped-art" aria-hidden="true">
-                    <i class="wrapped-decoration"></i>
-                    <div class="wrapped-illustration"></div>
-                </div>
-                <p class="wrapped-featured" hidden></p>
-                <div class="wrapped-metrics">
-                    <dl class="wrapped-values"></dl>
-                    <p class="wrapped-note" hidden></p>
-                </div>
-                <section class="wrapped-archetypes" hidden>
-                    <h5 data-i18n="Your Storytelling Archetype">Your Storytelling Archetype</h5>
-                    <div class="wrapped-archetype-details"></div>
-                </section>
-                <div class="wrapped-summary-highlights" hidden></div>
-            </div>
-        </div>
-        <div class="wrapped-navigation">
-            <div class="wrapped-progress">
-                <progress value="1" max="1" aria-label="Slide progress" data-i18n="[aria-label]Slide progress"></progress>
-                <span class="wrapped-position"></span>
-                <label>
-                    <span data-i18n="Go to slide">Go to slide</span>
-                    <select class="wrapped-jump text_pole"></select>
-                </label>
-            </div>
-            <div class="wrapped-controls">
-                <button type="button" class="menu_button wrapped-previous" data-i18n="Previous">Previous</button>
-                <button type="button" class="menu_button wrapped-next" data-i18n="Next">Next</button>
-                <div class="wrapped-finale" hidden>
-                    <button type="button" class="menu_button wrapped-replay" data-i18n="Replay">Replay</button>
-                    <button type="button" class="menu_button wrapped-return" data-i18n="Return to dashboard">Return to dashboard</button>
-                    <button type="button" class="menu_button wrapped-export" data-i18n="Download statistics JSON">Download statistics JSON</button>
-                    <button type="button" class="menu_button wrapped-share-open" data-i18n="Preview share image">Preview share image</button>
-                </div>
-            </div>
+        <div class="wrapped-stage" tabindex="0"></div>
+        <div class="wrapped-controls">
+            <button type="button" class="menu_button wrapped-return"><i aria-hidden="true" class="fa-solid fa-arrow-left"></i><span data-i18n="Return to dashboard">Return to dashboard</span></button>
+            <button type="button" class="menu_button wrapped-export"><i aria-hidden="true" class="fa-solid fa-file-arrow-down"></i><span data-i18n="Download statistics JSON">Download statistics JSON</span></button>
+            <button type="button" class="menu_button wrapped-share-open"><i aria-hidden="true" class="fa-solid fa-image"></i><span data-i18n="Preview share image">Preview share image</span></button>
         </div>
         <dialog class="wrapped-share" aria-labelledby="wrapped-share-title">
             <h4 id="wrapped-share-title" data-i18n="Preview share image">Preview share image</h4>
             <fieldset>
                 <legend data-i18n="Include in image">Include in image</legend>
-                <label><input type="checkbox" name="personaName"> <span data-i18n="Current persona name">Current persona name</span></label>
-                <label><input type="checkbox" name="personaImage"> <span data-i18n="Current persona avatar">Current persona avatar</span></label>
+                <label><input type="checkbox" name="personaName"> <span data-i18n="Persona names">Persona names</span></label>
+                <label><input type="checkbox" name="personaImage"> <span data-i18n="Persona portraits">Persona portraits</span></label>
                 <label><input type="checkbox" name="characterName"> <span data-i18n="Character names">Character names</span></label>
                 <label><input type="checkbox" name="characterImage"> <span data-i18n="Character portraits">Character portraits</span></label>
+                <label><input type="checkbox" name="word"> <span data-i18n="Include my most-used word">Include my most-used word</span></label>
             </fieldset>
             <div class="wrapped-share-preview"></div>
             <p role="status" class="wrapped-share-error" hidden data-i18n="Could not create the PNG.">Could not create the PNG.</p>
             <div class="wrapped-controls">
-                <button type="button" class="menu_button wrapped-share-save" disabled data-i18n="Download PNG">Download PNG</button>
-                <button type="button" class="menu_button wrapped-share-close" data-i18n="Close">Close</button>
+                <button type="button" class="menu_button wrapped-share-save" disabled><i aria-hidden="true" class="fa-solid fa-download"></i><span data-i18n="Download PNG">Download PNG</span></button>
+                <button type="button" class="menu_button wrapped-share-close"><i aria-hidden="true" class="fa-solid fa-xmark"></i><span data-i18n="Close">Close</span></button>
             </div>
         </dialog>
     </section>

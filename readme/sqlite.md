@@ -698,6 +698,8 @@ account snapshot. Unreadable records are flagged. Lorebook classification
 uses current account ownership and durable references, including presets.
 An incomplete reference scan withholds the bound and unbound counts.
 
+Schema 1 reports may also contain `records`. Existing reports remain valid until manually regenerated. Per-scope daily activity, message records, peak window, model families and persona pairs follow the original deduplication. Numbered chats count inherited history within the range and track lifetime endpoints separately. Persona IDs hash saved avatar filenames resolved against the account registry. Reply attribution follows the preceding identifiable user turn in individual chats. The private JSON retains up to 40 eligible user words and counts per scope in `topWords`, ordered by descending frequency with ties broken by ascending JavaScript string order. The existing `favorite` field holds the first entry or null. Reports without `topWords` keep their single-word display until regenerated. New reports exclude individual words from saved persona and character names, historical speaker names and fallback character labels, including English possessives. This does not change word totals. Vocabulary maps are discarded. No database migration is required.
+
 ### Locate unreadable statistics records
 
 The first 20 rejected records per scan produce individual `[Account Stats] Unreadable record`

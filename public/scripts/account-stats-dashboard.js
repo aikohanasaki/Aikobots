@@ -1,7 +1,10 @@
-import { characters, default_avatar, default_user_avatar, getThumbnailUrl, name1 } from '../script.js';
+import { characters, default_avatar, default_user_avatar, getThumbnailUrl } from '../script.js';
 import { t, translate } from './i18n.js';
 import { user_avatar } from './personas.js';
 import { deriveStatsMetrics, getStatsPortrait, indexStatsCharacters, selectStatsScope } from './account-stats-presentation.js';
+
+import { power_user } from './power-user.js';
+import { statsRankings } from './account-stats-rankings.js';
 
 const PAGE_SIZE = 24;
 
@@ -50,6 +53,19 @@ function section(title, ...content) {
     return block;
 }
 
+/** Render private word frequencies with visible counts and a bounded type scale. */
+function wordCloud(words, count) {
+    const cloud = element('ul', undefined, 'stats-word-cloud');
+    const peak = Math.max(...words.map(item => item.count));
+    for (const item of words) {
+        const entry = element('li', item.word);
+        entry.style.fontSize = (1 + 1.5 * Math.sqrt(item.count / peak)) + 'rem';
+        entry.append(element('sup', ' ×' + count(item.count)));
+        cloud.append(entry);
+    }
+    return section(translate('Your most-used words'), cloud);
+}
+
 /** Shows two independent scope counts side by side so overlap never implies a partition. */
 function breakdown(individual, group, labels, number) {
     const table = element('table', undefined, 'stats-breakdown');
@@ -88,7 +104,7 @@ export function createStatsDashboard(root, format) {
     const characterNote = root.querySelector('.stats-character-note');
     const sort = root.querySelector('.stats-character-sort');
     const more = root.querySelector('.stats-more');
-    const lorebookPanel = panels[2];
+    const lorebookPanel = panels[5];
     const collator = new Intl.Collator(format.locale);
     const count = value => value === null ? translate('Unavailable') : format.number(value);
     const percent = value => value === null ? translate('Unavailable') : format.percent(value);
@@ -227,6 +243,8 @@ export function createStatsDashboard(root, format) {
             notes.push(t`Unattributed character words: ${count(unattributed.characterWords)}`);
         }
         if (!rows.length) notes.push(translate('No character activity in this scope.'));
+        panels[1].querySelector('.stats-rankings')?.remove();
+        panels[1].append(renderRankings('Characters'));
         characterNote.textContent = notes.join(' ');
         characterList.replaceChildren();
         displayed = 0;
@@ -247,7 +265,125 @@ export function createStatsDashboard(root, format) {
         if (lorebooks.complete && lorebooks.total) lorebookPanel.append(bar(lorebooks.bound / lorebooks.total));
     }
 
-    const render = [renderOverview, renderCharacters, renderLorebooks];
+    let rankings;
+    let personaIndex;
+    let names;
+
+    /** Resolve only identities already loaded for this account. */
+    async function identity(type, id, showName, showImage) {
+        let avatar;
+        let name;
+        if (type === 'persona') {
+            personaIndex ??= indexStatsCharacters(Object.keys(power_user.personas).map(avatar => ({ avatar }))).catch(() => new Map());
+            avatar = (await personaIndex).get(id);
+            if (avatar) name = power_user.personas[avatar];
+        } else {
+            avatar = await characterAvatar(id);
+            if (avatar) name = characters.find(card => card?.avatar === avatar)?.name;
+        }
+        return { name: showName && name || '', src: showImage && avatar ? getThumbnailUrl(type, avatar) : '' };
+    }
+
+    /** Format the same rows for both surfaces. Only explicitly shared identities enter a PNG. */
+    function sections() {
+        if (rankings) return rankings;
+        names = new Map(snapshot.characters.map(({ id, name }) => [id, name]));
+        const aliases = { persona: new Map(), avatar: new Map() };
+        rankings = statsRankings(snapshot, scope, format);
+        for (const list of rankings) {
+            for (const row of list.rows) {
+                row.people = [];
+                for (const [type, id, title] of [['persona', row.persona, 'Persona'], ['avatar', row.character, 'Character']]) {
+                    if (!id) continue;
+                    const index = aliases[type];
+                    if (!index.has(id)) index.set(id, translate(title) + ' ' + count(index.size + 1));
+                    row.people.push({ type, id, alias: index.get(id) });
+                }
+                const date = row.day ?? row.first;
+                row.detail = [row.title && translate(row.title), row.label, row.chat && translate('Chat') + ' ' + count(row.chat),
+                    date && format.range(date, row.last ?? date), row.count > 1 && '×' + count(row.count)].filter(Boolean).join(' · ');
+                row.value = list.unit === '%' ? percent(row.amount) : count(row.amount);
+                if (['Busiest three hours', 'Busiest weekday', 'AI model families', 'Your biggest contribution'].includes(list.title)) {
+                    row.value += ' ' + translate(list.unit);
+                }
+                if (list.title === 'Most-used persona') row.value += ' ' + translate('Messages') + ' · ' + count(row.words) + ' ' + translate('Words');
+            }
+        }
+        return rankings;
+    }
+
+    /** Resolve opted-in images and names before drawing the preview. */
+    async function posterRows(options) {
+        const lists = sections().filter(list => list.share && (options.word || list.title !== 'Your most-used word'));
+        const headings = { 'The Co-Author': 'Total attributed words', 'Many Stories': 'Active chats', 'The Conversation Partner': 'Total attributed messages' };
+        return Promise.all(lists.flatMap(list => list.rows.map(async (row, i) => {
+            const people = await Promise.all(row.people.map(async ({ type, id, alias }) => {
+                const key = type === 'avatar' ? 'character' : 'persona';
+                const name = options[key + 'Name'];
+                const image = options[key + 'Image'];
+                const item = name || image ? await identity(type, id, name, image) : {};
+                return { name: item.name || alias, src: item.src, portraitType: key + 'Image' };
+            }));
+            return { heading: i ? '' : translate(headings[list.title] ?? list.title), rank: row.rank && count(row.rank), people,
+                title: people.map(item => item.name).join(' × '), detail: row.detail, value: row.value,
+                featured: list.title === 'Most-used persona' };
+        })));
+    }
+
+    /** Render ranked cards with text labels even when portraits cannot be loaded. */
+    function renderRankings(category) {
+        const grid = element('div', undefined, 'stats-rankings');
+        for (const list of sections().filter(list => list.section === category)) {
+            if (list.title === 'Your most-used word' && snapshot.records[scope].topWords?.length) {
+                grid.append(wordCloud(snapshot.records[scope].topWords, count));
+                continue;
+            }
+            const card = section(translate(list.title));
+            const detail = {
+                'The Devoted': 'Share of your words in individual chats',
+                'The Scene Stealer': 'Share of character words in groups',
+                'Pairings by words': 'Individual chats only',
+                'Pairings by messages': 'Individual chats only',
+            }[list.title] ?? list.unit;
+            if (detail && detail !== '%') card.append(element('small', translate(detail)));
+            if (list.title === 'The Muse') {
+                const average = deriveStatsMetrics(snapshot.totals.individual).averageUserMessageLength;
+                card.append(element('p', translate('Individual chats') + ' · ' + count(average)));
+            }
+            for (const row of list.rows) {
+                const line = element('div', undefined, 'stats-rank');
+                if (row.rank) line.append(element('b', count(row.rank)));
+                const label = element('span', undefined, 'stats-rank-label');
+                for (const { id, type, alias } of row.people) {
+                    if (type === 'avatar') {
+                        label.append(characterPortrait(id), element('span', names.get(id) || alias));
+                    } else {
+                        const image = portrait('persona', null, default_user_avatar);
+                        const name = element('span', alias);
+                        label.append(image, name);
+                        void identity(type, id, true, true).then(item => {
+                            if (item.name) name.textContent = item.name;
+                            if (item.src) image.src = item.src;
+                        });
+                    }
+                }
+                if (row.detail) label.append(element('span', row.detail));
+                line.append(label, element('strong', row.value));
+                if (row.rank) line.style.setProperty('--rank', (row.amount / list.rows[0].amount * 100) + '%');
+                card.append(line);
+            }
+            grid.append(card);
+        }
+        return grid;
+    }
+
+    function renderPanel(index, category) {
+        const content = renderRankings(category);
+        panels[index].replaceChildren(content.childElementCount ? content : element('p', translate(snapshot.records ? 'No records for this selection.' : 'Generate a new report to see more records.')));
+    }
+
+    const render = [renderOverview, renderCharacters, () => renderPanel(2, 'Personas'),
+        () => renderPanel(3, 'Records'), () => renderPanel(4, 'Activity'), renderLorebooks];
     function activate(index) {
         activeTab = index;
         tabs.forEach((tab, i) => {
@@ -276,25 +412,16 @@ export function createStatsDashboard(root, format) {
     });
 
     return {
-        characterPortrait,
-        personaPortrait,
-        shareIdentity: {
-            persona: (name, image) => ({
-                name: name ? name1 : '',
-                src: image ? getStatsPortrait('persona', user_avatar, getThumbnailUrl, default_user_avatar).src : '',
-            }),
-            async character(id, name, image) {
-                const avatar = await characterAvatar(id);
-                const card = avatar && characters.find(entry => entry?.avatar === avatar);
-                return {
-                    name: name && card ? card.name : '',
-                    src: image && card ? getThumbnailUrl('avatar', avatar) : '',
-                };
-            },
-        },
+        renderRankings,
+        posterRows,
         update(nextSnapshot, nextScope) {
             if (nextSnapshot === snapshot && nextScope === scope) return;
-            const refresh = nextSnapshot !== snapshot || activeTab !== 2;
+            const refresh = nextSnapshot !== snapshot || activeTab !== 5;
+            rankings = undefined;
+            names = undefined;
+            personaIndex = undefined;
+            panels[1].querySelector('.stats-rankings')?.remove();
+            for (const panel of panels.slice(2, 5)) panel.replaceChildren();
             snapshot = nextSnapshot;
             scope = nextScope;
             root.hidden = !snapshot;

@@ -112,7 +112,7 @@ export async function openAccountStats() {
     };
     const drawSnapshot = () => {
         const { snapshot, state } = presentation;
-        if (!snapshot && !wrappedRoot.hidden) returnToDashboard();
+        if (!wrappedRoot.hidden && !wrapped.matches(snapshot, scope.value)) returnToDashboard();
         scopeLabel.hidden = !snapshot;
         retry.hidden = state !== 'error';
         dashboard.update(snapshot, scope.value);
@@ -158,14 +158,17 @@ export async function openAccountStats() {
                 if (!form.isConnected || !presentation.snapshot) return;
                 wrapped = createStatsWrapped(wrappedRoot, {
                     format,
-                    characterPortrait: dashboard.characterPortrait,
-                    personaPortrait: dashboard.personaPortrait,
-                    shareIdentity: dashboard.shareIdentity,
+                    renderRankings: dashboard.renderRankings,
+                    posterRows: dashboard.posterRows,
                     onReturn: returnToDashboard,
                     onExit: () => popup.completeAffirmative(),
                 });
             }
             main.hidden = true;
+            if (presentation.snapshot !== snapshot || selectedScope !== scope.value) {
+                returnToDashboard();
+                return;
+            }
             wrapped.open(snapshot, selectedScope, selectedScopeLabel);
         } catch {
             returnToDashboard();

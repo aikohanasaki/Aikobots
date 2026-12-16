@@ -11,17 +11,13 @@ const empty = reference.unattributed.combined;
 
 /** Compares stable selection and evidence without including locale, render markup, or timestamps. */
 function canonical(slides) {
-    const archetypes = slides.at(-1).archetypes;
     const result = {
         slideIds: slides.map(slide => slide.id),
-        archetypeId: archetypes[0]?.id ?? null,
-        secondaryTraitId: archetypes[1]?.id ?? null,
         awards: slides.flatMap(slide => (slide.awardIds ?? []).map(id => ({ id, characterId: slide.featuredCharacterId }))),
         milestones: slides.flatMap(slide => (slide.milestones ?? []).map(({ id, threshold, value, characterId }) => ({
             id, threshold, value, characterId: characterId ?? null,
         }))),
         slideValues: slides.map(slide => slide.items.map(([, value]) => value)),
-        archetypeEvidence: archetypes.map(entry => entry.items.map(([, value]) => value)),
     };
     return `${JSON.stringify(result, null, 2)}\n`;
 }
@@ -67,20 +63,19 @@ function profile(individual, group, mean) {
     };
 }
 
-test('well-sampled chat and writing profiles choose distinct supported decks and archetypes', () => {
+test('well-sampled chat and writing profiles choose distinct supported decks', () => {
     const cases = [
-        [profile(60, 300, 35), 'group-heavy', 'ensemble-director'],
-        [profile(300, 60, 35), 'individual-heavy', 'duet-storyteller'],
-        [profile(180, 180, 80), 'detailed-contributions', 'wordsmith'],
-        [profile(180, 180, 14), 'concise-contributions', 'spark'],
+        [profile(60, 300, 35), 'group-heavy'],
+        [profile(300, 60, 35), 'individual-heavy'],
+        [profile(180, 180, 80), 'detailed-contributions'],
+        [profile(180, 180, 14), 'concise-contributions'],
     ];
-    const adaptiveIds = cases.map(([sample, expectedSlide, expectedArchetype]) => {
+    const adaptiveIds = cases.map(([sample, expectedSlide]) => {
         assert.equal(validateStatsReport(sample), true);
         const slides = selectWrappedSlides(sample, 'combined');
         assert.ok(slides.length >= 8 && slides.length <= 12);
         assert.ok(slides.some(slide => slide.id === expectedSlide), expectedSlide);
-        assert.equal(slides.at(-1).archetypes[0].id, expectedArchetype);
-        if (expectedArchetype === 'wordsmith' || expectedArchetype === 'spark') {
+        if (expectedSlide.endsWith('-contributions')) {
             assert.ok(slides.some(slide => slide.id === 'balanced-chat-activity'));
         }
         assert.equal(canonical(slides), canonical(selectWrappedSlides(sample, 'combined')));
@@ -116,7 +111,6 @@ test('handles a single character, a large cast, and independent inventory', () =
     const group = selectWrappedSlides(partial, 'group');
     assert.deepEqual(group.map(slide => slide.id), ['world-of-words', 'building-your-worlds', 'your-story-continues']);
     assert.equal(group[1].milestones[0].id, 'lorebooks-50');
-    assert.equal(group.at(-1).archetypes[0].id, 'worldbuilder');
 });
 
 test('keeps sparse and empty reports short', () => {
@@ -125,6 +119,5 @@ test('keeps sparse and empty reports short', () => {
         const report = { ...reference, totals: { combined: stats, individual: stats, group: empty }, characters: [] };
         const slides = selectWrappedSlides(report, 'combined');
         assert.deepEqual(slides.map(slide => slide.id), ['world-of-words', 'your-story-continues']);
-        assert.deepEqual(slides.at(-1).archetypes, []);
     }
 });

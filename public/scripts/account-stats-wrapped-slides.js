@@ -1,5 +1,5 @@
 import { deriveStatsMetrics, selectStatsScope, statsRatio } from './account-stats-presentation.js';
-import { CONCISE_WORDS, DETAILED_WORDS, WRAPPED_MINIMUMS as MINIMUMS, dominantChatScope, selectWrappedArchetypes, selectWrappedMilestones } from './account-stats-wrapped-insights.js';
+import { CONCISE_WORDS, DETAILED_WORDS, WRAPPED_MINIMUMS as MINIMUMS, dominantChatScope, selectWrappedMilestones } from './account-stats-wrapped-insights.js';
 import { selectWrappedCandidates } from './account-stats-wrapped-selection.js';
 
 const ALL_SCOPES = ['combined', 'individual', 'group'];
@@ -452,7 +452,6 @@ export function selectWrappedSlides(report, scope) {
         title: slide.title,
         icon: slide.icon,
         featuredCharacterId: slide.featuredCharacterId,
-        ...(slide.category === 'closing' ? { archetypes: selectWrappedArchetypes(context) } : {}),
         ...slide.render(context),
     }));
 }

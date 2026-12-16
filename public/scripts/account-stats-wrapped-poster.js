@@ -98,47 +98,46 @@ function paintPoster(data, preview, headerImage, hasIcons, portraitLabels) {
     glyph('fa-book-open', 758, y - 10, 191, accent, 0.12);
     y = text(number, INSET - 6, y, 148, 900, width, ink, false);
     y = text(headline, INSET, y - 20, 48, 650, width, accent) + 42;
-    if (data.archetype) {
-        const top = y;
-        let height;
-        commands.push(() => {
-            ctx.fillStyle = accent;
-            ctx.fillRect(0, top, WIDTH, height);
-        });
-        glyph(data.archetype.icon, INSET, y + 36, 60, paper);
-        y = text(data.archetype.label, 165, y + 22, 26, 650, width - 101, paper);
-        y = text(data.archetype.title, 165, y, 53, 800, width - 101, paper) + 22;
-        height = y - top;
-        y += 38;
-    }
-    const metricIcons = ['fa-feather', 'fa-comments', 'fa-calendar-days'];
-    y = Math.max(...support.map(([label, value], index) => {
-        const x = INSET + index * 324;
-        glyph(metricIcons[index], x, y, 39, accent);
-        const bottom = text(value, x, y + 56, 56, 800, 294, ink, false);
-        return text(label, x, bottom, 28, 550, 294);
-    })) + 30;
+    y = text(support[0][0] + ' · ' + support[0][1], INSET, y - 28, 38, 650, width) + 24;
     for (const row of data.rows) {
-        if (!row.title && !row.name && !row.image) continue;
-        const top = y;
-        commands.push(() => {
-            ctx.fillStyle = accent;
-            ctx.globalAlpha = 0.35;
-            ctx.fillRect(INSET, top, width, 2);
-            ctx.globalAlpha = 1;
-        });
-        glyph(row.icon, INSET, y + 36, 40, accent);
-        const room = width - 80 - (row.image ? 110 : 0);
-        portrait(row.image, WIDTH - INSET - 42, y + 67, 42);
-        y = text(row.label, 144, y + 20, 24, 600, room, accent);
-        y = text(row.title, 144, y, 39, 750, room);
-        y = text(row.name, 144, y, 34, 650, room);
-        y = text(row.note, 144, y, 27, 500, room);
-        if (row.image) description.push(portraitLabels[row.portraitType]);
-        y = Math.max(y + 20, top + (row.image ? 124 : 96));
+        if (row.heading) {
+            const top = y + 18;
+            commands.push(() => {
+                ctx.fillStyle = accent;
+                ctx.fillRect(INSET, top, width, 4);
+            });
+            y = text(row.heading, INSET, top + 20, 42, 800, width, accent) + 14;
+        }
+        const start = y;
+        const radius = row.featured ? 65 : 34;
+        let x = INSET;
+        if (row.rank) {
+            text(row.rank, x, start + 10, 36, 800, 55, accent);
+            x += 64;
+        }
+        for (const person of row.people) {
+            if (!person.image) continue;
+            description.push(portraitLabels[person.portraitType]);
+            portrait(person.image, x + radius, y + radius, radius);
+            x += radius * 2 + 14;
+        }
+        const room = WIDTH - x - INSET;
+        const labelWidth = row.featured ? room : room - 262;
+        y = text(row.title, x, y + 8, row.featured ? 48 : 36, 750, labelWidth);
+        y = text(row.detail, x, y, row.title ? 27 : 36, 550, labelWidth);
+        if (row.featured) {
+            y = text(row.value, x, y + 4, 32, 650, room, accent);
+        } else {
+            ctx.font = '800 37px ' + family;
+            const size = ctx.measureText(row.value).width;
+            if (size <= 244) text(row.value, WIDTH - INSET - size, start + 10, 37, 800, 244, ink, false);
+            else y = text(row.value, x, y, 32, 700, room, accent);
+        }
+        y = Math.max(y, start + radius * 2) + 14;
     }
     y = text(data.note, INSET, y + 10, 28, 650, width);
     canvas.height = y + 44;
+    if (canvas.height !== y + 44 || ctx.isContextLost?.()) throw new Error();
     ctx.fillStyle = paper;
     ctx.fillRect(0, 0, WIDTH, canvas.height);
     const wash = ctx.createRadialGradient(917, 138, 90, 917, 138, 750);
@@ -189,19 +188,22 @@ export function createWrappedPoster(root, getDisplayData) {
                 getDisplayData(options), document.fonts.load(ICON_FONT).catch(() => []),
             ]);
             if (version !== revision) return;
-            const [persona, logo] = await Promise.all([
-                artwork(data.personaSrc), artwork('img/okia.png'),
-                ...data.rows.map(async row => { row.image = await artwork(row.src); }),
-            ]);
+            const images = new Map();
+            const logo = await artwork('img/okia.png');
+            await Promise.all(data.rows.flatMap(row => row.people.map(async person => {
+                if (!person.src) return;
+                if (!images.has(person.src)) images.set(person.src, artwork(person.src));
+                person.image = await images.get(person.src);
+            })));
             if (version !== revision) return;
             const labels = Object.fromEntries(controls.map(input => [input.name, input.labels[0].textContent.trim()]));
-            const { canvas, description } = paintPoster(data, preview, persona ?? logo, fonts.length > 0, labels);
+            const { canvas, description } = paintPoster(data, preview, logo, fonts.length > 0, labels);
             const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
             if (version !== revision) return;
             if (!blob) throw new Error();
             downloadUrl = URL.createObjectURL(blob);
             const image = new Image(canvas.width, canvas.height);
-            image.alt = persona ? `${labels.personaImage} · ${description}` : description;
+            image.alt = description;
             image.src = downloadUrl;
             await image.decode();
             if (version !== revision) return;
@@ -214,7 +216,6 @@ export function createWrappedPoster(root, getDisplayData) {
 
     function close() {
         clear();
-        controls.forEach(input => { input.checked = false; });
         if (dialog.open) {
             dialog.close();
             open.focus({ preventScroll: true });
@@ -225,6 +226,7 @@ export function createWrappedPoster(root, getDisplayData) {
     dialog.addEventListener('change', refresh);
     dialog.querySelector('.wrapped-share-close').addEventListener('click', close);
     open.addEventListener('click', () => {
+        controls.forEach(input => { input.checked = true; });
         dialog.showModal();
         void refresh();
     });

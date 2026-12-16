@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import Database from 'better-sqlite3';
+import { collectRecords, modelFamily, personaLookup, wordCounter } from './account-stats-records.js';
 import moment from 'moment';
 import { getDeduplicatedChatHistoryFileNames, isHeadChatFile } from './chat-paths.js';
 import { addChatMetadataReferences, collectReferencedLorebookNames } from './lorebook-cleanup.js';
@@ -36,14 +37,18 @@ export function normalizeStatsRequest(body) {
 /** Resolves offset-bearing dates in the report zone and preserves stored wall dates. */
 function makeMessageDay(timeZone) {
     const formatter = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
-    const instant = value => {
+    const clock = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    function instant(value, includeClock) {
         const date = new Date(value);
-        return Number.isFinite(date.getTime()) ? formatter.format(date) : null;
-    };
-    return value => {
+        if (!Number.isFinite(date.getTime())) return null;
+        if (!includeClock) return { day: formatter.format(date) };
+        const [hour, minute] = clock.format(date).split(':').map(Number);
+        return { day: formatter.format(date), minute: hour * 60 + minute };
+    }
+    return (value, includeClock) => {
         if (typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value))) {
             const number = Number(value);
-            return number > 0 ? instant(number) : null;
+            return number > 0 ? instant(number, includeClock) : null;
         }
         if (typeof value !== 'string' || !value.trim()) return null;
         const raw = value.trim();
@@ -52,13 +57,16 @@ function makeMessageDay(timeZone) {
             const [, year, month, day, hour, minute, second, ms = '0'] = legacy;
             const iso = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T${hour.padStart(2, '0')}:${minute.padStart(2, '0')}:${second.padStart(2, '0')}.${ms.padStart(3, '0')}Z`;
             const parsed = moment.utc(iso, moment.ISO_8601, true);
-            return parsed.isValid() ? instant(parsed.valueOf()) : null;
+            return parsed.isValid() ? instant(parsed.valueOf(), includeClock) : null;
         }
         const wall = moment.utc(raw, 'MMMM D, YYYY h:mma', 'en', true);
-        if (wall.isValid()) return wall.format(DAY_FORMAT);
+        if (wall.isValid()) return { day: wall.format(DAY_FORMAT), minute: wall.hours() * 60 + wall.minutes() };
         const iso = moment.parseZone(raw, moment.ISO_8601, true);
         if (!iso.isValid()) return null;
-        return /[T ].*(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(raw) ? instant(iso.valueOf()) : iso.format(DAY_FORMAT);
+        return /[T ].*(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(raw) ? instant(iso.valueOf(), includeClock) : {
+            day: iso.format(DAY_FORMAT),
+            minute: /[T ]\d/.test(raw) ? iso.hours() * 60 + iso.minutes() : null,
+        };
     };
 }
 
@@ -191,6 +199,17 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
     const combined = bucket();
     const individual = bucket();
     const group = bucket();
+    const vocabulary = wordCounter(options.locale);
+    const records = new Map([[combined, collectRecords('combined')], [individual, collectRecords('individual')], [group, collectRecords('group')]]);
+    const names = new Set();
+    const resolvePersona = personaLookup(user.directories, HASH, names);
+    const chats = [];
+    const ids = new Map();
+    const characterId = avatar => {
+        if (!avatar) return null;
+        if (!ids.has(avatar)) ids.set(avatar, HASH(avatar));
+        return ids.get(avatar);
+    };
     const unattributed = { combined: bucket(), individual: bucket(), group: bucket() };
     const characters = new Map();
     const labels = new Map();
@@ -228,8 +247,18 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
             const active = new Set();
             const members = groupMembers.get(path.parse(chat.file).name);
             const type = chat.group ? 'group' : 'individual';
+            const record = { chat: chats.length + 1, type, character: chat.group ? null : characterId(chat.avatar),
+                messages: 0, words: 0, userWords: 0, first: null, last: null };
+            // Split JSONL is read tail first. Defer only its leading reply totals until the head ends.
+            const pending = new Map();
+            let persona;
+            let head = false;
             try {
                 await scanChat(chat.file, (line, mayBeHeader, file, location, missingReason) => {
+                    if (!head && file !== chat.file) {
+                        head = true;
+                        persona = null;
+                    }
                     if (line === null) {
                         rejectRecord(file, location, missingReason ?? 'record-over-16-mib');
                         return;
@@ -252,11 +281,15 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
                         rejectRecord(file, location, 'missing-or-non-string-mes');
                         return;
                     }
-                    const day = dayOf(message.send_date);
+                    if (typeof message.name === 'string' && message.name) names.add(message.name);
+                    const isUser = message.is_user === true;
+                    const { day = null, minute } = dayOf(message.send_date, isUser) ?? {};
+                    if (isUser) persona = resolvePersona(message.force_avatar);
+                    if (day && (!record.first || day < record.first)) record.first = day;
+                    if (day && (!record.last || day > record.last)) record.last = day;
                     if (!day) incomplete.undatedMessages++;
                     if (options.startDate && (!day || day < options.startDate || day > options.endDate)) return;
 
-                    const isUser = message.is_user === true;
                     let avatar = chat.group ? '' : chat.avatar;
                     if (!isUser) {
                         if (isCharacterAvatar(message.original_avatar)) avatar = message.original_avatar;
@@ -279,16 +312,42 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
                     const identity = typeof message.aikobots_message_uuid === 'string' && message.aikobots_message_uuid
                         ? HASH(JSON.stringify([message.aikobots_message_uuid, isUser ? ['user'] : ['character', avatar || message.name || null], message.mes]))
                         : null;
-                    let words;
+                    const fresh = [];
+                    const counted = [];
                     for (const target of targets) {
                         active.add(target);
                         if (day) target.days.add(day);
+                        const scope = records.get(target);
+                        if (scope && isUser) scope.active(persona, day, record.chat);
                         if (identity && target.seen.has(identity)) continue;
                         if (identity) target.seen.add(identity);
-                        if (words === undefined) {
-                            words = 0;
-                            for (const part of segmenter.segment(message.mes)) if (part.isWordLike) words++;
+                        counted.push(target);
+                        if (scope) fresh.push(scope);
+                    }
+                    let words = 0;
+                    for (const part of segmenter.segment(message.mes)) {
+                        if (!part.isWordLike) continue;
+                        words++;
+                        if (isUser && fresh.length) vocabulary.count(part.segment, fresh);
+                    }
+                    record.messages++;
+                    record.words += words;
+                    if (isUser) record.userWords += words;
+                    const family = !isUser && modelFamily(message.extra?.model);
+                    const character = characterId(avatar);
+                    for (const scope of fresh) {
+                        const id = chat.group && !isUser ? null : persona;
+                        scope.message({ day, minute, chat: record.chat, character, id, isUser, words, family });
+                        if (!chat.group && character && persona === undefined && !isUser) {
+                            if (!pending.has(scope)) pending.set(scope, new Map());
+                            const replies = pending.get(scope);
+                            const tally = replies.get(character) ?? { words: 0, messages: 0 };
+                            tally.words += words;
+                            tally.messages++;
+                            replies.set(character, tally);
                         }
+                    }
+                    for (const target of counted) {
                         if (isUser) {
                             target.userMessages++;
                             target.userWords += words;
@@ -301,6 +360,12 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
             } catch {
                 incomplete.unreadableChats++;
             }
+            if (head && persona) {
+                for (const [scope, replies] of pending) {
+                    for (const [id, tally] of replies) scope.pair(persona, id, tally.words, tally.messages);
+                }
+            }
+            if (record.messages) chats.push(record);
             for (const target of active) target.activeChats++;
             await setImmediate();
         }
@@ -313,6 +378,11 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
     } catch {
         lorebooks = { total: null, bound: null, unbound: null, complete: false };
     }
+    for (const name of labels.values()) names.add(name);
+    for (const avatar of characters.keys()) {
+        if (!labels.has(avatar)) names.add(path.parse(avatar).name);
+    }
+    const favorites = vocabulary.finish(names, segmenter);
     const breakdown = scopes => Object.fromEntries(Object.entries(scopes).map(([type, aggregate]) => [type, serializeBucket(aggregate)]));
     return {
         schemaVersion: 1,
@@ -325,6 +395,12 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
             undated: options.startDate ? 'excluded' : 'included',
             zoneLessDates: 'stored_calendar_date',
             lorebooks: 'current_owned_and_co_owned',
+        },
+        records: {
+            chats,
+            combined: records.get(combined).finish(favorites.combined),
+            individual: records.get(individual).finish(favorites.individual),
+            group: records.get(group).finish(favorites.group),
         },
         totals: breakdown({ combined, individual, group }),
         characters: [...characters.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([avatar, scopes]) => ({

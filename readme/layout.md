@@ -2,9 +2,11 @@
 
 Account Statistics exposes `.stats-dashboard`, `.stats-toolbar`, `.stats-tabs`, `.stats-card`, `.stats-avatar`, `.stats-character-row`, `.stats-character-details`, and `.stats-bar` for custom CSS. Override `--stats-accent` and `--stats-surface` on `.stats-dashboard` to adjust the bar color and card background. The defaults follow the active smart theme.
 
-Aikobots Wrapped exposes `.wrapped-container`, `.wrapped-slide`, `.wrapped-headline`, `.wrapped-value`, and `.wrapped-controls`. The slide scrolls inside `.wrapped-stage`, with `.wrapped-navigation` below it. Target an individual slide with `.wrapped-slide[data-slide-id="world-of-words"]` or a composition with `.wrapped-slide[data-layout="shelf"]`. Artwork and the finale expose `.wrapped-bookshelf`, `.wrapped-character-portrait`, `.wrapped-bar`, `.wrapped-archetype`, and `.wrapped-summary`. Override `--wrapped-accent`, `--wrapped-surface`, or `--wrapped-wash` on `.wrapped-container`.
+Aikobots Wrapped scrolls inside `.wrapped-stage`. Style the headline with `.wrapped-hero` and `.wrapped-value`, section headings with `.wrapped-heading`, and the shared dashboard and report cards with `.stats-rankings` and `.stats-rank`. The header and `.wrapped-controls` remain accessible while scrolling. Override `--wrapped-accent`, `--wrapped-surface` or `--wrapped-wash` on `.wrapped-container`.
 
-The finale’s preview uses the local Okia artwork and bundled Font Awesome glyphs. The poster takes its text and background from the smart theme and its accent from `--wrapped-accent`. The preview scales the 1080-pixel-wide PNG to fit `.wrapped-share-preview`. The download uses the same PNG at its original dimensions. Identity options apply only to the current preview.
+The Activity card in both views uses `.stats-word-cloud` for up to 40 words with visible counts. Words wrap across the full grid width and scale with the square root of their frequency relative to the most frequent word.
+
+The share preview uses the smart theme, local artwork and a 1080-pixel-wide canvas measured to fit all qualifying ranks. The preview and download share one PNG. Each time the preview opens, persona and character names and portraits and the most-used word are checked by default. Only the first word is eligible for the poster.
 
 The built-in Claude caching control is a native select (`#automatic_prompt_cache_mode`) with Server default, Automatic, and Off choices. Its cache-lifetime select is active only for Automatic; the existing smart-theme supported/unsupported colors style model eligibility.
 

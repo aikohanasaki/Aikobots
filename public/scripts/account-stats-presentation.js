@@ -28,6 +28,31 @@ export function getStatsRange(preset, now = new Date()) {
     return { startDate: day(start), endDate: day(end) };
 }
 
+/** Accept the optional extension only when all scopes can be displayed safely. */
+function validRecords(records) {
+    const id = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    const counts = (item, ...keys) => keys.every(key => isCount(item?.[key]));
+    const entries = (value, check) => value && typeof value === 'object' && !Array.isArray(value)
+        && Object.entries(value).every(([key, item]) => check(key, item));
+    if (!Array.isArray(records?.chats) || !records.chats.every((chat, i) =>
+        chat?.chat === i + 1 && ['individual', 'group'].includes(chat.type) && (!chat.character || id(chat.character))
+        && counts(chat, 'messages', 'words', 'userWords')
+        && ((chat.first === null && chat.last === null) || (isDay(chat.first) && isDay(chat.last) && chat.first <= chat.last)))) return false;
+    return SCOPES.every(scope => {
+        const data = records[scope];
+        return entries(data?.days, (day, item) => isDay(day) && counts(item, 'messages', 'userWords', 'userMessages'))
+            && entries(data.models, (_, n) => isCount(n))
+            && (data.peak === null || (counts(data.peak, 'start', 'count') && data.peak.start < 1440))
+            && (data.favorite === null || (typeof data.favorite?.word === 'string' && isCount(data.favorite.count)))
+            && (data.topWords === undefined || (Array.isArray(data.topWords) && data.topWords.length <= 40
+                && data.topWords.every(item => typeof item?.word === 'string' && item.word.length && isCount(item.count) && item.count > 0)))
+            && [data.user, data.replies].every(rows => Array.isArray(rows) && rows.every(m => counts(m, 'chat', 'count', 'words')
+                && m.chat && m.chat <= records.chats.length && (m.day === null || isDay(m.day)) && (!m.character || id(m.character))))
+            && Array.isArray(data.personas) && data.personas.every(p => id(p?.id) && counts(p, 'days', 'chats', 'messages', 'words')
+                && entries(p.pairs, (key, pair) => id(key) && counts(pair, 'messages', 'words', 'userMessages')));
+    });
+}
+
 /** Checks the required shape of a supported report before it can reach either view. */
 export function validateStatsReport(report) {
     if (report?.schemaVersion !== 1 || report.counting?.source !== 'retained_selected_messages') return false;
@@ -44,6 +69,7 @@ export function validateStatsReport(report) {
             || typeof character.name !== 'string' || ids.has(character.id) || !hasScopes(character)) return false;
         ids.add(character.id);
     }
+    if (report.records !== undefined && !validRecords(report.records)) return false;
     return typeof completeness?.chatsComplete === 'boolean'
         && ['unreadableDirectories', 'unreadableChats', 'unreadableRecords', 'undatedMessages'].every(key => isCount(completeness[key]))
         && typeof lorebooks?.complete === 'boolean'

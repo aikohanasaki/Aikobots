@@ -13,8 +13,6 @@
     "storytelling-milestones",
     "your-story-continues"
   ],
-  "archetypeId": "ensemble-director",
-  "secondaryTraitId": "saga-weaver",
   "awards": [
     {
       "id": "leading-role",
@@ -97,14 +95,6 @@
       62740,
       4348,
       34
-    ]
-  ],
-  "archetypeEvidence": [
-    [
-      0.7759395971393642
-    ],
-    [
-      952935
     ]
   ]
 }
