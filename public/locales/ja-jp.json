@@ -6974,6 +6974,8 @@
     "Individual chats only": "個別チャットのみ",
     "Only identified replies are ranked.": "識別できた返信のみがランキングの対象です。",
     "Recovered response": "復元された返信",
+    "There is no message text to add to the chat.": "チャットに追加できるメッセージ本文がありません。",
+    "The full response could not be recovered. Try again or discard it.": "返信全体を復元できませんでした。再試行するか、返信を破棄してください。",
     "This chat changed while a reply was being generated. Choose where to put the reply.": "返信の生成中にチャットが変更されました。返信の挿入先を選んでください。",
     "Current text of the original message": "元のメッセージの現在の内容",
     "Combined text for the new swipe": "新しいスワイプの結合後のテキスト",

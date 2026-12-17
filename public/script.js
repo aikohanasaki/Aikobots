@@ -8938,12 +8938,13 @@ export function getServerMacroSnapshot() {
  * Gets stopping sequences for the prompt.
  * @param {boolean} isImpersonate A request is made to impersonate a user
  * @param {boolean} isContinue A request is made to continue the message
+ * @param {string} [speakerName] Character whose reply is being generated or recovered
  * @returns {string[]} Array of stopping strings
  */
-export function getStoppingStrings(isImpersonate, isContinue) {
+export function getStoppingStrings(isImpersonate, isContinue, speakerName = name2) {
     const result = [];
 
-    const charString = `\n${name2}:`;
+    const charString = `\n${speakerName}:`;
     const userString = `\n${name1}:`;
     result.push(isImpersonate ? charString : userString);
 
@@ -8954,13 +8955,13 @@ export function getStoppingStrings(isImpersonate, isContinue) {
     }
 
     // Add group members as stopping strings if generating for a specific group member or user. (Allow slash commands to work around name stopping string restrictions)
-    if (selected_group && (name2 || isImpersonate)) {
+    if (selected_group && (speakerName || isImpersonate)) {
         const group = groups.find(x => x.id === selected_group);
 
         if (group && Array.isArray(group.members)) {
             const names = group.members
                 .map(x => characters.find(y => y.avatar == x))
-                .filter(x => x && x.name && x.name !== name2)
+                .filter(x => x && x.name && x.name !== speakerName)
                 .map(x => `\n${x.name}:`);
             result.push(...names);
         }
@@ -9078,9 +9079,10 @@ export function extractMessageBias(message) {
  * Removes impersonated group member lines from the group member messages.
  * Doesn't do anything if group reply trimming is disabled.
  * @param {string} getMessage Group message
+ * @param {string} [speakerName] Group member whose lines should be kept
  * @returns Cleaned-up group message
  */
-function cleanGroupMessage(getMessage) {
+function cleanGroupMessage(getMessage, speakerName = name2) {
     if (power_user.disable_group_trimming) {
         return getMessage;
     }
@@ -9098,7 +9100,7 @@ function cleanGroupMessage(getMessage) {
             const name = character.name;
 
             // Skip current speaker.
-            if (name === name2) {
+            if (name === speakerName) {
                 continue;
             }
 
@@ -11765,25 +11767,37 @@ async function chooseRecoveryPlacement(preview, texts, speaker, type) {
         element.textContent = value;
         content.append(element);
     };
+    const hasText = texts?.some(reply => reply?.trim());
+    const canPlace = hasText && texts.every(reply => reply?.trim());
     add('h3', t`Recovered response`);
-    add('p', t`This chat changed while a reply was being generated. Choose where to put the reply.`);
+    if (canPlace) {
+        add('p', t`This chat changed while a reply was being generated. Choose where to put the reply.`);
+    } else if (texts && !hasText) {
+        add('p', t`There is no message text to add to the chat.`);
+    } else {
+        add('p', t`The full response could not be recovered. Try again or discard it.`);
+    }
     if (preview.anchor !== null) {
         add('h4', t`Current text of the original message`);
         add('p', preview.anchor);
     }
     if (speaker) add('h4', speaker.name);
-    for (const text of texts) add('p', text);
+    for (const text of texts ?? []) add('p', text);
     const actions = [];
     const offer = (action, text) => actions.push({ action, text });
-    if (preview.can_swipe) {
-        if (type === 'continue') {
-            add('h4', t`Combined text for the new swipe`);
-            for (const text of texts) add('p', preview.anchor + text);
+    if (canPlace) {
+        if (preview.can_swipe) {
+            if (type === 'continue') {
+                add('h4', t`Combined text for the new swipe`);
+                for (const text of texts) add('p', preview.anchor + text);
+            }
+            offer('swipe', t`Add as a new swipe`);
         }
-        offer('swipe', t`Add as a new swipe`);
+        if (speaker && preview.can_insert) offer('insert', t`Insert after original message`);
+        if (speaker) offer('append', t`Add to end of chat`);
+    } else if (!texts || hasText) {
+        offer('retry', t`Retry`);
     }
-    if (speaker && preview.can_insert) offer('insert', t`Insert after original message`);
-    if (speaker) offer('append', t`Add to end of chat`);
     offer('discard', t`Discard response`);
     const popup = new Popup(content, POPUP_TYPE.TEXT, '', {
         okButton: false, defaultResult: 2, wide: true, leftAlign: true, allowVerticalScrolling: true,
@@ -11834,22 +11848,32 @@ async function resolveGenerationConflict(pending) {
         const preview = await request('preview');
         if (preview.resolved) break;
         if (!current() || hasActiveMessageEditSession()) return;
+        const speaker = chatIdentity.characterAvatar && characters.find(character => character?.avatar === chatIdentity.characterAvatar);
+        if (chatIdentity.groupId && !speaker?.name) throw new Error('Recovery speaker unavailable');
         if (!texts) {
-            const { data, text, swipes } = await readRecoveredGeneration(pending, AbortSignal.timeout(60000));
-            if (!current()) return;
-            const replies = data === undefined ? [text, ...swipes]
-                : [extractMessageFromData(data, 'openai'), ...(data?.choices?.slice(1) || [])
-                    .map(choice => extractMessageFromData({ choices: [choice] }, 'openai'))];
-            texts = replies.map(reply => cleanUpMessage({
-                getMessage: reply, isContinue: type === 'continue', displayIncompleteSentences: true,
-                includeUserPromptBias: false,
-            }));
-            if (!texts.length || texts.some(reply => !reply?.trim())) throw new Error('Empty recovery');
+            try {
+                const { data, text, swipes } = await readRecoveredGeneration(pending, AbortSignal.timeout(60000));
+                if (!current()) return;
+                const replies = data === undefined ? [text, ...swipes]
+                    : [extractMessageFromData(data, 'openai'), ...(data?.choices?.slice(1) || [])
+                        .map(choice => extractMessageFromData({ choices: [choice] }, 'openai'))];
+                texts = replies.map(reply => cleanUpMessage({
+                    getMessage: reply, isContinue: type === 'continue', displayIncompleteSentences: true,
+                    includeUserPromptBias: false, preserveLeadingWhitespace: type === 'continue',
+                    speakerName: chatIdentity.groupId ? speaker.name : name2,
+                }));
+            } catch {
+                // Keep discard available without treating a failed read as an empty reply.
+                texts = undefined;
+            }
         }
         if (!current() || hasActiveMessageEditSession()) return;
-        const speaker = chatIdentity.characterAvatar && characters.find(character => character?.avatar === chatIdentity.characterAvatar);
         const action = await chooseRecoveryPlacement(preview, texts, speaker, type);
         if (!action || !current()) return;
+        if (action === 'retry') {
+            texts = undefined;
+            continue;
+        }
         if (action === 'discard' && !await Popup.show.confirm(t`Discard response?`,
             t`You will no longer be able to recover this reply.`)) continue;
         const result = await queueChatRevisionOperation(() => {
@@ -12751,10 +12775,12 @@ function extractMultiSwipeReasoning(data, type) {
  * @param {boolean} [options.includeUserPromptBias] Whether to permit prepending the user prompt bias at the beginning.
  * @param {boolean} [options.trimNames] Whether to allow trimming "{{char}}:" or "{{user}}:" from the beginning.
  * @param {boolean} [options.trimWrongNames] Whether to allow deleting responses prefixed by the incorrect name, depending on isImpersonate
+ * @param {boolean} [options.preserveLeadingWhitespace] Keep the separator when cleaning a suffix before concatenation.
+ * @param {string} [options.speakerName] Character whose reply is being cleaned.
  *
  * @returns {string} The formatted message
  */
-export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayIncompleteSentences = false, stoppingStrings = null, includeUserPromptBias = true, trimNames = true, trimWrongNames = true } = {}) {
+export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayIncompleteSentences = false, stoppingStrings = null, includeUserPromptBias = true, trimNames = true, trimWrongNames = true, preserveLeadingWhitespace = false, speakerName = name2 } = {}) {
     if (arguments.length > 0 && typeof arguments[0] !== 'object') {
         console.trace('cleanUpMessage called with positional arguments. Please use an object instead.');
         [getMessage, isImpersonate, isContinue, displayIncompleteSentences, stoppingStrings, includeUserPromptBias, trimNames, trimWrongNames] = arguments;
@@ -12778,7 +12804,7 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
     // Allow for caching of stopping strings. getStoppingStrings is an expensive function, especially with macros
     // enabled, so for streaming, we call it once and then pass it into each cleanUpMessage call.
     if (!stoppingStrings) {
-        stoppingStrings = getStoppingStrings(isImpersonate, isContinue);
+        stoppingStrings = getStoppingStrings(isImpersonate, isContinue, speakerName);
     }
 
     for (const stoppingString of stoppingStrings) {
@@ -12811,7 +12837,7 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
         // This only occurs if the corresponding "power_user.allow_nameX_display" is false.
 
         let wrongName = isImpersonate
-            ? (!power_user.allow_name2_display ? name2 : '')  // char
+            ? (!power_user.allow_name2_display ? speakerName : '')  // char
             : (!power_user.allow_name1_display ? name1 : '');  // user
 
         if (wrongName) {
@@ -12835,11 +12861,11 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
     }
     // clean-up group message from excessive generations
     if (selected_group) {
-        getMessage = cleanGroupMessage(getMessage);
+        getMessage = cleanGroupMessage(getMessage, speakerName);
     }
 
     if (!power_user.allow_name2_display) {
-        const name2Escaped = escapeRegex(name2);
+        const name2Escaped = escapeRegex(speakerName);
         getMessage = getMessage.replace(new RegExp(`(^|\n)${name2Escaped}:\\s*`, 'g'), '$1');
     }
 
@@ -12857,7 +12883,7 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
         // Only applied when the corresponding "power_user.allow_nameX_display" is false.
         const nameToTrim2 = isImpersonate
             ? (!power_user.allow_name1_display ? name1 : '')  // user
-            : (!power_user.allow_name2_display ? name2 : '');  // char
+            : (!power_user.allow_name2_display ? speakerName : '');  // char
 
         if (nameToTrim2 && getMessage.startsWith(nameToTrim2 + ':')) {
             getMessage = getMessage.replace(nameToTrim2 + ':', '');
@@ -12874,7 +12900,7 @@ export function cleanUpMessage({ getMessage, isImpersonate, isContinue, displayI
     }
 
     if (power_user.trim_spaces && !PromptReasoning.getLatestPrefix()) {
-        getMessage = getMessage.trim();
+        getMessage = preserveLeadingWhitespace ? getMessage.trimEnd() : getMessage.trim();
     }
 
     return getMessage;

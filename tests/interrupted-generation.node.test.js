@@ -482,6 +482,94 @@ test('conflict decisions require an explicit action and omit unavailable placeme
     assert.equal(await context.chooseRecoveryPlacement({ anchor: null }, ['reply'], { name: 'Example' }, 'normal'), 'append');
 });
 
+function setupRecoveryConflict() {
+    const { context } = setup();
+    context.power_user.trim_spaces = true;
+    let replies;
+    Object.assign(context, {
+        AbortSignal, PromptReasoning: { getLatestPrefix: () => '' },
+        streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
+        pendingGenerationAdmissions: new Set(), hasActiveMessageEditSession: () => false,
+        isSameGenerationRecoveryChatIdentity: () => true, getGenerationRecoveryChatIdentity: () => ({}),
+        CHAT_SAVE_RESULT: { SAVED: 'saved' }, flushDebouncedChatSave: async () => 'saved',
+        getRequestHeaders: () => ({}), fetchGenerationResponse: async () => Response.json({}),
+        readRecoveredGeneration: async () => ({ text: ' world\n', swipes: ['\nnext\n'] }),
+        chooseRecoveryPlacement: async (_, texts) => { replies = Array.from(texts); },
+    });
+    vm.runInContext(declaration(script, 'async function resolveGenerationConflict('), context);
+    const pending = { generationId: 'job', state: 'completed', chatIdentity: {} };
+    return { context, pending, replies: () => replies };
+}
+
+test('conflict recovery retries unreadable or incomplete output and only discards empty output after confirmation', async () => {
+    const { context, pending } = setupRecoveryConflict();
+    pending.chatIdentity.characterAvatar = 'alice';
+    let reads = 0;
+    let confirmations = 0;
+    const actions = [];
+    Object.assign(context, {
+        characters: [{ avatar: 'alice', name: 'Alice' }],
+        document: { createElement: () => ({ append() {} }) }, POPUP_TYPE: {}, recoveryPopup: null,
+        readRecoveredGeneration: async () => {
+            if (++reads === 1) throw new Error('Unavailable');
+            if (reads === 2) return { text: 'reply', swipes: [' '] };
+            return { data: { choices: [{ message: { content: null, tool_calls: [{}] } }] } };
+        },
+        Popup: class {
+            static show = { confirm: () => ++confirmations === 2 };
+            constructor(content, type, value, options) {
+                assert.deepEqual(Array.from(options.customButtons, button => button.text),
+                    reads < 3 ? ['Retry', 'Discard response'] : ['Discard response']);
+            }
+            show() { return 2; }
+        },
+        fetchGenerationResponse: async (_, options) => {
+            const { action, texts } = JSON.parse(options.body);
+            actions.push(action);
+            assert.equal(texts, undefined);
+            return Response.json({ can_swipe: true, can_insert: true, resolved: action === 'discard' });
+        },
+        queueChatRevisionOperation: operation => operation(), getChatSaveSessionId: () => 'session',
+        clearPendingGeneration() {}, latestGenerationRecoveries: [], renderChatWorkspaceTabs() {}, reloadCurrentChat: () => false,
+    });
+    vm.runInContext(declaration(script, 'export function extractMessageFromData(') + '\n'
+        + declaration(script, 'async function chooseRecoveryPlacement('), context);
+    await context.resolveGenerationConflict(pending);
+    assert.equal(reads, 3);
+    assert.equal(confirmations, 2);
+    assert.deepEqual(actions, ['preview', 'preview', 'preview', 'preview', 'discard']);
+});
+
+test('recovery trims ordinary replies but keeps continuation separators', async () => {
+    const { context, pending, replies } = setupRecoveryConflict();
+    await context.resolveGenerationConflict({ ...pending, type: 'continue' });
+    assert.deepEqual(replies(), [' world', '\nnext']);
+    await context.resolveGenerationConflict({ ...pending, type: 'normal' });
+    assert.deepEqual(replies(), ['world', 'next']);
+});
+
+test('group recovery cleans replies as the recorded speaker without changing the active speaker', async () => {
+    const { context, pending, replies } = setupRecoveryConflict();
+    pending.chatIdentity = { groupId: 'group', characterAvatar: 'alice' };
+    context.power_user.allow_name2_display = false;
+    Object.assign(context, {
+        selected_group: 'group', groups: [{ id: 'group', members: ['alice', 'bob'] }],
+        characters: [{ avatar: 'alice', name: 'Alice' }, { avatar: 'bob', name: 'Bob' }],
+        getCustomStoppingStrings: () => [], onlyUnique: () => true, escapeRegex: name => name,
+        readRecoveredGeneration: async () => ({ text: 'Alice: Hello.\nBob: Hi.', swipes: ['Alice: Hi.'] }),
+    });
+    vm.runInContext(declaration(script, 'function cleanGroupMessage(') + '\n'
+        + declaration(script, 'export function getStoppingStrings('), context);
+    for (const name of ['Bob', '']) {
+        context.name2 = name;
+        await context.resolveGenerationConflict(pending);
+        assert.deepEqual(replies(), ['Hello.', 'Hi.']);
+        assert.equal(context.name2, name);
+    }
+    pending.chatIdentity.characterAvatar = 'missing';
+    await assert.rejects(context.resolveGenerationConflict(pending), /Recovery speaker unavailable/);
+});
+
 test('unsafe recovery targets open conflict resolution without cancellation or edits', async () => {
     for (const reason of ['RECOVERY_ANCHOR_CHANGED', 'RECOVERY_SWIPE_CHANGED']) {
         const calls = [];

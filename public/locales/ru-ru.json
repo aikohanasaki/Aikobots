@@ -7046,6 +7046,8 @@
     "Individual chats only": "Только личные чаты",
     "Only identified replies are ranked.": "Учитываются только ответы с известным автором.",
     "Recovered response": "Восстановленный ответ",
+    "There is no message text to add to the chat.": "В сообщении нет текста, который можно добавить в чат.",
+    "The full response could not be recovered. Try again or discard it.": "Не удалось восстановить ответ целиком. Повторите попытку или откажитесь от ответа.",
     "This chat changed while a reply was being generated. Choose where to put the reply.": "Чат изменился во время генерации ответа. Выберите, куда добавить ответ.",
     "Current text of the original message": "Текущий текст исходного сообщения",
     "Combined text for the new swipe": "Объединённый текст нового варианта",

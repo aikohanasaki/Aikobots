@@ -7032,6 +7032,8 @@
     "Individual chats only": "Discussions individuelles uniquement",
     "Only identified replies are ranked.": "Seules les réponses attribuées sont classées.",
     "Recovered response": "Réponse récupérée",
+    "There is no message text to add to the chat.": "Il n’y a aucun texte à ajouter à la conversation.",
+    "The full response could not be recovered. Try again or discard it.": "La réponse n’a pas pu être récupérée en entier. Réessayez ou abandonnez-la.",
     "This chat changed while a reply was being generated. Choose where to put the reply.": "Cette discussion a changé pendant la génération de la réponse. Choisissez où insérer la réponse.",
     "Current text of the original message": "Texte actuel du message d’origine",
     "Combined text for the new swipe": "Texte combiné pour la nouvelle variante",
