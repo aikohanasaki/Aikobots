@@ -62,7 +62,7 @@ async function testAccountStats(page, dataRoot) {
     } catch (error) {
         throw new Error(`Dashboard did not open. ${await popup.locator('.accountStatsSaved').textContent()}`, { cause: error });
     }
-    assert.equal(await popup.getByRole('button', { name: 'Generate statistics report' }).isDisabled(), true);
+    assert.equal(await popup.getByRole('button', { name: 'Generate statistics report' }).isEnabled(), true, 'The default admin can generate another report immediately.');
     const report = await page.evaluate(async () => (await fetch('/api/stats/report/download')).json());
     assert.equal(report.schemaVersion, 1);
     assert.equal(report.range.startDate, '2026-01-01');

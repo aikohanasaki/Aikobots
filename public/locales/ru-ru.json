@@ -7044,5 +7044,15 @@
     "The saved JSON includes up to 40 of your most-used words per chat scope.": "В сохранённый JSON входит до 40 ваших самых частых слов для каждой категории чатов.",
     "Generate a new report to see more records.": "Создайте новый отчёт, чтобы увидеть больше рекордов.",
     "Individual chats only": "Только личные чаты",
-    "Only identified replies are ranked.": "Учитываются только ответы с известным автором."
+    "Only identified replies are ranked.": "Учитываются только ответы с известным автором.",
+    "Recovered response": "Восстановленный ответ",
+    "This chat changed while a reply was being generated. Choose where to put the reply.": "Чат изменился во время генерации ответа. Выберите, куда добавить ответ.",
+    "Current text of the original message": "Текущий текст исходного сообщения",
+    "Combined text for the new swipe": "Объединённый текст нового варианта",
+    "Add as a new swipe": "Добавить как новый вариант",
+    "Insert after original message": "Вставить после исходного сообщения",
+    "Add to end of chat": "Добавить в конец чата",
+    "Discard response": "Отказаться от ответа",
+    "Discard response?": "Отказаться от ответа?",
+    "You will no longer be able to recover this reply.": "Восстановить этот ответ больше не получится."
 }

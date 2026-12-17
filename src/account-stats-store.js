@@ -15,11 +15,12 @@ function accountKey(profile) {
     return createHash('sha256').update(JSON.stringify([profile.handle, created])).digest('hex');
 }
 
-function status(row) {
+/** Derive cooldown eligibility from the current authenticated profile. */
+function status(row, profile) {
     return {
         jobId: row?.id ?? null,
         state: row?.state ?? 'idle',
-        nextEligibleAt: row ? row.accepted_at + COOLDOWN_MS : null,
+        nextEligibleAt: row && profile.admin !== true ? row.accepted_at + COOLDOWN_MS : null,
         reportId: row?.report_id ?? null,
         reportGeneratedAt: row?.report_at ?? null,
     };
@@ -64,9 +65,9 @@ export function openAccountStatsStore(file) {
     const queuedJob = db.prepare('SELECT id, handle, request_json FROM account_stats_jobs WHERE state = \'queued\' ORDER BY accepted_at, id LIMIT 1');
     const accept = db.transaction((profile, options, now) => {
         const key = accountKey(profile);
-        const row = readStatus.get(key);
-        if (row && (row.state === 'queued' || row.state === 'running' || now < row.accepted_at + COOLDOWN_MS)) {
-            return { accepted: false, ...status(row) };
+        const current = status(readStatus.get(key), profile);
+        if (current.state === 'queued' || current.state === 'running' || (current.nextEligibleAt !== null && now < current.nextEligibleAt)) {
+            return { accepted: false, ...current };
         }
         const id = randomUUID();
         db.prepare(`
@@ -76,7 +77,7 @@ export function openAccountStatsStore(file) {
                 id = excluded.id, state = 'queued', accepted_at = excluded.accepted_at,
                 request_json = excluded.request_json, attempts = 0
         `).run(key, profile.handle, id, now, JSON.stringify(options));
-        return { accepted: true, ...status(readStatus.get(key)) };
+        return { accepted: true, ...status(readStatus.get(key), profile) };
     });
 
     const claim = db.transaction(now => {
@@ -133,7 +134,7 @@ export function openAccountStatsStore(file) {
         },
         renew: (job, now = Date.now()) => renew.run(now + LEASE_MS, job.token, now).changes === 1 ? now + LEASE_MS : null,
         finish: (job, report, { now = Date.now(), requeue = false } = {}) => finish.immediate(job, report, now, requeue),
-        status: profile => status(readStatus.get(accountKey(profile))),
+        status: profile => status(readStatus.get(accountKey(profile)), profile),
         report: profile => db.prepare('SELECT report_json FROM account_stats_jobs WHERE account_key = ?').pluck().get(accountKey(profile)),
         clear: handle => db.prepare('DELETE FROM account_stats_jobs WHERE handle = ?').run(handle),
         close: () => db.close(),

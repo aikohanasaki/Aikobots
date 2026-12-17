@@ -7030,5 +7030,15 @@
     "The saved JSON includes up to 40 of your most-used words per chat scope.": "Le fichier JSON enregistré contient jusqu’à 40 de vos mots les plus utilisés par catégorie de discussion.",
     "Generate a new report to see more records.": "Générez un nouveau rapport pour voir plus de records.",
     "Individual chats only": "Discussions individuelles uniquement",
-    "Only identified replies are ranked.": "Seules les réponses attribuées sont classées."
+    "Only identified replies are ranked.": "Seules les réponses attribuées sont classées.",
+    "Recovered response": "Réponse récupérée",
+    "This chat changed while a reply was being generated. Choose where to put the reply.": "Cette discussion a changé pendant la génération de la réponse. Choisissez où insérer la réponse.",
+    "Current text of the original message": "Texte actuel du message d’origine",
+    "Combined text for the new swipe": "Texte combiné pour la nouvelle variante",
+    "Add as a new swipe": "Ajouter comme nouvelle variante",
+    "Insert after original message": "Insérer après le message d’origine",
+    "Add to end of chat": "Ajouter à la fin de la discussion",
+    "Discard response": "Abandonner la réponse",
+    "Discard response?": "Abandonner la réponse ?",
+    "You will no longer be able to recover this reply.": "Vous ne pourrez plus récupérer cette réponse."
 }

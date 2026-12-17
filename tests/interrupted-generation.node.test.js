@@ -274,7 +274,7 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
                 },
                 acknowledgeGenerationRecovery: async () => calls.push('ack'),
                 cancelPendingGeneration: () => calls.push('cancel'),
-                clearSwipeGenerationTargetData() {},
+                validateSwipeGenerationTarget: () => ({ ok: true }), clearSwipeGenerationTargetData() {},
                 Generate: async (_type, options) => { calls.push('replay'); assert.equal(options.generationRecovery.generationId, 'job'); },
             });
             const start = script.indexOf('let pendingGenerationRecoveryPromise = null;');
@@ -417,7 +417,72 @@ test('recovery toasts report server status without mutating jobs and preserve ac
     }
 });
 
-test('unsafe recovery targets send distinct cancellation reasons without editing the chat', async () => {
+test('recovery verifies omitted local jobs and never replays on a failed discovery', async () => {
+    const cleared = [];
+    const local = { generationId: 'job', chatIdentity: { chatId: 'chat' }, createdAt: Date.now() };
+    const context = vm.createContext({
+        getGenerationRecoveryChatIdentity: () => local.chatIdentity, listPendingGenerations: () => [local],
+        getServerGenerationRecoveries: async () => null, retryRecoveryDiscovery: false,
+        isSameGenerationRecoveryChatIdentity: (a, b) => a.chatId === b.chatId,
+        listPendingGenerationCancellations: () => [], normalizePendingGeneration: record => record,
+        savePendingGeneration() {}, clearPendingGeneration: id => cleared.push(id),
+        getRequestHeaders: () => ({}), pendingGenerationAdmissions: new Map(),
+    });
+    vm.runInContext(declaration(script, 'async function findGenerationRecoveryForCurrentChat('), context);
+    assert.equal(await context.findGenerationRecoveryForCurrentChat(), null);
+    context.getServerGenerationRecoveries = async () => [];
+    context.fetchGenerationResponse = async () => ({ ok: false, status: 404 });
+    assert.equal(await context.findGenerationRecoveryForCurrentChat(), null);
+    assert.deepEqual(cleared, []);
+    context.fetchGenerationResponse = async () => Response.json({ id: 'job', recovery: local, state: 'completed' });
+    assert.equal((await context.findGenerationRecoveryForCurrentChat()).state, 'completed');
+    context.fetchGenerationResponse = async () => Response.json({ id: 'job', resolved_at: Date.now(), recovery: null });
+    assert.equal(await context.findGenerationRecoveryForCurrentChat(), null);
+    assert.deepEqual(cleared, ['job']);
+});
+
+test('recovery preview only reads the existing result or stream', async () => {
+    const context = vm.createContext({
+        getRequestHeaders: () => ({}), readGenerationJson: response => response.json(),
+        fetchGenerationResponse: async (url, options) => {
+            assert.equal(url, '/api/backends/chat-completions/generations/job/result');
+            assert.equal(options.method, undefined);
+            return Response.json({ text: 'reply' });
+        },
+        createResumableGenerationResponse: options => options.url,
+        consumeChatCompletionStream: async (url, options) => {
+            assert.equal(url, '/api/backends/chat-completions/generations/job/stream');
+            assert.equal(options.handleChunk({ x_sillytavern: {} }).skip, true);
+            return { text: 'reply', swipes: [] };
+        },
+    });
+    vm.runInContext(declaration(openai, 'export async function readRecoveredGeneration('), context);
+    for (const stream of [true, false]) {
+        const result = await context.readRecoveredGeneration({ generationId: 'job', stream });
+        assert.equal(stream ? result.text : result.data.text, 'reply');
+    }
+});
+
+test('conflict decisions require an explicit action and omit unavailable placement targets', async () => {
+    const context = vm.createContext({
+        document: { createElement: () => ({ append() {} }) }, POPUP_TYPE: {}, recoveryPopup: null,
+        t: strings => strings.join(''), isActiveSessionLocked: false,
+        Popup: class {
+            constructor(content, type, value, options) {
+                assert.equal(options.okButton, false);
+                assert.equal(options.onClosing({ result: 0 }), false);
+                assert.equal(options.onClosing({ result: null }), false);
+                assert.equal(options.onClosing({ result: 2 }), true);
+                assert.deepEqual(Array.from(options.customButtons, button => button.text), ['Add to end of chat', 'Discard response']);
+            }
+            show() { return 2; }
+        },
+    });
+    vm.runInContext(declaration(script, 'async function chooseRecoveryPlacement('), context);
+    assert.equal(await context.chooseRecoveryPlacement({ anchor: null }, ['reply'], { name: 'Example' }, 'normal'), 'append');
+});
+
+test('unsafe recovery targets open conflict resolution without cancellation or edits', async () => {
     for (const reason of ['RECOVERY_ANCHOR_CHANGED', 'RECOVERY_SWIPE_CHANGED']) {
         const calls = [];
         const chat = [{ uuid: 'other' }, { uuid: 'anchor' }];
@@ -429,13 +494,12 @@ test('unsafe recovery targets send distinct cancellation reasons without editing
             findGenerationRecoveryForCurrentChat: async () => pending,
             isSameGenerationRecoveryChatIdentity: () => true, getGenerationRecoveryChatIdentity: () => ({}),
             isGenerationRecoveryApplied: () => false, t: strings => strings.join(''), getRequestHeaders: () => ({}),
-            cancelGenerationWithConfirmation: (id, options) => { calls.push([id, options.reason.generationCancellationCode]); },
+            resolveGenerationConflict: async record => calls.push(record.generationId),
             console: { warn() { assert.fail('recovery must not throw'); } },
         });
-        vm.runInContext(declaration(script, 'function cancelPendingGeneration(') + '\n'
-            + declaration(script, 'async function resumePendingGenerationForCurrentChat('), context);
+        vm.runInContext(declaration(script, 'async function resumePendingGenerationForCurrentChat('), context);
         await context.resumePendingGenerationForCurrentChat();
-        assert.deepEqual(calls, [['job', reason]]);
+        assert.deepEqual(calls, ['job']);
         assert.deepEqual(chat, [{ uuid: 'other' }, { uuid: 'anchor' }]);
     }
 });
@@ -448,7 +512,7 @@ test('session locking and programmatic stops preserve their cause on both abort 
         Object.assign(context, {
             streamingProcessor: env.processor, abortController: controller, hideStopButton() {},
             document: { body: { classList: { toggle() {} } } }, ensureActiveSessionLockModal: () => ({}),
-            updateActiveSessionReadOnlyControls() {}, activeSessionVerifyTimer: null,
+            updateActiveSessionReadOnlyControls() {}, activeSessionVerifyTimer: null, recoveryPopup: null,
             stopActiveSessionHeartbeat() {}, is_send_press: true, isActiveSessionLocked: false,
             ACTIVE_SESSION_LOCK_MESSAGE: 'Read-only', translate: value => value,
         });

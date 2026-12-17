@@ -2424,5 +2424,15 @@
     "The saved JSON includes up to 40 of your most-used words per chat scope.": "O JSON guardado inclui até 40 das suas palavras mais usadas por âmbito de conversa.",
     "Generate a new report to see more records.": "Gere um novo relatório para ver mais recordes.",
     "Individual chats only": "Apenas conversas individuais",
-    "Only identified replies are ranked.": "Apenas as respostas identificadas são classificadas."
+    "Only identified replies are ranked.": "Apenas as respostas identificadas são classificadas.",
+    "Recovered response": "Resposta recuperada",
+    "This chat changed while a reply was being generated. Choose where to put the reply.": "A conversa mudou durante a geração da resposta. Escolha onde inserir a resposta.",
+    "Current text of the original message": "Texto atual da mensagem original",
+    "Combined text for the new swipe": "Texto combinado para a nova variante",
+    "Add as a new swipe": "Adicionar como nova variante",
+    "Insert after original message": "Inserir após a mensagem original",
+    "Add to end of chat": "Adicionar ao fim da conversa",
+    "Discard response": "Descartar resposta",
+    "Discard response?": "Descartar resposta?",
+    "You will no longer be able to recover this reply.": "Deixará de ser possível recuperar esta resposta."
 }

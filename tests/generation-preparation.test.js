@@ -7,9 +7,9 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
 
-import { closeGenerationJobStore, getGenerationJob, requestGenerationCancellation } from '../src/generation-job-store.js';
+import { createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, requestGenerationCancellation } from '../src/generation-job-store.js';
 import { setConfigFilePath } from '../src/util.js';
-import { loadDb, setMessages } from '../src/sqlite-manager.js';
+import { getMessages, loadDb, setMessages } from '../src/sqlite-manager.js';
 
 const CONFIG_PATH = fs.existsSync(path.resolve(process.cwd(), 'config.yaml'))
     ? path.resolve(process.cwd(), 'config.yaml')
@@ -140,6 +140,65 @@ describe('server-first generation preparation', () => {
         };
         return { preparation, request, filePath, options };
     }
+
+    it.each([
+        ['normal', 'insert'], ['regenerate', 'insert'], ['continue', 'swipe'], ['swipe', 'swipe'],
+        ['normal', 'append'], ['normal', 'discard'],
+    ])('serializes %s conflict decisions for %s and preserves later messages', async (type, action) => {
+        const { request, preparation, filePath, options } = await makeSource();
+        const { router } = await import('../src/endpoints/chats.js');
+        const route = router.stack.find(layer => layer.route?.path === '/generation-recovery').route.stack[0].handle;
+        const id = options.id;
+        const alternate = type === 'continue' || type === 'swipe';
+        const anchor = { aikobots_message_uuid: preparation.source.anchorMessageUuid, mes: 'before', is_user: !alternate };
+        if (type === 'swipe') {
+            anchor.swipe_id = 1;
+            anchor.swipes = ['first', 'before'];
+            anchor.swipe_info = [
+                { aikobots_swipe_uuid: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' },
+                { aikobots_swipe_uuid: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+            ];
+        }
+        const later = { aikobots_message_uuid: '44444444-4444-4444-8444-444444444444', mes: 'later' };
+        const db = await loadDb(filePath);
+        const missing = action === 'append';
+        setMessages(db, [{ is_group_chat_header: true, chat_metadata: {}, chat_revision: 3 }, ...(missing ? [] : [anchor]), later]);
+        db.close();
+        const chatId = 'missing-chat';
+        createGenerationJob({ ...options, recovery: {
+            type, chatIdentity: { chatId, groupId: '1', characterAvatar: 'example.png' },
+            anchorMessageUuid: anchor.aikobots_message_uuid, createdAt: Date.now(), startedAt: Date.now(),
+            outputMessageUuid: alternate ? '' : '77777777-7777-4777-8777-777777777777',
+            swipeTarget: type === 'swipe' ? { messageId: 0, swipeId: 1, previousSwipeId: 0, swipeUuid: '88888888-8888-4888-8888-888888888888' } : null,
+        } });
+        finishGenerationJob(id, 'alice', 'completed');
+        const decide = async (action, revision = 3) => {
+            const response = new MockResponse();
+            await route({ ...request, body: {
+                generation_id: id, chat_id: chatId, group_id: '1', action, base_revision: revision,
+                save_session_id: '11111111-1111-4111-8111-111111111111', texts: [' reply'], name: 'Example',
+            } }, response);
+            return response;
+        };
+        expect((await decide('preview')).body).toMatchObject({ anchor: missing ? null : 'before', can_swipe: alternate });
+        if (missing) expect((await decide('insert')).statusCode).toBe(400);
+        expect((await decide('discard', 2)).statusCode).toBe(409);
+        expect(getGenerationJob(id, 'alice').resolvedAt).toBeNull();
+        const results = await Promise.all([decide(action), decide(action)]);
+        expect(results.map(response => response.statusCode)).toEqual([200, 200]);
+        expect(getGenerationJob(id, 'alice').resolvedAt).toBeTruthy();
+        expect((await decide('append', 4)).body.resolved).toBe(true);
+        const saved = await loadDb(filePath);
+        const messages = getMessages(saved).slice(1);
+        saved.close();
+        const expected = { insert: ['before', ' reply', 'later'], append: ['later', ' reply'], discard: ['before', 'later'], swipe: ['before', 'later'] };
+        expect(messages.map(message => message.mes)).toEqual(expected[action]);
+        if (type === 'continue') expect(messages[0]).toMatchObject({ swipe_id: 0, swipes: ['before', 'before reply'] });
+        if (type === 'swipe') {
+            expect(messages[0]).toMatchObject({ swipe_id: 1, swipes: ['first', 'before', ' reply'] });
+            expect(messages[0].swipe_info.slice(0, 2)).toEqual(anchor.swipe_info);
+        }
+    });
 
     it('captures one snapshot before admission and acknowledges a retry after the source changes', async () => {
         const { preparation, request, filePath, options } = await makeSource();

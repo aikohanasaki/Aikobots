@@ -46,7 +46,7 @@ import {
 import { forceCharacterEditorTokenize, getCustomStoppingStrings, persona_description_positions, power_user } from './power-user.js';
 import { SECRET_KEYS, secret_state, writeSecret } from './secrets.js';
 
-import { getEventSourceStream } from './sse-stream.js';
+import EventSourceStream, { getEventSourceStream } from './sse-stream.js';
 import {
     createThumbnail,
     delay,
@@ -3508,6 +3508,37 @@ async function waitForDetachedGeneration(url, generationId, signal) {
         if (job?.id !== generationId) throw generationResponseError(new Response(null, { status: 409 }));
         return job;
     }, { signal }).catch(error => { error.generationId = generationId; throw error; });
+}
+
+/** Read only completed output. Preview must never submit, cancel, or run tools. */
+export async function readRecoveredGeneration(record, signal) {
+    const url = `/api/backends/chat-completions/generations/${record.generationId}`;
+    if (!record.stream) {
+        const response = await fetchGenerationResponse(`${url}/result`, { headers: getRequestHeaders(), signal, cache: 'no-store' });
+        if (response.status !== 200) throw new Error('Recovery result unavailable');
+        return { data: await readGenerationJson(response) };
+    }
+
+    const response = createResumableGenerationResponse({
+        url: `${url}/stream`, requestId: record.serverRequestId, signal, getHeaders: getRequestHeaders,
+        checkStatus: connectionSignal => readGenerationStatus(record.generationId, connectionSignal),
+    });
+    const { text, swipes } = await consumeChatCompletionStream(response, {
+        createEventStream: () => new EventSourceStream(),
+        createState: () => ({}),
+        handleChunk: parsed => ({ skip: Boolean(parsed.x_sillytavern) }),
+        allowSwipe: parsed => record.canMultiSwipe && parsed.choices?.[0]?.index > 0,
+        getReply: (parsed, state) => {
+            // The active connection profile may have changed since admission.
+            let source = chat_completion_sources.OPENAI;
+            if (parsed.candidates) source = chat_completion_sources.MAKERSUITE;
+            else if (parsed.delta?.message) source = chat_completion_sources.COHERE;
+            else if (parsed.delta) source = chat_completion_sources.CLAUDE;
+            else if (Array.isArray(parsed.choices?.[0]?.delta?.content)) source = chat_completion_sources.MISTRALAI;
+            return getStreamingReply(parsed, state, { chatCompletionSource: source, overrideShowThoughts: false });
+        },
+    });
+    return { text, swipes };
 }
 
 /** Polls a detached result without restarting a failed provider job. */

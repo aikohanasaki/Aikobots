@@ -6972,5 +6972,15 @@
     "The saved JSON includes up to 40 of your most-used words per chat scope.": "保存されるJSONには、チャットの集計範囲ごとによく使った単語が最大40件含まれます。",
     "Generate a new report to see more records.": "新しいレポートを作成すると追加の記録が表示されます。",
     "Individual chats only": "個別チャットのみ",
-    "Only identified replies are ranked.": "識別できた返信のみがランキングの対象です。"
+    "Only identified replies are ranked.": "識別できた返信のみがランキングの対象です。",
+    "Recovered response": "復元された返信",
+    "This chat changed while a reply was being generated. Choose where to put the reply.": "返信の生成中にチャットが変更されました。返信の挿入先を選んでください。",
+    "Current text of the original message": "元のメッセージの現在の内容",
+    "Combined text for the new swipe": "新しいスワイプの結合後のテキスト",
+    "Add as a new swipe": "新しいスワイプとして追加",
+    "Insert after original message": "元のメッセージの後に挿入",
+    "Add to end of chat": "チャットの末尾に追加",
+    "Discard response": "返信を破棄",
+    "Discard response?": "返信を破棄しますか？",
+    "You will no longer be able to recover this reply.": "この返信は復元できなくなります。"
 }

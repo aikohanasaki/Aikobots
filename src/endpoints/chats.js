@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { getGenerationJob, resolveGenerationRecovery } from '../generation-job-store.js';
 import { recordStmbDeletion } from '../stmb-operations.js';
 import { recoverStmbRollback } from '../stmb-operation-service.js';
 import crypto from 'node:crypto';
@@ -4722,6 +4723,155 @@ router.post('/message/clone', validateAvatarUrlMiddleware, async function (reque
         }
         console.error(error);
         return response.status(500).send({ error: 'clone_failed' });
+    }
+});
+
+/** Inspect the saved target by UUID, including messages outside the browser's loaded window. */
+function inspectRecoveryTarget(db, job) {
+    const { anchorMessageUuid, outputMessageUuid, swipeTarget, type } = job.recovery;
+    const row = getLogicalMessageRowByUuid(db, anchorMessageUuid);
+    const message = row?.message;
+    const swipeUuid = swipeTarget?.swipeUuid || job.id;
+    const output = getLogicalMessageRowByUuid(db, outputMessageUuid || job.id);
+    const applied = Boolean(output || message?.extra?.aikobots_generation_id === job.id
+        || message?.swipe_info?.some(info => info?.[AIKOBOTS_SWIPE_UUID_KEY] === swipeUuid));
+    const alternate = type === 'swipe' || type === 'continue';
+    const canSwipe = Boolean(alternate && message && !message.is_user && !message.is_system
+        && typeof message.mes === 'string' && validateMessageSwipeState(message).ok
+        && (!message.swipes || message.swipe_info?.length === message.swipes.length));
+    return { row, applied, swipeUuid, canSwipe, canInsert: Boolean(row && !alternate) };
+}
+
+/** Add alternatives without replacing the selected text, identity, or metadata. */
+function addRecoveredSwipes(db, header, body, target, texts, revision, saveSessionId) {
+    const { row, swipeUuid } = target;
+    const message = row.message;
+    if (!message.swipes) {
+        message.swipes = [message.mes];
+        message.swipe_id = 0;
+        message.swipe_info = [{
+            [AIKOBOTS_SWIPE_UUID_KEY]: uuidv4(), send_date: message.send_date,
+            gen_started: message.gen_started, gen_finished: message.gen_finished, extra: message.extra,
+        }];
+    }
+    for (const [index, text] of texts.entries()) {
+        message.swipes.push(text);
+        message.swipe_info.push({
+            [AIKOBOTS_SWIPE_UUID_KEY]: index ? uuidv4() : swipeUuid,
+            send_date: humanizedISO8601DateTime(), extra: {},
+        });
+    }
+    if (!validateMessageSwipeState(message).ok) throw new ChatMutationError(409, 'invalid_swipe');
+    db.run('BEGIN TRANSACTION');
+    try {
+        updateLogicalMessageRowById(db, row.id, sanitizeChatMessageForPersistence(message));
+        updateSqliteHeaderRow(db, setChatRevision(stripChatStorage(header), revision, saveSessionId));
+        setChatLastActivity(db);
+        recordSqliteOperationReceipt(db, body, revision);
+        db.run('COMMIT');
+    } catch (error) {
+        db.run('ROLLBACK');
+        throw error;
+    }
+}
+
+/** Resolve a completed response only after its placement commits under the logical chat lock. */
+async function decideGenerationRecovery(request, filePath, handle) {
+    const { generation_id: id, action, texts, name } = request.body;
+    const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
+    if (!fs.existsSync(sqlitePath)) throw new ChatMutationError(404, 'chat_not_found');
+    const db = await loadDb(sqlitePath);
+    try {
+        await request.activeSessionOperation?.assertAllowed();
+        const job = getGenerationJob(id, handle);
+        if (!job?.recovery || job.state !== 'completed') throw new ChatMutationError(409, 'recovery_unavailable');
+        const header = getChatHeader(db);
+        assertSupportedChatStorage(header);
+        const revision = getChatRevision(header);
+        const resolved = { resolved: true, chat_revision: revision };
+        if (job.resolvedAt) return resolved;
+        const target = inspectRecoveryTarget(db, job);
+        if (target.applied) {
+            resolveGenerationRecovery(id, handle);
+            return resolved;
+        }
+        if (action === 'preview') {
+            return {
+                chat_revision: revision, anchor: target.row?.message.mes ?? null,
+                can_insert: target.canInsert, can_swipe: target.canSwipe,
+            };
+        }
+        if (request.body.base_revision !== revision) throw new ChatMutationError(409, 'stale_revision');
+        if (action === 'discard') {
+            resolveGenerationRecovery(id, handle);
+            return resolved;
+        }
+        if (!Array.isArray(texts) || !texts.length || texts.some(text => typeof text !== 'string' || !text.trim())
+            || !['insert', 'append', 'swipe'].includes(action)
+            || (action === 'insert' && !target.canInsert) || (action === 'swipe' && !target.canSwipe)) {
+            throw new ChatMutationError(400, 'invalid_recovery');
+        }
+        throwIfSqliteChatIdentityRepairNeeded(db, sqlitePath, header);
+        const saveSessionId = getRequestSaveSessionId(request.body);
+        const body = { operation_id: id, base_revision: revision, save_session_id: saveSessionId, action, texts, name };
+        const check = requireChatMutationRequest(body, header);
+        const { type, outputMessageUuid, chatIdentity } = job.recovery;
+        if (action === 'swipe') {
+            const alternatives = type === 'continue' ? texts.map(text => target.row.message.mes + text) : texts;
+            addRecoveredSwipes(db, header, body, target, alternatives, check.nextRevision, saveSessionId);
+            saveDb(db, sqlitePath);
+        } else {
+            if (typeof name !== 'string' || !name.trim() || !chatIdentity.characterAvatar) {
+                throw new ChatMutationError(400, 'missing_recovery_speaker');
+            }
+            const message = {
+                [AIKOBOTS_MESSAGE_UUID_KEY]: outputMessageUuid || id,
+                name, is_user: false, mes: texts[0], send_date: humanizedISO8601DateTime(),
+                extra: { aikobots_generation_id: id },
+            };
+            if (chatIdentity.groupId) {
+                message.original_avatar = chatIdentity.characterAvatar;
+                message.force_avatar = getAvatarThumbnailUrl(chatIdentity.characterAvatar);
+            }
+            if (texts.length > 1) {
+                message.swipes = texts;
+                message.swipe_id = 0;
+                message.swipe_info = texts.map(() => ({ send_date: message.send_date, extra: { ...message.extra } }));
+            }
+            insertPreparedSqliteMessage({
+                db, sqlitePath, header, requestBody: body, message, saveSessionId, displayCount: 1,
+                insertAt: action === 'insert' ? target.row.logicalIndex + 1 : getMessageCount(db),
+                revisionCheck: check,
+            });
+        }
+        resolveGenerationRecovery(id, handle);
+        return { resolved: true, chat_revision: check.nextRevision };
+    } finally {
+        db.close();
+    }
+}
+
+router.post('/generation-recovery', async (request, response) => {
+    try {
+        const handle = request.user?.profile?.handle;
+        const id = request.body?.generation_id;
+        if (!handle || !isValidAikobotsUuid(id)) return response.sendStatus(400);
+        const identity = getGenerationJob(id, handle)?.recovery?.chatIdentity;
+        if (!identity || identity.chatId !== request.body.chat_id || identity.groupId !== request.body.group_id
+            || (!identity.groupId && (!identity.characterAvatar || identity.characterAvatar !== request.body.avatar_url))) {
+            return response.sendStatus(404);
+        }
+        const dirs = request.user.directories;
+        const filePath = identity.groupId
+            ? getGroupChatFilePath(dirs.groupChats, identity.chatId)
+            : resolveCharacterChatFilePath(dirs.chats, identity.characterAvatar, identity.chatId);
+        const result = await withChatSaveLock(filePath, () => decideGenerationRecovery(request, filePath, handle));
+        response.setHeader('Cache-Control', 'no-store');
+        return response.send(result);
+    } catch (error) {
+        if (isActiveSessionError(error)) return sendActiveSessionRequired(response);
+        if (isChatPathValidationError(error)) return response.sendStatus(400);
+        return response.status(error instanceof ChatMutationError ? error.status : 500).send({ error: 'recovery_failed' });
     }
 });
 

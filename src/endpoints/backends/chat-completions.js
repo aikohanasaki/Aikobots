@@ -5063,7 +5063,11 @@ router.get('/generations/:id', function (request, response) {
     if (!job) {
         return response.sendStatus(404);
     }
-    return response.send({ id: job.id, state: job.state, request_id: job.requestId });
+    response.setHeader('Cache-Control', 'no-store');
+    return response.send({
+        id: job.id, state: job.state, request_id: job.requestId, resolved_at: job.resolvedAt,
+        recovery: job.recovery && !job.resolvedAt ? { ...job.recovery, createdAt: job.createdAt } : null,
+    });
 });
 
 router.get('/generations/:id/result', function (request, response) {

@@ -197,6 +197,7 @@ test('locates rejected records without including payloads and withholds lorebook
 
 test('shares cooldown, preserves latest result, and fences abandoned or deleted jobs across connections', t => {
     const { root, profile, onCleanup } = setup(t, 'stats-queue-user');
+    profile.admin = false;
     const file = path.join(root, 'queue.sqlite');
     const left = openAccountStatsStore(file);
     const right = openAccountStatsStore(file);
@@ -244,8 +245,26 @@ test('shares cooldown, preserves latest result, and fences abandoned or deleted 
     assert.equal(right.report(profile), undefined);
 });
 
+test('admins skip the report cooldown across workers but cannot duplicate pending scans', t => {
+    const { root, profile, onCleanup } = setup(t, 'stats-admin');
+    const file = path.join(root, 'queue.sqlite');
+    const left = openAccountStatsStore(file);
+    const right = openAccountStatsStore(file);
+    onCleanup(() => { left.close(); right.close(); });
+    const now = Date.now();
+    assert.equal(left.accept(profile, ALL_TIME, now).nextEligibleAt, null);
+    assert.equal(right.accept(profile, DST_DAY, now).accepted, false);
+    const job = left.claim(now);
+    assert.equal(right.accept(profile, DST_DAY, now).accepted, false);
+    left.finish(job, { generatedAt: new Date(now).toISOString() }, { now });
+    assert.equal(right.status(profile).nextEligibleAt, null);
+    assert.equal(right.accept({ ...profile, admin: false }, DST_DAY, now).accepted, false);
+    assert.equal(right.accept(profile, DST_DAY, now).accepted, true);
+});
+
 test('runs a real background scan and serves only the authenticated account’s persisted download', async t => {
     const user = setup(t, 'stats-http-user');
+    user.profile.admin = false;
     const warn = t.mock.method(console, 'warn', () => {});
     jsonl(path.join(user.directories.chats, 'Card', 'http.jsonl'), [
         { chat_metadata: {} },
@@ -298,7 +317,7 @@ test('runs a real background scan and serves only the authenticated account’s 
             { handle: user.profile.handle, jobId: state.jobId, suppressed: 3 },
         ]);
         assert.equal((await fetch(`${base}/download`, { headers: { 'x-test-user': 'peer' } })).status, 404);
-        assert.equal((await submit(ALL_TIME)).status, 429);
+        assert.equal((await submit({ ...ALL_TIME, admin: true })).status, 429);
         assert.equal((await fetch(`${base}/download`, { headers })).status, 200);
     } finally {
         await stopAccountStatsWorker();

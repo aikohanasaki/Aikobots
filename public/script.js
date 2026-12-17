@@ -116,6 +116,7 @@ import {
     getLastServerAssemblyDebugDump,
     maintainPromptInspectionSnapshots,
     sendOpenAIRequest,
+    readRecoveredGeneration,
     loadOpenAISettings,
     oai_settings,
     chat_completion_sources,
@@ -283,7 +284,7 @@ import { canCommitComposerSendAttempt, isSameComposerOwner, mergeRejectedSendDra
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { initGenerationLocks } from './scripts/generation-locks.js';
 import { initRecommendedChatSetup } from './scripts/recommended-chat-setup.js';
-import { cancelGenerationWithConfirmation, listPendingGenerationCancellations, clearPendingGeneration, getSupersededFailedGenerationIds, isSameGenerationRecoveryChatIdentity, listPendingGenerations, normalizePendingGeneration, savePendingGeneration } from './scripts/generation-recovery.js';
+import { cancelGenerationWithConfirmation, listPendingGenerationCancellations, clearPendingGeneration, getSupersededFailedGenerationIds, isSameGenerationRecoveryChatIdentity, listPendingGenerations, normalizePendingGeneration, pendingGenerationAdmissions, savePendingGeneration } from './scripts/generation-recovery.js';
 import { createGenerationReadinessSignal, waitForGenerationReadiness, waitForGenerationSettlement } from './scripts/generation-readiness.js';
 import { captureChatWorkspaceTabFocus, getChatWorkspaceRecoveryRefreshDelay, getLatestChatWorkspaceRecovery, listChatWorkspaceTabs, removeChatWorkspaceTab, removeChatWorkspaceTabByIdentity, restoreChatWorkspaceTabFocus, upsertChatWorkspaceTab } from './scripts/chat-workspace-tabs.js';
 import { initWorldInfoLocks, loadWorldInfoLocksSettings, waitForWorldInfoPreset } from './scripts/world-info-locks.js';
@@ -3244,7 +3245,13 @@ async function refreshWorkspaceGenerationStatesNow() {
         renderChatWorkspaceTabs();
         return;
     }
-    latestGenerationRecoveries = await getServerGenerationRecoveries();
+    const discovered = await getServerGenerationRecoveries();
+    if (!discovered) return;
+    latestGenerationRecoveries = discovered;
+    if (retryRecoveryDiscovery) {
+        retryRecoveryDiscovery = false;
+        void resumePendingGenerationForCurrentChat();
+    }
     for (const recovery of latestGenerationRecoveries) {
         savePendingGeneration(recovery);
         if (recovery.chatIdentity.groupId) {
@@ -4203,6 +4210,7 @@ function setActiveSessionLocked(locked) {
     updateActiveSessionReadOnlyControls();
 
     if (isActiveSessionLocked) {
+        void recoveryPopup?.complete(POPUP_RESULT.CANCELLED);
         if (activeSessionVerifyTimer) {
             clearTimeout(activeSessionVerifyTimer);
             activeSessionVerifyTimer = null;
@@ -11593,6 +11601,8 @@ function getGenerationRecoveryChatIdentity() {
 function createGenerationRecoveryContext(type, swipeTarget = null) {
     const anchorMessageUuid = chat.at(-1)?.[AIKOBOTS_MESSAGE_UUID_KEY];
     const chatIdentity = getGenerationRecoveryChatIdentity();
+    // Group character indices can change between sessions.
+    if (selected_group) chatIdentity.characterAvatar = characters[this_chid]?.avatar || '';
     if (type === 'impersonate'
         || !isValidAikobotsUuid(anchorMessageUuid)
         || !chatIdentity.chatId
@@ -11666,9 +11676,7 @@ async function getServerGenerationRecoveries() {
             headers: getRequestHeaders(),
             cache: 'no-cache',
         });
-        if (!response.ok) {
-            return [];
-        }
+        if (!response.ok) return null;
         const payload = await response.json();
         return Array.isArray(payload?.jobs)
             ? payload.jobs.map(job => normalizePendingGeneration({
@@ -11678,9 +11686,9 @@ async function getServerGenerationRecoveries() {
                 state: job?.state || '',
             })).filter(record => record && !cancelling.has(record.generationId)
                 && !listPendingGenerationCancellations().includes(record.generationId))
-            : [];
+            : null;
     } catch {
-        return [];
+        return null;
     }
 }
 
@@ -11694,35 +11702,180 @@ function isGenerationRecoveryApplied(record) {
         return true;
     }
     if (record.swipeTarget) {
-        const targetMessage = chat[record.swipeTarget.messageId];
+        const targetMessage = chat.find(message => message?.[AIKOBOTS_MESSAGE_UUID_KEY] === record.anchorMessageUuid);
         return targetMessage?.swipe_info?.some(info => info?.[AIKOBOTS_SWIPE_UUID_KEY] === record.swipeTarget.swipeUuid) === true;
     }
     return false;
 }
 
-/** Selects the authoritative server recovery or falls back to the local record when unavailable. */
+/** Verify omitted jobs individually. Discovery is capped and can race admission. */
 async function findGenerationRecoveryForCurrentChat() {
     const currentIdentity = getGenerationRecoveryChatIdentity();
-    const cancelling = new Set(listPendingGenerationCancellations());
-    const local = listPendingGenerations().find(record => !cancelling.has(record.generationId)
-        && isSameGenerationRecoveryChatIdentity(record.chatIdentity, currentIdentity));
+    if (!currentIdentity.chatId) return null;
+    const matches = record => isSameGenerationRecoveryChatIdentity(record.chatIdentity, currentIdentity);
     const recoveries = await getServerGenerationRecoveries();
-    const discovered = recoveries.find(record => isSameGenerationRecoveryChatIdentity(record.chatIdentity, currentIdentity)) || null;
-    if (discovered) {
-        savePendingGeneration(discovered);
-        return discovered;
+    if (!recoveries) {
+        retryRecoveryDiscovery = true;
+        return null;
     }
-    return local && !listPendingGenerationCancellations().includes(local.generationId) ? local : null;
+    const candidates = recoveries.filter(matches);
+    for (const job of candidates) pendingGenerationAdmissions.delete(job.generationId);
+    const cancelling = new Set(listPendingGenerationCancellations());
+    for (const local of listPendingGenerations().filter(matches)) {
+        const id = local.generationId;
+        if (cancelling.has(id) || candidates.some(job => job.generationId === id)) continue;
+        const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${id}`, {
+            headers: getRequestHeaders(), cache: 'no-store',
+        }).catch(() => null);
+        if (!response?.ok) {
+            // Only an in-memory admission can retry the exact original request.
+            if (response?.status === 404 && pendingGenerationAdmissions.has(id)) candidates.push(local);
+            else if (response?.status !== 404 || Date.now() - local.createdAt < 30000) retryRecoveryDiscovery = true;
+            continue;
+        }
+        const job = await response.json().catch(() => null);
+        if (job?.id !== id) {
+            retryRecoveryDiscovery = true;
+            continue;
+        }
+        if (job.resolved_at > 0 || job.recovery === null) {
+            clearPendingGeneration(id);
+            continue;
+        }
+        const record = normalizePendingGeneration({
+            ...job.recovery, generationId: id, state: job.state, serverRequestId: job.request_id,
+        });
+        if (record && matches(record)) {
+            pendingGenerationAdmissions.delete(id);
+            candidates.push(record);
+        }
+    }
+    // A failed attempt must not hide a later completed reply for the same chat.
+    const pending = candidates.sort((a, b) => Number(a.state === 'failed') - Number(b.state === 'failed') || a.createdAt - b.createdAt)
+        .find(job => !listPendingGenerationCancellations().includes(job.generationId));
+    if (pending) savePendingGeneration(pending);
+    return pending || null;
 }
 
-/** Cancels a pending job whose saved chat target is no longer safe to mutate. */
-function cancelPendingGeneration(record, reason) {
-    if (!record?.generationId) {
+/** Require a placement or confirmed discard. Never interpret Escape as a decision. */
+async function chooseRecoveryPlacement(preview, texts, speaker, type) {
+    const content = document.createElement('div');
+    const add = (tag, value) => {
+        const element = document.createElement(tag);
+        element.textContent = value;
+        content.append(element);
+    };
+    add('h3', t`Recovered response`);
+    add('p', t`This chat changed while a reply was being generated. Choose where to put the reply.`);
+    if (preview.anchor !== null) {
+        add('h4', t`Current text of the original message`);
+        add('p', preview.anchor);
+    }
+    if (speaker) add('h4', speaker.name);
+    for (const text of texts) add('p', text);
+    const actions = [];
+    const offer = (action, text) => actions.push({ action, text });
+    if (preview.can_swipe) {
+        if (type === 'continue') {
+            add('h4', t`Combined text for the new swipe`);
+            for (const text of texts) add('p', preview.anchor + text);
+        }
+        offer('swipe', t`Add as a new swipe`);
+    }
+    if (speaker && preview.can_insert) offer('insert', t`Insert after original message`);
+    if (speaker) offer('append', t`Add to end of chat`);
+    offer('discard', t`Discard response`);
+    const popup = new Popup(content, POPUP_TYPE.TEXT, '', {
+        okButton: false, defaultResult: 2, wide: true, leftAlign: true, allowVerticalScrolling: true,
+        customButtons: actions.map(({ text }, index) => ({ text, result: index + 2 })),
+        onClosing: dialog => Boolean(actions[dialog.result - 2]) || isActiveSessionLocked,
+    });
+    recoveryPopup = popup;
+    try {
+        const result = await popup.show();
+        return actions[result - 2]?.action;
+    } finally {
+        recoveryPopup = null;
+    }
+}
+
+/** Keep conflict placement separate from live generation and the editable chat. */
+async function resolveGenerationConflict(pending) {
+    const { generationId, chatIdentity, type } = pending;
+    const current = () => !isActiveSessionLocked && !streamingProcessor && !is_send_press
+        && isSameGenerationRecoveryChatIdentity(chatIdentity, getGenerationRecoveryChatIdentity());
+    if (pending.state === 'failed') {
+        toastr.error(t`Generation failed.`);
         return;
     }
-    void cancelGenerationWithConfirmation(record.generationId, { getHeaders: getRequestHeaders, reason: { generationCancellationCode: reason }, t });
+    if (pendingGenerationAdmissions.has(generationId)) {
+        pauseGenerationRecovery(generationId);
+        return;
+    }
+    if (pending.state !== 'completed' || hasActiveMessageEditSession()) {
+        setTimeout(() => { if (current()) void resumePendingGenerationForCurrentChat(); }, 3000);
+        return;
+    }
+    if (await flushDebouncedChatSave() !== CHAT_SAVE_RESULT.SAVED || !current()) return;
+    const request = async (action, fields = {}) => {
+        const response = await fetchGenerationResponse('/api/chats/generation-recovery', {
+            method: 'POST', headers: getRequestHeaders(), cache: 'no-store',
+            body: JSON.stringify({
+                generation_id: generationId, chat_id: chatIdentity.chatId, group_id: chatIdentity.groupId,
+                avatar_url: chatIdentity.characterAvatar, action, ...fields,
+            }),
+        });
+        if (response.status === 409 && action !== 'preview') return null;
+        if (!response.ok) throw new Error('Recovery unavailable');
+        return await response.json();
+    };
+    let texts;
+    while (current()) {
+        const preview = await request('preview');
+        if (preview.resolved) break;
+        if (!current() || hasActiveMessageEditSession()) return;
+        if (!texts) {
+            const { data, text, swipes } = await readRecoveredGeneration(pending, AbortSignal.timeout(60000));
+            if (!current()) return;
+            const replies = data === undefined ? [text, ...swipes]
+                : [extractMessageFromData(data, 'openai'), ...(data?.choices?.slice(1) || [])
+                    .map(choice => extractMessageFromData({ choices: [choice] }, 'openai'))];
+            texts = replies.map(reply => cleanUpMessage({
+                getMessage: reply, isContinue: type === 'continue', displayIncompleteSentences: true,
+                includeUserPromptBias: false,
+            }));
+            if (!texts.length || texts.some(reply => !reply?.trim())) throw new Error('Empty recovery');
+        }
+        if (!current() || hasActiveMessageEditSession()) return;
+        const speaker = chatIdentity.characterAvatar && characters.find(character => character?.avatar === chatIdentity.characterAvatar);
+        const action = await chooseRecoveryPlacement(preview, texts, speaker, type);
+        if (!action || !current()) return;
+        if (action === 'discard' && !await Popup.show.confirm(t`Discard response?`,
+            t`You will no longer be able to recover this reply.`)) continue;
+        const result = await queueChatRevisionOperation(() => {
+            if (!current() || hasActiveMessageEditSession()) return null;
+            return request(action, {
+                base_revision: preview.chat_revision, save_session_id: getChatSaveSessionId(),
+                ...(action === 'discard' ? {} : { texts, name: speaker?.name }),
+            });
+        });
+        if (result?.resolved) break;
+    }
+    if (!current()) return;
+    clearPendingGeneration(generationId);
+    latestGenerationRecoveries = latestGenerationRecoveries.filter(record => record.generationId !== generationId);
+    renderChatWorkspaceTabs();
+    if (hasActiveMessageEditSession()) {
+        deferAuthoritativeReloadAfterMessageEdit();
+        return;
+    }
+    if (await reloadCurrentChat() && current()) {
+        setTimeout(() => { void resumePendingGenerationForCurrentChat(); }, 0);
+    }
 }
 
+let recoveryPopup = null;
+let retryRecoveryDiscovery = false;
 let pendingGenerationRecoveryPromise = null;
 const pausedGenerationRecoveries = new Map();
 
@@ -11831,18 +11984,15 @@ async function resumePendingGenerationForCurrentChat({ retry = false } = {}) {
         if (pending.state === 'cancelled') return;
 
         const anchorMessage = chat.at(-1);
-        if (anchorMessage?.[AIKOBOTS_MESSAGE_UUID_KEY] !== pending.anchorMessageUuid) {
-            cancelPendingGeneration(pending, 'RECOVERY_ANCHOR_CHANGED');
+        const targetMessage = pending.swipeTarget && chat[pending.swipeTarget.messageId];
+        if (anchorMessage?.[AIKOBOTS_MESSAGE_UUID_KEY] !== pending.anchorMessageUuid
+            || (pending.swipeTarget && (targetMessage !== anchorMessage || !validateSwipeGenerationTarget(targetMessage, pending.swipeTarget).ok))) {
+            await resolveGenerationConflict(pending).catch(() => pauseGenerationRecovery(pending.generationId));
             return;
         }
 
         let swipeTarget = null;
         if (pending.swipeTarget) {
-            const targetMessage = chat[pending.swipeTarget.messageId];
-            if (targetMessage !== anchorMessage) {
-                cancelPendingGeneration(pending, 'RECOVERY_SWIPE_CHANGED');
-                return;
-            }
             swipeTarget = { ...pending.swipeTarget, messageRef: targetMessage };
             clearSwipeGenerationTargetData(targetMessage);
         }
