@@ -821,6 +821,19 @@ function assertLorebookData(data, name) {
     }
 }
 
+/** Read only a regular user lorebook under the caller's management lock. */
+function readOrdinaryChapterLorebook(record) {
+    if (!fs.lstatSync(record.path).isFile()) {
+        throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+    }
+    const descriptor = fs.openSync(record.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    try {
+        return JSON.parse(fs.readFileSync(descriptor, 'utf8'));
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
+
 function readLorebookFromRecord(record, allowDummy) {
     const dummyObject = allowDummy ? { entries: {} } : null;
     if (!record?.path) {
@@ -2432,8 +2445,12 @@ export function resolveLorebookWithMetadata(user, name, {
     storage = null,
     preferUser = false,
     requireManageableSecure = false,
+    rejectSecureShadow = false,
 } = {}) {
     const canonicalName = assertCanonicalName(name);
+    if (rejectSecureShadow && (getSecureIndexMetadata(canonicalName) || getSharedSecureIndexMetadata(canonicalName))) {
+        throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+    }
     const dummyData = allowDummy ? { entries: {} } : null;
     const userRecord = getUserLorebookRecord(user.profile.handle, canonicalName);
     const secureRecord = getSecureIndexEntry(canonicalName);
@@ -2446,7 +2463,7 @@ export function resolveLorebookWithMetadata(user, name, {
     });
 
     const buildUserResponse = () => ({
-        data: readLorebookFromRecord(userRecord, allowDummy),
+        data: rejectSecureShadow ? readOrdinaryChapterLorebook(userRecord) : readLorebookFromRecord(userRecord, allowDummy),
         metadata: {
             name: userRecord.name,
             storage: 'user',
@@ -2613,12 +2630,13 @@ async function deleteAllSecureLorebookCopies(user, record, userHandles = [], opt
  * @param {boolean} [allowDummy=false]
  * @param {'user'|'secure'|null} [storage=null] Preferred storage location to read from
  */
-export function getLorebookForManagement(user, name, allowDummy = false, storage = null) {
+export function getLorebookForManagement(user, name, allowDummy = false, storage = null, { rejectSecureShadow = false } = {}) {
     return resolveLorebookWithMetadata(user, name, {
         allowDummy,
         storage,
         preferUser: false,
         requireManageableSecure: true,
+        rejectSecureShadow,
     });
 }
 

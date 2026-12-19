@@ -9246,6 +9246,43 @@ h5 {
     cursor: pointer;
 }
 
+.epub-row-button {
+    background: transparent;
+    border: 0;
+    color: inherit;
+    padding: 0;
+}
+
+.epub-export-dialog .menu_button,
+.epub-actions .menu_button {
+    width: fit-content;
+    max-width: 100%;
+    overflow-wrap: normal;
+    flex: 0 0 auto;
+    white-space: normal;
+}
+
+.epub-export-dialog .popup-button-custom {
+    white-space: normal !important;
+}
+
+.epub-actions {
+    flex-wrap: wrap;
+}
+
+.epub-cover-preview {
+    max-height: 220px;
+    max-width: 100%;
+    object-fit: contain;
+    align-self: center;
+}
+
+.epub-gallery-thumb {
+    width: 80px;
+    height: 100px;
+    object-fit: cover;
+}
+
 .select_chat_block_mes {
     font-size: calc(var(--mainFontSize) - .25rem);
     display: -webkit-box;

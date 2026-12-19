@@ -756,10 +756,22 @@ router.post('/get', async (request, response) => {
         return response.sendStatus(400);
     }
 
+    const exportChapters = request.body.epub_chapters === true;
     try {
+        if (exportChapters) {
+            const entries = await withLorebookManagementTransaction(() => {
+                const { data } = getLorebookForManagement(request.user, request.body.name, false, 'user', { rejectSecureShadow: true });
+                // Only ordinary memory chapter metadata is needed by the exporter.
+                const keys = ['stmemorybooks', 'stmbSummary', 'stmbSummaryTier', 'stmbArc', 'type', 'STMB_canonical', 'STMB_canonicalMemoryNumber', 'STMB_memoryNumber', 'STMB_chatId', 'STMB_start', 'STMB_end', 'STMB_startUuid', 'STMB_endUuid', 'comment', 'title', 'STMB_sidePromptRegeneration'];
+                return Object.values(data.entries || {}).filter(entry => entry.stmemorybooks === true && !Object.hasOwn(entry, 'STMB_sidePromptRegeneration'))
+                    .map(entry => Object.fromEntries(keys.filter(key => Object.hasOwn(entry, key)).map(key => [key, entry[key]])));
+            });
+            return response.send({ data: { entries }, metadata: { storage: 'user' } });
+        }
         const { data, metadata } = await getLorebookForManagement(request.user, request.body.name, true, request.body.storage || null);
         return response.send({ data, metadata });
     } catch (error) {
+        if (exportChapters) return response.status(404).send({ error: 'Memory book unavailable.' });
         return sendLorebookError(response, error);
     }
 });

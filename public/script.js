@@ -226,6 +226,9 @@ import { getRegexScripts, getRegexedString, regex_placement } from './scripts/ex
 import { initLogprobs, saveLogprobsForActiveMessage } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
+import { EPUB_DEFAULTS, generateEpub, validateEpubCss, xmlText } from './scripts/epub-export.js';
+import { getRegenerationSequenceNumber } from './scripts/stmb-regeneration.js';
+import { getEntrySummaryTier } from './scripts/stmb-summary.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, getTokenizerModel, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
     user_avatar,
@@ -14726,6 +14729,7 @@ export async function getSettings() {
 
         // Load power user settings
         await loadPowerUserSettings(settings, data);
+        initEpubSettings();
 
         // Apply theme toggles from power user settings
         applyPowerUserSettings();
@@ -17041,7 +17045,7 @@ async function buildManageChatsHtmlAvatarAssets(rowContext, visibleMessages, fal
     };
 }
 
-async function fetchManageChatsHtmlExportMessages(rowContext, filename) {
+async function fetchManageChatsHtmlExportMessages(rowContext, filename, withMetadata = false) {
     if (rowContext?.rowType === 'orphan-character' && rowContext.orphanKey) {
         const response = await fetch('/api/chats/get', {
             method: 'POST',
@@ -17070,7 +17074,7 @@ async function fetchManageChatsHtmlExportMessages(rowContext, filename) {
         const response = await fetch('/api/chats/group/get', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ id: filename }),
+            body: JSON.stringify({ id: filename, with_metadata: withMetadata }),
         });
 
         if (!response.ok) {
@@ -17325,6 +17329,283 @@ async function buildManageChatsHtmlExport(rowContext, filename, messages) {
     </div>
 </body>
 </html>`;
+}
+
+/** Bind EPUB preferences to the existing account settings. */
+function initEpubSettings() {
+    power_user.epub = { ...EPUB_DEFAULTS, ...power_user.epub };
+    const fields = $('#epub-settings-fields').empty();
+    const labels = {
+        title: t`Default title`, author: t`Default author`, language: t`Language`,
+        strategy: t`Chapter creation`, messages: t`Messages per chapter`, words: t`Words per chapter`,
+        speaker: t`Include speaker`, timestamps: t`Include timestamps`, avatars: t`Include avatars`,
+        numbers: t`Include message numbers`, borders: t`Include message borders`, css: t`Custom ePub CSS`,
+    };
+    const strategies = { messages: t`Every X messages`, words: t`Every X words`, bookmarks: t`Named bookmarks`, memory: t`Attached Memory Book` };
+    for (const [key, label] of Object.entries(labels)) {
+        const value = power_user.epub[key];
+        const row = $('<label>').appendTo(fields);
+        const input = key === 'strategy' ? $('<select>') : key === 'css' ? $('<textarea rows="8">') : $('<input>');
+        if (key === 'strategy') for (const [id, name] of Object.entries(strategies)) input.append($('<option>').val(id).text(name));
+        if (typeof value === 'boolean') {
+            row.addClass('checkbox_label').append(input.attr('type','checkbox').prop('checked',value), $('<span>').text(label));
+        } else {
+            row.append($('<span>').text(label), input.addClass('text_pole').val(value));
+            if (key === 'css') {
+                input.attr('id','epub-custom-css').addClass('monospace');
+                $('<button type="button" class="menu_button menu_button_icon editor_maximize fa-solid fa-maximize">')
+                    .attr({'data-for':'epub-custom-css','title':t`Expand the editor`,'aria-label':t`Expand the editor`}).insertBefore(input);
+            }
+            if (typeof value === 'number') input.attr({type:'number', min:1, step:1});
+            if (key === 'language') {
+                input.attr({placeholder:getCurrentLocale(),list:'epub-language-options'});
+                const list = $('<datalist id="epub-language-options">').appendTo(row);
+                const names = new Intl.DisplayNames([getCurrentLocale()],{type:'language'});
+                for (const lang of new Set([getCurrentLocale(),'en','de','fr','ja','pt','ru','es','zh','ko','ar','it','nl','pl','uk'])) {
+                    list.append($('<option>').val(lang).text(names.of(lang)));
+                }
+            }
+        }
+        row.attr('data-epub-setting',key);
+        input.on('change input', () => {
+            power_user.epub[key] = typeof value === 'boolean' ? input.prop('checked') : typeof value === 'number' ? Number(input.val()) : String(input.val());
+            if (key === 'css') {
+                try {
+                    validateEpubCss(power_user.epub.css);
+                    input[0].setCustomValidity('');
+                } catch {
+                    input[0].setCustomValidity(t`Invalid ePub CSS.`);
+                }
+            }
+            fields.find('[data-epub-setting="messages"]').toggle(power_user.epub.strategy === 'messages');
+            fields.find('[data-epub-setting="words"]').toggle(power_user.epub.strategy === 'words');
+            saveSettingsDebounced();
+        });
+    }
+    fields.find('[data-epub-setting="messages"]').toggle(power_user.epub.strategy === 'messages');
+    fields.find('[data-epub-setting="words"]').toggle(power_user.epub.strategy === 'words');
+    $('<small>').text(t`Disable all message formatting options for continuous prose.`).appendTo(fields);
+    $('<button type="button" class="menu_button menu_button_icon">').text(t`Restore Defaults`).appendTo(fields).on('click', async () => {
+        if (await Popup.show.confirm(t`Restore Defaults`, t`Restore ePub settings?`)) {
+            power_user.epub = { ...EPUB_DEFAULTS };
+            initEpubSettings();
+            saveSettingsDebounced();
+        }
+    });
+}
+
+/** Decode trusted local artwork into a portrait cover without uploading anything. */
+async function epubCover(sources, split = false) {
+    const images = [];
+    for (const candidates of sources) {
+        for (const source of Array.isArray(candidates) ? candidates : [candidates]) {
+            if (!source) continue;
+            try {
+                const url = new URL(source, location.href);
+                if (url.origin !== location.origin && !['blob:', 'data:'].includes(url.protocol)) continue;
+                if (url.origin === location.origin && !['blob:', 'data:'].includes(url.protocol) && !/^\/(user\/images\/|characters\/|User%20Avatars\/|thumbnail$|img\/)/i.test(url.pathname)) continue;
+                const response = await fetch(url, { redirect:'error' });
+                if (!response.ok) continue;
+                const blob = await response.blob();
+                if (!/^image\/(jpeg|png|webp|gif)$/.test(blob.type)) continue;
+                images.push(await createImageBitmap(blob));
+                break;
+            } catch { /* Try the next available portrait. */ }
+        }
+    }
+    if (!images.length) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = split ? 1600 : Math.min(images[0].width,1600);
+    canvas.height = split ? 2560 : Math.min(2560, Math.round(images[0].height * canvas.width / images[0].width));
+    if (!split && images[0].height > 2560) canvas.width = Math.max(1, Math.round(images[0].width * canvas.height / images[0].height));
+    const ctx = canvas.getContext('2d');
+    const columns = images.length === 1 ? 1 : 2;
+    const rows = Math.ceil(images.length / columns);
+    for (const [i, bitmap] of images.entries()) {
+        const w = images.length === 3 && i === 2 ? canvas.width : canvas.width / columns, h = canvas.height / rows;
+        const scale = Math.max(w / bitmap.width, h / bitmap.height);
+        ctx.drawImage(bitmap,(bitmap.width-w/scale)/2,(bitmap.height-h/scale)/2,w/scale,h/scale,(i%columns)*w,Math.floor(i/columns)*h,w,h);
+        bitmap.close();
+    }
+    return new Promise(resolve => canvas.toBlob(resolve,'image/png'));
+}
+
+/** Resolve chapter boundaries using original logical message positions. */
+async function epubBoundaries(strategy, metadata, messages, filename) {
+    let entries;
+    if (strategy === 'bookmarks') {
+        entries = (metadata.bookmarks || []).map(b => ({index:Number(b.messageNum),title:String(b.title ?? '')}));
+    } else if (strategy === 'memory') {
+        const name = metadata.world_info;
+        if (!name || getSecureWorldNames().includes(name)) throw new Error('Unavailable memory book');
+        const response = await fetch('/api/worldinfo/get', { method:'POST', headers:getRequestHeaders(), body:JSON.stringify({name,storage:'user',epub_chapters:true}) });
+        if (!response.ok) throw new Error('Unavailable memory book');
+        const result = await response.json();
+        if (result.metadata?.storage !== 'user' || result.metadata?.shadowingSecure) throw new Error('Unavailable memory book');
+        const indices = new Map();
+        messages.forEach((m,i) => {
+            const uuid = m.aikobots_message_uuid;
+            if (uuid) indices.set(uuid,indices.has(uuid) ? -1 : i);
+        });
+        entries = Object.values(result.data?.entries || {}).filter(e => e.stmemorybooks === true && getEntrySummaryTier(e) === 0 && getRegenerationSequenceNumber(e) !== null && e.STMB_canonical !== false && (!e.STMB_chatId || String(e.STMB_chatId) === filename)).map(e => {
+            const hasUuid = e.STMB_startUuid || e.STMB_endUuid;
+            const start = hasUuid ? indices.get(e.STMB_startUuid) : e.STMB_start;
+            const end = hasUuid ? indices.get(e.STMB_endUuid) : e.STMB_end;
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= messages.length) throw new Error('Invalid memory boundary');
+            return {index:start,title:e.comment || e.title || ''};
+        });
+    } else return [];
+    if (!entries.length || entries.some(e => !Number.isInteger(e.index) || e.index < 0 || e.index >= messages.length)) throw new Error('Unavailable chapter boundaries');
+    entries.sort((a,b) => a.index-b.index);
+    const result = [];
+    for (const entry of entries) {
+        const previous = result.at(-1);
+        if (previous?.index === entry.index) {
+            if (strategy === 'memory') throw new Error('Conflicting memory boundaries');
+            if (previous.title !== entry.title) (previous.aliases ??= []).push(entry.title);
+        } else result.push(entry);
+    }
+    return result;
+}
+
+/** Open the per-export draft and generate an EPUB from the selected chat. */
+async function exportManageChatsEpub(rowContext, filename) {
+    $('#epub-return-export').remove();
+    await saveChatConditional();
+    const payload = await fetchManageChatsHtmlExportMessages(rowContext, filename, true);
+    const records = Array.isArray(payload) ? payload : payload.messages;
+    if (!Array.isArray(records)) throw new Error(t`Could not export ePub.`);
+    const metadata = payload.chat_metadata || records[0]?.chat_metadata || {};
+    const messages = Array.isArray(payload) ? records.slice(1) : records;
+    const owner = getManageChatsOwnerDetails(rowContext?.ownerContext);
+    const settings = () => ({...EPUB_DEFAULTS,...power_user.epub});
+    const baseName = filename.replace(/\.(jsonl|sqlite)$/i,'');
+    const resolve = value => String(value).replaceAll('{{chat}}',baseName).replaceAll('{{user}}',name1);
+    const persona = [metadata.persona ? getUserAvatar(metadata.persona) : '', [...messages].reverse().find(m => m.is_user && m.force_avatar)?.force_avatar, getUserAvatar(user_avatar)];
+    const character = [owner.avatarUrl && owner.avatarUrl !== 'none' ? '/characters/'+encodeURIComponent(owner.avatarUrl) : '', getManageChatsHtmlDirectCharacterAvatar(rowContext,getManageChatsHtmlFallbackAvatar(rowContext))];
+    const sources = owner.isGroup ? getGroupAvatar(owner.group).find('img').map((_,img) => img.src).get() : [persona,character];
+    const defaultCover = await epubCover(sources,!owner.isGroup || sources.length > 1);
+    let cover = defaultCover;
+    let title = resolve(settings().title);
+    let author = resolve(settings().author);
+    async function show() {
+        const content = $('<div class="epub-export-popup flex-container flexFlowColumn">');
+        content.append($('<h3>').text(t`Download ePub`));
+        const titleInput = $('<input class="text_pole">').val(title);
+        const authorInput = $('<input class="text_pole">').val(author);
+        content.append($('<label>').text(t`Title`).append(titleInput),$('<label>').text(t`Author`).append(authorInput));
+        const preview = $('<img class="epub-cover-preview" alt="">').appendTo(content);
+        let previewUrl;
+        function update() {
+            if (previewUrl) URL.revokeObjectURL(previewUrl);
+            previewUrl = cover ? URL.createObjectURL(cover) : '';
+            preview.attr('src',previewUrl).toggle(Boolean(cover));
+        }
+        update();
+        const buttons = $('<div class="epub-actions flex-container">').appendTo(content);
+        const button = (label, action) => $('<button type="button" class="menu_button menu_button_icon">').text(label).appendTo(buttons).on('click',action);
+        const upload = $('<input type="file" accept="image/jpeg,image/png,image/webp" hidden>').appendTo(content);
+        button(t`Upload Cover`, () => upload.trigger('click'));
+        upload.on('change',async () => {
+            const file = upload[0].files[0];
+            if (!file) return;
+            const url = URL.createObjectURL(file);
+            const next = await epubCover([url]);
+            URL.revokeObjectURL(url);
+            if (next) { cover = next; update(); } else toastr.error(t`Invalid cover image.`);
+        });
+        button(t`Restore Default Cover`, () => { cover = defaultCover; update(); });
+        button(t`Remove Cover`, () => { cover = null; update(); });
+        const gallery = $('<div class="flex-container flexFlowColumn">').appendTo(content);
+        button(t`Choose from Gallery`, async () => {
+            try {
+                gallery.empty();
+                const response = await fetch('/api/images/folders',{method:'POST',headers:getRequestHeaders(),body:'{}'});
+                if (!response.ok) throw new Error();
+                const folders = await response.json();
+                const select = $('<select>').appendTo(gallery);
+                for (const folder of folders) select.append($('<option>').val(folder).text(folder));
+                const preferred = owner.isGroup ? String(owner.groupId) : extension_settings.gallery?.folders?.[owner.avatarUrl] || owner.characterName;
+                if (folders.includes(preferred)) select.val(preferred);
+                const pictures = $('<div class="epub-actions flex-container">').appendTo(gallery);
+                async function list() {
+                    pictures.empty();
+                    const folder = select.val();
+                    if (!folder) return;
+                    const response = await fetch('/api/images/list',{method:'POST',headers:getRequestHeaders(),body:JSON.stringify({folder})});
+                    if (!response.ok) throw new Error();
+                    for (const file of await response.json()) {
+                        const source = '/user/images/'+encodeURIComponent(folder)+'/'+encodeURIComponent(file);
+                        $('<button type="button" class="menu_button menu_button_icon">').attr('aria-label',file).append($('<img class="epub-gallery-thumb">').attr({src:source,alt:file,loading:'lazy'})).appendTo(pictures).on('click',async () => {
+                            const next = await epubCover([source]);
+                            if (next) { cover = next; update(); gallery.empty(); } else toastr.error(t`Invalid cover image.`);
+                        });
+                    }
+                }
+                select.on('change',() => list().catch(() => toastr.error(t`Could not export ePub.`)));
+                await list();
+            } catch { toastr.error(t`Could not export ePub.`); }
+        });
+        content.append($('<div>').text(t`Language` + ': ' + (settings().language || getCurrentLocale())));
+        const strategy = $('<select>').attr('aria-label',t`Chapter creation`).appendTo(content);
+        for (const [value,label] of Object.entries({messages:t`Every X messages`,words:t`Every X words`,bookmarks:t`Named bookmarks`,memory:t`Attached Memory Book`})) strategy.append($('<option>').val(value).text(label));
+        strategy.val(settings().strategy);
+        strategy.find('[value="bookmarks"]').prop('disabled',!metadata.bookmarks?.length);
+        strategy.find('[value="memory"]').prop('disabled',!metadata.world_info || getSecureWorldNames().includes(metadata.world_info));
+        const popup = new Popup(content,POPUP_TYPE.CONFIRM,'',{wide:true,okButton:t`Download ePub`,customButtons:[{text:t`Customize ePub Settings`,result:POPUP_RESULT.CUSTOM1,classes:['menu_button_icon']}],onClosing:(currentPopup) => {
+            title = xmlText(titleInput.val()).trim();
+            author = xmlText(authorInput.val()).trim();
+            if (currentPopup.result === POPUP_RESULT.AFFIRMATIVE && !title) {
+                titleInput[0].setCustomValidity(t`Title is required.`);
+                titleInput[0].reportValidity();
+                return false;
+            }
+            if (currentPopup.result === POPUP_RESULT.AFFIRMATIVE && !strategy.val()) {
+                toastr.warning(t`Choose an available chapter strategy.`);
+                return false;
+            }
+            return true;
+        }});
+        titleInput.on('input',()=>titleInput[0].setCustomValidity(''));
+        popup.dlg.classList.add('epub-export-dialog');
+        const result = await popup.show();
+        URL.revokeObjectURL(previewUrl || '');
+        if (result === POPUP_RESULT.CUSTOM1) {
+            $('#select_chat_cross').trigger('click');
+            if (!$('#Backgrounds').hasClass('openDrawer')) $('#backgrounds-drawer-toggle').trigger('click');
+            const drawer = $('#epub-settings');
+            if (!drawer.children('.inline-drawer-content').is(':visible')) drawer.children('.inline-drawer-toggle').trigger('click');
+            drawer[0].scrollIntoView({block:'nearest'});
+            $('#epub-return-export').remove();
+            $('<button id="epub-return-export" type="button" class="menu_button menu_button_icon">').text(t`Return to Export`).appendTo(drawer.children('.inline-drawer-content')).one('click',async function () {
+                $(this).remove();
+                if ($('#Backgrounds').hasClass('openDrawer')) $('#backgrounds-drawer-toggle').trigger('click');
+                await show();
+            });
+            return;
+        }
+        if (result !== POPUP_RESULT.AFFIRMATIVE) return;
+        let loader;
+        let notice;
+        try {
+            const config = {...settings(),strategy:String(strategy.val() || settings().strategy)};
+            if (!title || !Number.isSafeInteger(config.messages) || config.messages < 1 || !Number.isSafeInteger(config.words) || config.words < 1) throw new Error();
+            const language = Intl.getCanonicalLocales(config.language || getCurrentLocale())[0];
+            const boundaries = await epubBoundaries(config.strategy,metadata,messages,baseName);
+            loader = showLoader();
+            notice = toastr.info(t`Generating ePub…`,'',{timeOut:0,extendedTimeOut:0});
+            const blob = await generateEpub({messages,settings:config,title,author,language,cover,boundaries,format:formatManageChatsHtmlText,avatar:m => getManageChatsHtmlMessageAvatarUrl(rowContext,m,getManageChatsHtmlFallbackAvatar(rowContext)),speaker:m => m.name || (m.is_user ? name1 : getManageChatsHtmlOwnerLabel(rowContext)),chapterLabel:n => t`Chapter ${n}`,prologue:t`Prologue`,progress:(done,total) => {
+                notice?.find('.toast-message').text(t`Generating ePub…`+' '+Math.round(100*done/Math.max(1,total))+'%');
+            }});
+            download(blob, title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_')+'.epub','application/epub+zip');
+            toastr.success(t`Chat saved to ePub`);
+        } catch { toastr.error(t`Could not export ePub.`); }
+        finally {
+            if (notice) toastr.clear(notice);
+            if (loader) await hideLoader(loader);
+        }
+    }
+    await show();
 }
 
 async function exportManageChatsChatAsHtml(rowContext, filename) {
@@ -21660,6 +21941,10 @@ jQuery(async function () {
     }
 
     async function exportManageChatsChat(rowContext, fileName, format) {
+        if (format === 'epub') {
+            await exportManageChatsEpub(rowContext, fileName);
+            return;
+        }
         if (format === 'html') {
             await exportManageChatsChatAsHtml(rowContext, fileName);
             return;

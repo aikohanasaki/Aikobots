@@ -1322,3 +1322,7 @@ Memory Books profiles carry a stable `profileKey` in user settings (settings ver
 These selections use the existing revision-checked metadata-only mutation, including its cross-worker transaction and operation receipts; they do not update message rows or swipe identities. Global settings retain the existing settings/personas transaction and shared filesystem lock. “Make global default” first acknowledges the settings save, then removes the originating chat’s override. These are separate storage transactions: if the second step fails or the chat changes, the override is retained and the partial result is shown. Other chats are never rewritten. There is no database schema migration.
 
 Generation dialogs retain per-run selections. Queued Memory Books and Side Prompt work captures its effective profile; later chat/default changes do not reselect that profile. Specialized consolidation prompts and independent clip/compaction profile settings retain their existing behavior.
+
+### ePub chapter metadata
+
+The ePub exporter reads the selected chat's persisted logical messages and uses stable message UUIDs to resolve attached Memory Book chapter boundaries. The ordinary-lorebook chapter metadata read uses the existing cross-worker lorebook management transaction to exclude races with secure storage promotion. Secure and ambiguously shadowed lorebooks are rejected before their content is read. No chat storage or identity mutations are made by ePub generation.

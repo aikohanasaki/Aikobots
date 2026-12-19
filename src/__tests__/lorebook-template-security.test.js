@@ -16,6 +16,7 @@ let readLorebookForGeneration;
 let renameLorebookForManagement;
 let saveLorebookForManagement;
 let saveRecommendedChatSetup;
+let getLorebookForManagement;
 
 const templateName = 'LTM - Aiko - Blank';
 const card = {
@@ -46,6 +47,7 @@ beforeAll(async () => {
         readLorebookForGeneration,
         renameLorebookForManagement,
         saveLorebookForManagement,
+        getLorebookForManagement,
     } = repositoryModule);
     user.directories = getUserDirectories(user.profile.handle);
     worldsDirectory = user.directories.worlds;
@@ -132,5 +134,7 @@ describe('designated ordinary template lorebooks', () => {
             ownerHandle: user.profile.handle,
             canPromote: false,
         });
+        expect(() => getLorebookForManagement(user, secureName, false, 'user', { rejectSecureShadow: true }))
+            .toThrow('Lorebook not available.');
     });
 });

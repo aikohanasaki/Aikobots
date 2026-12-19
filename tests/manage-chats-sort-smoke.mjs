@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 
 /** Exercises the real Manage Chats controls with synthetic summaries and existing row actions. */
 export async function testManageChatsSorting(page) {
@@ -42,6 +43,51 @@ export async function testManageChatsSorting(page) {
         assert.equal(await field.inputValue(), 'last_mes');
         assert.equal(await direction.inputValue(), 'desc');
         assert.deepEqual(await names(), ['beta.sqlite', 'Alpha.sqlite']);
+        const memoryName = 'Synthetic EPUB memories';
+        const firstUuid = '73466f19-9c3b-4c16-b855-50ea72ac5658';
+        const secondUuid = 'e47da640-d075-434b-988d-c1ed5d0e1450';
+        await page.evaluate(async ({memoryName,firstUuid,secondUuid}) => {
+            const headers=globalThis.SillyTavern.getContext().getRequestHeaders();
+            const entries={
+                0:{uid:0,stmemorybooks:true,comment:'[001] - Beginning',content:'SYNTHETIC_PRIVATE_MEMORY_BODY',STMB_startUuid:firstUuid,STMB_endUuid:firstUuid},
+                1:{uid:1,stmemorybooks:true,comment:'[002] - Ending',content:'SYNTHETIC_PRIVATE_MEMORY_BODY',STMB_startUuid:secondUuid,STMB_endUuid:secondUuid},
+            };
+            const response=await fetch('/api/worldinfo/edit',{method:'POST',headers,body:JSON.stringify({name:memoryName,data:{entries}})});
+            if (!response.ok) throw new Error('Could not create synthetic Memory Book');
+            const projected=await fetch('/api/worldinfo/get',{method:'POST',headers,body:JSON.stringify({name:memoryName,epub_chapters:true})});
+            if (!projected.ok || (await projected.text()).includes('SYNTHETIC_PRIVATE_MEMORY_BODY')) throw new Error('Unexpected chapter projection');
+        },{memoryName,firstUuid,secondUuid});
+        const epubChat = async route => {
+            const body = route.request().postDataJSON();
+            if (body.file_name !== 'beta.sqlite') return route.continue();
+            return route.fulfill({json:[{chat_metadata:{world_info:memoryName}},{name:'Synthetic speaker',mes:'First message.',aikobots_message_uuid:firstUuid},{name:'Reader',is_user:true,mes:'Second message.',aikobots_message_uuid:secondUuid}]});
+        };
+        await page.route('**/api/chats/get',epubChat);
+        try {
+            await page.locator('#select_chat_div [data-format="epub"]').first().click();
+            const popup=page.locator('.epub-export-dialog');
+            await popup.waitFor();
+            await popup.locator('input.text_pole').first().fill('Synthetic ePub');
+            await popup.getByText('Customize ePub Settings',{exact:true}).click();
+            await page.locator('#epub-return-export').waitFor();
+            await page.locator('#epub-return-export').click();
+            assert.equal(await popup.locator('input.text_pole').first().inputValue(),'Synthetic ePub');
+            await popup.locator('select').last().selectOption('memory');
+            const downloaded=page.waitForEvent('download');
+            await popup.locator('.popup-button-ok').click();
+            const download=await downloaded;
+            assert.equal(download.suggestedFilename(),'Synthetic ePub.epub');
+            const bytes=Array.from(await fs.readFile(await download.path()));
+            const nav=await page.evaluate(async bytes=>{
+                const zip=await window.JSZip.loadAsync(new Uint8Array(bytes));
+                return zip.file('EPUB/nav.xhtml').async('string');
+            },bytes);
+            assert.match(nav,/\[001\] - Beginning/);
+            assert.match(nav,/\[002\] - Ending/);
+        } finally {
+            await page.unroute('**/api/chats/get',epubChat);
+        }
+        await open();
         const searched = page.waitForResponse(response => response.url().endsWith('/api/chats/search') && response.request().postDataJSON().query === 'needle');
         await page.locator('#select_chat_search').fill('needle');
         await searched;

@@ -133,6 +133,7 @@
         "smoke:worldinfo": "node tests/world-info-smoke.mjs",
         "test:doctor": "node scripts/test-doctor.mjs",
         "test:node": "node --test \"tests/**/*.node.test.js\"",
+        "test:epub": "node --input-type=module -e \"process.env.EPUBCHECK_REQUIRED='1'; await import('./tests/chat-epub-export.node.test.js')\"",
         "test:jest": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config jest.config.mjs --runInBand",
         "test:unit": "npm run test:node && npm run test:jest",
         "test": "npm run test:doctor && npm run test:unit && npm run check:frontend-build && npm run test:frontend:smoke",

@@ -1142,3 +1142,9 @@ Exports are manual snapshots. Replace the JSON after metadata edits, publication
 ### Text-completion panel removal
 
 The text-generation CFG panel (`#cfgConfig`) and its menu item have been removed. Shared floating-panel rules now target only Author's Note (`#floatingPrompt`); desktop, mobile, and workspace-right layouts retain their existing geometry. Image-generation CFG controls are unchanged.
+
+### ePub settings
+
+The Look & Feel ePub drawer and export popup use the smart theme. The popup uses content-sized buttons and wraps whole controls. Exported publications support custom CSS selectors including `.chapter-title`, `.message`, `.message-metadata`, `.message-avatar`, `.message-speaker`, `.message-timestamp`, `.message-number`, `.message-text`, `.user-message`, `.character-message`, and `.system-message`.
+
+Run `npm run test:epub` to validate synthetic exports with EPUBCheck 5.4.0. Install the validator on PATH or set `EPUBCHECK_JAR` to its jar file with Java available on PATH. Reader acceptance also requires importing a synthetic export into Apple Books, Kobo, Calibre, and Send to Kindle.
