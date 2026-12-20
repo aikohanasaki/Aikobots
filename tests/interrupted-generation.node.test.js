@@ -68,6 +68,7 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
         clearPendingStreamingSqliteMutation: () => {},
         pausedGenerationRecoveries: new Map(),
         toastr: { warning: () => { calls.push('pending-notice'); } },
+        isChatSynchronized: () => true,
         unblockGeneration: () => { calls.push('unblock'); },
         playMessageSound() {}, generatedTextFiltered: () => true,
         swipe: async () => { throw new Error('must not auto-swipe'); },
@@ -259,6 +260,7 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
                 : [{ ...anchor, extra: type === 'continue' ? { generation: 'job' } : {},
                     swipe_info: type === 'swipe' ? [{ uuid: 'new-swipe' }] : [] }];
             const context = vm.createContext({
+                isChatSynchronized: () => true,
                 console: { warn: (...args) => warnings.push(args) },
                 streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
                 chat: structuredClone(committedChat), // Optimistic local markers do not prove persistence.
@@ -487,6 +489,7 @@ function setupRecoveryConflict() {
     context.power_user.trim_spaces = true;
     let replies;
     Object.assign(context, {
+        requireChatRecovery: reason => assert.equal(reason, 'placement'),
         AbortSignal, PromptReasoning: { getLatestPrefix: () => '' },
         streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
         pendingGenerationAdmissions: new Set(), hasActiveMessageEditSession: () => false,
@@ -582,6 +585,7 @@ test('unsafe recovery targets open conflict resolution without cancellation or e
             findGenerationRecoveryForCurrentChat: async () => pending,
             isSameGenerationRecoveryChatIdentity: () => true, getGenerationRecoveryChatIdentity: () => ({}),
             isGenerationRecoveryApplied: () => false, t: strings => strings.join(''), getRequestHeaders: () => ({}),
+            isChatSynchronized: () => true,
             resolveGenerationConflict: async record => calls.push(record.generationId),
             console: { warn() { assert.fail('recovery must not throw'); } },
         });
@@ -620,6 +624,7 @@ test('authoritative reload reports failure through its mutex for direct and grou
         let loaded = false;
         const context = vm.createContext({
             selected_group: group ? 'group' : null, this_chid: 0, chat: [],
+            isChatSynchronized: () => true, resumeChatRecovery() {},
             deferredAuthoritativeReloadChatIdentity: null,
             deferChatReloadForMessageEdit: () => false, isLoaderVisible: () => true,
             preserveNeutralChat() {}, clearChat: async () => {}, refreshSwipeButtons() {},
@@ -631,6 +636,10 @@ test('authoritative reload reports failure through its mutex for direct and grou
         assert.equal(await context.reloadCurrentChat(), false);
         loaded = true;
         assert.equal(await context.reloadCurrentChat(), true);
+        context.isChatSynchronized = () => false;
+        assert.equal(await context.reloadCurrentChat({ flushPendingSave: false }), false);
+        assert.equal(await context.reloadCurrentChatUnsafe({ discardMessageEdit: true }), false);
+        context.isChatSynchronized = () => true;
         context.reloadChatMutex.isBusy = true;
         assert.equal(await context.reloadCurrentChat(), undefined);
     }
@@ -683,4 +692,180 @@ test('generation cleanup refreshes stale top-bar actions while preserving group 
         }
         assert.equal(buttons.search.disabled, mode === 'no-chat');
     }
+});
+
+test('Keep defers generation placement before flushing or acknowledging output', async () => {
+    const { context, pending } = setupRecoveryConflict();
+    context.isChatSynchronized = () => false;
+    context.flushDebouncedChatSave = () => assert.fail('flushed during Keep');
+    context.clearPendingGeneration = () => assert.fail('forgot pending output');
+    await context.resolveGenerationConflict(pending);
+});
+
+test('recovery keeps drafts on dismissal, failed reads, and edits during replacement', async () => {
+    for (const choice of [null, 0, 1]) {
+        const state = { key: 'chat', reason: 'rejected', version: 0, drafts: new Set() };
+        let reads = 0;
+        let replacements = 0;
+        const context = vm.createContext({
+            recovery: state, getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => 5,
+            chatRevisionOperationQueue: Promise.resolve(), chat_metadata: {},
+            showRecoveryWarning() {}, recoveryDrafts: () => ['text'], hasRecoveryWork: () => true,
+            Popup: { show: { confirm: async () => choice } }, POPUP_RESULT: { AFFIRMATIVE: 1 },
+            t: parts => parts.join(''), toastr: { error() {}, info() {}, success() {} },
+            is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
+            hasActiveSwipeOperation: () => false, messageEditSaveInFlight: false,
+            getInitialChatDisplayCount: () => 10, chunkedPayloadIncludesLatestTail: () => true,
+            fetchChunkedChat: async () => {
+                if (++reads === 1) throw new Error('offline');
+                if (reads === 2) state.version++;
+                return { revisionChatKey: 'chat', chat_revision: 5, messages: [] };
+            },
+            validateChunkedChatPayload: payload => payload, isViewingLiveTail: () => true,
+            reloadChatMutex: { update: async () => { replacements++; return true; } },
+            resumePendingGenerationForCurrentChat() {}, chat: [],
+        });
+        vm.runInContext(declaration(script, 'async function recoverChat('), context);
+        await context.recoverChat(state);
+        assert.equal(context.recovery, state);
+        assert.equal(replacements, 0);
+        if (choice !== 1) {
+            assert.equal(state.kept, true);
+            assert.equal(reads, 0);
+        } else {
+            assert.equal(reads, 1);
+            await context.recoverChat(state, true);
+            assert.equal(replacements, 0);
+            await context.recoverChat(state, true);
+            assert.equal(replacements, 1);
+            assert.equal(context.recovery, null);
+        }
+    }
+});
+
+test('a required partial read retries once without adopting older or newer revisions', async () => {
+    for (const incoming of [4, 6]) {
+        let reads = 0;
+        let recoveries = 0;
+        const context = vm.createContext({
+            getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => 5,
+            isChatSynchronized: () => true, requireChatRecovery: () => recoveries++,
+            fetchChunkedChat: async () => {
+                reads++;
+                return { revisionChatKey: 'chat', header: { chat_revision: incoming } };
+            },
+        });
+        vm.runInContext(declaration(script, 'function matchesChatRevision(') + '\n'
+            + declaration(script, 'async function readCurrentRange('), context);
+        assert.equal(await context.readCurrentRange({ count: 1 }), null);
+        assert.equal(reads, 2);
+        assert.equal(recoveries, 1);
+    }
+});
+
+test('recovery waits for dispatched acknowledgements before fetching a replacement', async () => {
+    let finishWrite;
+    let revision = 5;
+    let reads = 0;
+    const state = { key: 'chat', reason: 'changed', version: 0, drafts: new Set() };
+    const context = vm.createContext({
+        recovery: state, getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => revision,
+        chatRevisionOperationQueue: new Promise(resolve => { finishWrite = resolve; }), chat_metadata: {},
+        showRecoveryWarning() {}, recoveryDrafts: () => [], hasRecoveryWork: () => false,
+        t: parts => parts.join(''), toastr: { error() {}, info() {}, success() {} },
+        is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
+        hasActiveSwipeOperation: () => false, messageEditSaveInFlight: false,
+        getInitialChatDisplayCount: () => 10, chunkedPayloadIncludesLatestTail: () => true,
+        fetchChunkedChat: async () => {
+            reads++;
+            return { revisionChatKey: 'chat', chat_revision: revision, messages: [] };
+        },
+        validateChunkedChatPayload: payload => payload, isViewingLiveTail: () => true,
+        reloadChatMutex: { update: async ({ replacement }) => {
+            assert.equal(replacement.chat_revision, 6);
+            return true;
+        } },
+        resumePendingGenerationForCurrentChat() {}, chat: [],
+    });
+    vm.runInContext(declaration(script, 'async function recoverChat('), context);
+    const refresh = context.recoverChat(state);
+    await Promise.resolve();
+    assert.equal(reads, 0);
+    revision = 6;
+    finishWrite();
+    await refresh;
+    assert.equal(reads, 1);
+    assert.equal(context.recovery, null);
+});
+
+test('failed direct and group replacement restores detached drafts and loaded state', async () => {
+    for (const group of [null, 'group']) {
+        const state = { key: 'chat' };
+        const draft = { value: 'synthetic draft' };
+        const original = [{ mes: 'synthetic message' }];
+        let nodes = [draft];
+        const context = vm.createContext({
+            structuredClone, recovery: state, getActiveChatRevisionKey: () => 'chat',
+            chat: original.slice(), chat_metadata: { marker: 5 }, chatLoadState: { tailCount: 1 },
+            getChatSaveRevision: () => 5, setChatSaveRevision() {},
+            activeChatRevisionIdentity: 'identity', activeChatRevisionOpaqueKey: 'chat',
+            chat_create_date: '', activeMessageEditSession: { messageUuid: 'message' }, this_edit_mes_id: 0,
+            visibleChatStartId: 0, visibleChatEndId: 0, chatSaveDirty: true, chatSaveRequestOptions: {},
+            extension_prompts: {}, pendingSqliteAutoEditMessage: null, deferredAuthoritativeReloadChatIdentity: null,
+            capturePendingMetadataSave: () => null, restorePendingMetadataSave() {},
+            chatElement: {
+                scrollTop: () => 0,
+                children: () => ({ detach: () => { const previous = nodes; nodes = []; return previous; }, remove: () => { nodes = []; } }),
+                append: previous => { nodes = previous; return { scrollTop() {} }; },
+            },
+            cancelPendingSqliteAutoEditSave() {}, deferChatReloadForMessageEdit: () => false,
+            isLoaderVisible: () => true, preserveNeutralChat() {},
+            clearChat: async () => {},
+            selected_group: group, this_chid: 0, getGroupChat: async () => false, loadCharacterChat: async () => false,
+        });
+        vm.runInContext(declaration(script, 'export async function reloadCurrentChatUnsafe('), context);
+        assert.equal(await context.reloadCurrentChatUnsafe({ replacement: {}, authorization: state }), false);
+        assert.equal(context.chat[0], original[0]);
+        assert.equal(nodes[0], draft);
+        assert.equal(context.chat_metadata.marker, 5);
+        assert.equal(context.this_edit_mes_id, 0);
+    }
+});
+
+test('queued message updates preserve visibility applied before dispatch', async () => {
+    const message = { mes: 'edited', is_system: false };
+    const state = { ...message };
+    let body;
+    const context = vm.createContext({
+        CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+        t: parts => parts.join(''), getSqliteChatMutationEndpoint: () => '/update',
+        getCurrentSqliteChatMutationOwnerFields: () => ({}), chat: [state],
+        findMessageByAikobotsUuid: () => ({ ok: true, message: state }),
+        getChatSaveSessionId: () => 'session', getConfiguredLongChatDisplayCount: () => 10,
+        queueAcknowledgedChatRevisionRequest: async factory => {
+            state.is_system = true;
+            body = factory({ baseRevision: 6, operationId: 'operation' }).body;
+            return { outcome: 'saved', response: { ok: true }, responseData: {} };
+        },
+    });
+    vm.runInContext(declaration(script, 'async function saveSqliteChatMutation('), context);
+    assert.equal(await context.saveSqliteChatMutation('update', { message_uuid: 'message', message }), 'saved');
+    assert.equal(body.message.is_system, true);
+    assert.equal(body.message.mes, 'edited');
+    assert.equal(body.base_revision, 6);
+    assert.equal(message.is_system, false);
+});
+
+test('deferred recovery remembers completion while the coordinator is busy', async () => {
+    let resumed = 0;
+    const state = { waiting: true, busy: true };
+    const context = vm.createContext({ recovery: state, recoverChat: async () => { resumed++; } });
+    vm.runInContext(declaration(script, 'function resumeChatRecovery('), context);
+    context.resumeChatRecovery();
+    assert.equal(state.resumeRequested, true);
+    assert.equal(resumed, 0);
+    state.busy = false;
+    context.resumeChatRecovery();
+    context.resumeChatRecovery();
+    assert.equal(resumed, 1);
 });

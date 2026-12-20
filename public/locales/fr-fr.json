@@ -7079,5 +7079,13 @@
     "Generating ePub…": "Création de l’ePub…",
     "Invalid ePub CSS.": "CSS ePub non valide.",
     "Title is required.": "Le titre est obligatoire.",
-    "Choose an available chapter strategy.": "Choisissez une méthode de découpage disponible."
+    "Choose an available chapter strategy.": "Choisissez une méthode de découpage disponible.",
+    "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Discussion désynchronisée. Enregistrement et insertion des réponses en pause. Les réponses en attente expirent après 7 jours.",
+    "Retry pending save": "R?essayer l?enregistrement en attente",
+    "This save may already have committed. Retrying may apply the original change.": "Cet enregistrement a peut-?tre d?j? ?t? effectu?. R?essayer peut appliquer la modification initiale.",
+    "Copy draft": "Copier le brouillon",
+    "Keep my changes": "Conserver mes modifications",
+    "Chat refreshed. The last action was rejected. Please retry it.": "Discussion actualisée. La dernière action a été refusée. Réessayez.",
+    "Chat refreshed. Check whether your change was saved before retrying.": "Discussion actualisée. Vérifiez si la modification a été enregistrée avant de réessayer.",
+    "Chat refresh failed. Please retry.": "Échec de l’actualisation de la discussion. Réessayez."
 }

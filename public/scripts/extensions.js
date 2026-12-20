@@ -75,6 +75,21 @@ let pendingMetadataSave = null;
 let metadataSaveInFlight = null;
 let metadataSaveVersion = 0;
 
+/** Includes failed writes queued for another attempt. */
+export function hasPendingMetadataSave() {
+    return Boolean(pendingMetadataSave || metadataSaveInFlight);
+}
+
+/** Retain a queued metadata write while a recovery replacement is staged. */
+export function capturePendingMetadataSave() {
+    return pendingMetadataSave;
+}
+
+/** Restore a paused metadata write after a failed replacement. */
+export function restorePendingMetadataSave(save) {
+    if (save) pendingMetadataSave ||= save;
+}
+
 export function cancelDebouncedMetadataSave() {
     ++metadataSaveVersion;
     if (saveMetadataTimeout) {

@@ -76,7 +76,7 @@ export async function withStmbMemoryTransaction(request, sqlitePath, callback) {
                 await reconcileStmbMemory(request.user, db, operation);
                 if (['saved', 'applied'].includes(operation.state)) {
                     await request.activeSessionOperation?.assertAllowed();
-                    applyStmbProgress(db, operation);
+                    applyStmbProgress(db, operation, request.body.save_session_id);
                     return { ...buildStmbOperationResult(db, operation), memorySaved: true, operation: publicStmbOperation(operation), replayed: true };
                 }
                 if (operation.state !== 'prepared') throw stmbOperationConflict();
@@ -97,7 +97,7 @@ export async function withStmbMemoryTransaction(request, sqlitePath, callback) {
             await reconcileStmbMemory(request.user, db, operation);
             if (operation.state !== 'saved') throw stmbOperationConflict();
             await request.activeSessionOperation?.assertAllowed();
-            applyStmbProgress(db, operation);
+            applyStmbProgress(db, operation, request.body.save_session_id);
             return { ...result, ...buildStmbOperationResult(db, operation), memorySaved: true, operation: publicStmbOperation(operation) };
         } finally { db.close(); }
     }));
@@ -182,7 +182,7 @@ export async function resolveStmbOperations(request, sqlitePath) {
             if (action === 'retry') {
                 if (operation.kind === 'rollback') {
                     // Rollbacks retain their broader deletion and book preconditions.
-                    await executeStmbRollback(request.user, db, operation, transaction);
+                    await executeStmbRollback(request.user, db, operation, transaction, request.body.save_session_id);
                 } else {
                     if (operation.data.started) await reconcileStmbMemory(request.user, db, operation);
                     if (operation.state === 'prepared' && !operation.data.started) {
@@ -194,7 +194,7 @@ export async function resolveStmbOperations(request, sqlitePath) {
                     await reconcileStmbMemory(request.user, db, operation);
                     if (!['saved', 'applied'].includes(operation.state)) throw stmbOperationConflict('StmbRecoverySavedEntriesChanged');
                     await request.activeSessionOperation?.assertAllowed();
-                    applyStmbProgress(db, operation);
+                    applyStmbProgress(db, operation, request.body.save_session_id);
                 }
             } else if (action === 'ack-effects' && operation.state === 'applied') {
                 operation.data.effectsPending = false;

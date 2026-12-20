@@ -87,18 +87,21 @@ test('the revision queue applies acknowledged effects before releasing later sav
     let revision = 1;
     let marker = 0;
     let dispatched = 0;
+    let synced = true;
     const context = vm.createContext({
         chatRevisionOperationQueue: Promise.resolve(),
+        isChatSynchronized: () => synced,
+        requireChatRecovery: () => { synced = false; },
         uuidv4: () => 'request',
         getActiveChatRevisionKey: () => 'chat',
         getChatSaveRevision: () => revision,
         getChatSaveSessionId: () => 'session',
         getRequestHeaders: () => ({}),
         CHAT_SAVE_REQUEST_RETRY_DELAY_MS: 0,
-        structuredClone,
+        structuredClone, AbortSignal,
         console: { debug() {} },
         fetch: async () => ({ ok: true, json: async () => ({ status: 'noop', chat_revision: ++dispatched + 1 }) }),
-        adoptChatSaveRevision: ({ incomingRevision, allowAdvance }) => { if (allowAdvance) revision = incomingRevision; },
+        adoptChatSaveRevision: ({ incomingRevision, allowAdvance }) => { if (allowAdvance) revision = incomingRevision; return { adopted: allowAdvance }; },
     });
     const queue = vm.runInContext(script.slice(start, end).replaceAll('export ', '') + '; queueAcknowledgedChatRevisionRequest', context);
     const first = queue(() => ({ url: 'save', body: {}, onAcknowledged: () => { marker = 2; } }));
@@ -107,8 +110,32 @@ test('the revision queue applies acknowledged effects before releasing later sav
         assert.equal(marker, 2);
         return { url: 'save', body: {}, onAcknowledged: () => false };
     });
-    await Promise.all([first, second]);
+    const third = queue(() => assert.fail('must not dispatch stale save'));
+    const [, refused, blocked] = await Promise.all([first, second, third]);
     assert.equal(revision, 2);
+    assert.equal(refused.outcome, 'saved_requires_sync');
+    assert.equal(blocked.outcome, 'blocked');
+    assert.equal(blocked.response, null);
+    synced = true;
+    revision = 3;
+    assert.equal((await queue(() => ({ url: 'save' }))).outcome, 'saved');
+    context.fetch = async () => ({ ok: true, json: async () => ({ chat_revision: 8 }) });
+    assert.equal((await queue(() => ({ url: 'save' }))).outcome, 'saved_requires_sync');
+    assert.equal(revision, 4);
+    synced = true;
+    let attempts = 0;
+    context.fetch = async () => ({ ok: true, json: async () => { attempts++; return {}; } });
+    assert.equal((await queue(() => ({ url: 'save' }))).outcome, 'uncertain');
+    assert.equal(attempts, 2);
+    synced = true;
+    context.fetch = async () => ({ ok: false, status: 409, json: async () => ({ error: 'stale_revision' }) });
+    assert.equal((await queue(() => ({ url: 'save' }))).outcome, 'rejected');
+    synced = true;
+    context.delay = async () => {};
+    context.console.warn = () => {};
+    const stale = context.fetch;
+    context.fetch = async () => { context.fetch = stale; throw new Error('lost response'); };
+    assert.equal((await queue(() => ({ url: 'save' }))).outcome, 'uncertain');
 });
 
 test('memory job cleanup preserves uncertain operations and resumes confirmed saves before generation', async () => {
@@ -159,3 +186,55 @@ test('acknowledged memory progress preserves newer local selections and refuses 
     assert.equal(hidden, 1);
 });
 
+
+test('a dispatched save acknowledges after recovery pauses the queue, and delivery retries exhaust the budget', async () => {
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const start = script.indexOf('export function queueAcknowledgedChatRevisionRequest(');
+    const end = script.indexOf('function getSyncCurrentChatCooldownSeconds(', start);
+    let revision = 5;
+    let synced = true;
+    let now = 0;
+    let pending;
+    let release;
+    const dispatched = new Promise(resolve => { release = resolve; });
+    let acknowledge;
+    const response = new Promise(resolve => { acknowledge = resolve; });
+    const requests = [];
+    const context = vm.createContext({
+        chatRevisionOperationQueue: Promise.resolve(),
+        isChatSynchronized: () => synced,
+        requireChatRecovery: (reason, request) => { synced = false; pending = request; },
+        uuidv4: () => 'request',
+        getActiveChatRevisionKey: () => 'chat',
+        getChatSaveRevision: () => revision,
+        getChatSaveSessionId: () => 'session',
+        getRequestHeaders: () => ({}),
+        structuredClone, AbortSignal,
+        Date: { now: () => now },
+        delay: async ms => { now += ms; },
+        console: { debug() {}, warn() {} },
+        fetch: async () => { release(); return response; },
+        adoptChatSaveRevision: ({ incomingRevision }) => { revision = incomingRevision; return { adopted: true }; },
+    });
+    const queue = vm.runInContext(script.slice(start, end).replaceAll('export ', '') + '; queueAcknowledgedChatRevisionRequest', context);
+    const first = queue(() => ({ url: 'save', body: {} }));
+    await dispatched;
+    synced = false;
+    const second = queue(() => assert.fail('new dispatch while paused'));
+    acknowledge({ ok: true, json: async () => ({ chat_revision: 6 }) });
+    assert.equal((await first).outcome, 'saved');
+    assert.equal((await second).outcome, 'blocked');
+    assert.equal(revision, 6);
+    synced = true;
+    context.fetch = async (url, options) => {
+        requests.push(options.body);
+        throw new Error('offline');
+    };
+    const exhausted = await queue(({ operationId, baseRevision }) => ({ url: 'save', body: { operationId, baseRevision } }));
+    assert.equal(exhausted.outcome, 'uncertain');
+    assert.equal(now, 180000);
+    assert.ok(requests.length > 1);
+    assert.equal(new Set(requests).size, 1);
+    assert.equal(pending.baseRevision, 6);
+    assert.equal((await queue(() => assert.fail('must remain paused'))).outcome, 'blocked');
+});

@@ -954,9 +954,11 @@ describe('SQLite chat length handling', () => {
 
         try {
             const message = makeMultiSwipeAssistant();
+            message.is_system = true;
             await writeLogicalChat(chatPath, makeHeader({ chat_revision: 7 }), [message]);
 
             const updatedMessage = structuredClone(message);
+            updatedMessage.is_system = false;
             updatedMessage.mes = 'edited selected text';
             updatedMessage.swipes[1] = 'edited selected text';
             updatedMessage.swipe_info[1].extra.bias = null;
@@ -977,6 +979,7 @@ describe('SQLite chat length handling', () => {
             const savedMessage = (await getLogicalChatData(chatPath))[1];
             expect(payload.chat_revision).toBe(8);
             expect(savedMessage.mes).toBe('edited selected text');
+            expect(savedMessage.is_system).toBe(true);
             expect(savedMessage.swipes[1]).toBe('edited selected text');
             expect(savedMessage.swipe_info[1].aikobots_swipe_uuid).toBe(message.swipe_info[1].aikobots_swipe_uuid);
             expect(savedMessage.swipes[0]).toBe(message.swipes[0]);

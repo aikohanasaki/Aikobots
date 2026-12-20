@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +35,9 @@ test('durable progress survives reopening and acknowledges the same save only on
     const second = await loadDb(file);
     try {
         assert.equal(readStmbOperations(second)[0].id, operation.id);
-        applyStmbProgress(second, operation);
+        const sessionId = '33333333-3333-4333-8333-333333333333';
+        applyStmbProgress(second, operation, sessionId);
+        assert.equal(getChatHeader(second).last_save_session_id, sessionId);
         applyStmbProgress(second, operation);
         assert.equal(getChatHeader(second).chat_revision, 2);
         assert.equal(getChatHeader(second).chat_metadata.STMemoryBooks.highestMemoryProcessed, 2);
@@ -148,4 +152,46 @@ test('authoritative truncation journals actual removal but not a no-op', async t
     } });
     assert.deepEqual(readStmbOperations(db)[0].data.deleted, messages.slice(3).map(message => message.aikobots_message_uuid));
     assert.deepEqual(getMessageRange(db, 0, 3).map(message => message.aikobots_message_uuid), messages.slice(0, 3).map(message => message.aikobots_message_uuid));
+});
+
+test('independent workers serialize delete and truncate and replay the winning receipt', async t => {
+    const { db, file, messages } = await createChat(t);
+    setMessages(db, [getChatHeader(db), ...messages.map(({ swipes, ...row }) => row)]);
+    const run = async index => {
+        const session = '33333333-3333-4333-8333-333333333333';
+        const body = {
+            base_revision: 1, save_session_id: session, operation_id: messages[index].aikobots_message_uuid,
+            ...(index ? { message_uuid: messages[3].aikobots_message_uuid } : { branch_point_uuid: messages[2].aikobots_message_uuid }),
+        };
+        const source = `
+            const { setConfigFilePath } = await import('./src/util.js');
+            setConfigFilePath('config.yaml');
+            const { withChatSaveLock } = await import('./src/chat-storage.js');
+            const { deleteSqliteMessageByUuid, truncateSqliteChatAfterUuid } = await import('./src/endpoints/chats.js');
+            const filePath = process.env.CHAT_TEST_PATH;
+            const requestBody = JSON.parse(process.env.CHAT_TEST_BODY);
+            const action = requestBody.message_uuid ? deleteSqliteMessageByUuid : truncateSqliteChatAfterUuid;
+            try {
+                const result = await withChatSaveLock(filePath, () => action({
+                    filePath, requestBody, saveSessionId: requestBody.save_session_id, displayCount: 10,
+                }));
+                console.log('decision=' + (result.duplicate_operation ? 'replay' : 'saved'));
+            } catch (err) {
+                if (err.error !== 'stale_revision') throw err;
+                console.log('decision=stale');
+            }
+        `;
+        const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', source], {
+            cwd: new URL('../', import.meta.url), timeout: 60000,
+            env: { ...process.env, CHAT_TEST_PATH: file, CHAT_TEST_BODY: JSON.stringify(body) },
+        });
+        return stdout.match(/decision=(\w+)/)?.[1];
+    };
+    const results = await Promise.all([run(0), run(1)]);
+    assert.deepEqual([...results].sort(), ['saved', 'stale']);
+    const winner = results.indexOf('saved');
+    assert.equal(await run(winner), 'replay');
+    assert.equal(getChatHeader(db).chat_revision, 2);
+    assert.deepEqual(getMessageRange(db, 0, 5).map(m => m.aikobots_message_uuid),
+        messages.filter((_, i) => i < 3 || (winner === 1 && i === 4)).map(m => m.aikobots_message_uuid));
 });

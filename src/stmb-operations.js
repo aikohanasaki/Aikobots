@@ -1,3 +1,4 @@
+import { isValidAikobotsUuid } from '../public/scripts/chat-identities.js';
 import { randomUUID } from 'node:crypto';
 import { fingerprintStmbSource } from '../public/scripts/stmb-source.js';
 import { getChatHeader, getLogicalMessageRowByUuid, getMessageRange, getMetadata, setMetadata } from './sqlite-manager.js';
@@ -72,8 +73,15 @@ export function validateStmbOperationSource(db, operation) {
     return { source, header, markers };
 }
 
+/** Attribute only a client-initiated progress change. Background recovery has no session. */
+export function advanceStmbRevision(header, sessionId) {
+    header.chat_revision = Number(header.chat_revision || 0) + 1;
+    if (typeof sessionId === 'string' && isValidAikobotsUuid(sessionId)) header.last_save_session_id = sessionId;
+    else delete header.last_save_session_id;
+}
+
 /** Commits the processed marker and receipt together without rewriting messages. */
-export function applyStmbProgress(db, operation) {
+export function applyStmbProgress(db, operation, sessionId = null) {
     if (operation.state === 'applied') return;
     const { source, header, markers } = validateStmbOperationSource(db, operation);
     header.chat_metadata ||= {};
@@ -85,8 +93,7 @@ export function applyStmbProgress(db, operation) {
         delete header.chat_metadata.STMemoryBooks.sceneStart;
         delete header.chat_metadata.STMemoryBooks.sceneEnd;
     }
-    header.chat_revision = Number(header.chat_revision || 0) + 1;
-    delete header.last_save_session_id;
+    advanceStmbRevision(header, sessionId);
     delete header.id;
     delete header.order_index;
     db.run('BEGIN IMMEDIATE');

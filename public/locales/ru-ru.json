@@ -7093,5 +7093,13 @@
     "Generating ePub…": "Создание ePub…",
     "Invalid ePub CSS.": "Недопустимый CSS ePub.",
     "Title is required.": "Требуется название.",
-    "Choose an available chapter strategy.": "Выберите доступный способ создания глав."
+    "Choose an available chapter strategy.": "Выберите доступный способ создания глав.",
+    "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Чат не синхронизирован. Сохранение и вставка ответов приостановлены. Срок хранения ожидающих ответов — 7 дней.",
+    "Retry pending save": "????????? ????????? ??????????",
+    "This save may already have committed. Retrying may apply the original change.": "????????? ??? ????? ???? ?????????. ????????? ??????? ????? ????????? ???????? ?????????.",
+    "Copy draft": "Копировать черновик",
+    "Keep my changes": "Оставить мои изменения",
+    "Chat refreshed. The last action was rejected. Please retry it.": "Чат обновлён. Последнее действие отклонено. Повторите его.",
+    "Chat refreshed. Check whether your change was saved before retrying.": "Чат обновлён. Перед повторной попыткой проверьте, сохранились ли изменения.",
+    "Chat refresh failed. Please retry.": "Не удалось обновить чат. Повторите попытку."
 }

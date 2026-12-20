@@ -3126,6 +3126,7 @@ function applyMessageUpdatePayload(existingMessage, requestBody) {
 
     if (requestBody.mutation_type === 'ordinary_text_edit') {
         assertOrdinaryTextEditPreservesSwipes(existingMessage, updatedMessage, requestBody.selected_swipe_uuid);
+        updatedMessage.is_system = existingMessage.is_system;
     }
 
     updatedMessage[AIKOBOTS_MESSAGE_UUID_KEY] = targetUuid;

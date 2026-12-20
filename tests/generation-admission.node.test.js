@@ -33,6 +33,7 @@ function makeContext() {
         pendingGenerationAdmissions: new Map(), toastr: { info() {}, clear() {} },
         console: { debug() {}, warn() {} },
         CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+        isChatSynchronized: () => true,
         chatRevisionOperationQueue: Promise.resolve(),
         chat_metadata: {}, chat: [{ mes: 'original tail' }], generationPreparationMetadata: new WeakMap(),
         t: (strings, ...values) => strings.reduce((text, part, i) => text + part + (values[i] ?? ''), ''),
@@ -181,6 +182,7 @@ test('Generate bypasses the ping and reaches group generation, with Stop releasi
     const messages = [{ mes: 'Synthetic existing message', is_user: true }];
     const context = vm.createContext({
         setTimeout, clearTimeout, AbortController, AbortSignal,
+        isChatSynchronized: () => true, resumeChatRecovery() {},
         selected_group: 'synthetic-group', is_group_generating: false,
         isCurrentCharacterChatTemporary: () => false, hideSwipeButtons() {},
         generateGroupWrapper: (_dryRun, _type, { signal }) => new Promise((_resolve, reject) => {
@@ -683,4 +685,16 @@ test('recovery discovery cannot resume a job with pending or confirmed cancellat
     context.fetchGenerationResponse = context.fetch;
     vm.runInContext(section(script, 'async function getServerGenerationRecoveries(', '/** Detects a chat mutation'), context);
     assert.equal((await context.getServerGenerationRecoveries()).length, 0);
+});
+
+test('generation rechecks synchronization after queued preparation writes', async () => {
+    const { context } = makeContext();
+    const source = context.getServerGenerationSource();
+    let synced = true;
+    context.isChatSynchronized = () => synced;
+    context.flushDebouncedChatSave = async () => {
+        synced = false;
+        return 'saved';
+    };
+    await assert.rejects(context.queueGenerationAdmission(source, () => assert.fail('admitted stale source')), /chat changed/);
 });

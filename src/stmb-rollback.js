@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getChatHeader, getLogicalMessageRowByUuid, getMetadata, setMetadata } from './sqlite-manager.js';
-import { stmbOperationConflict, writeStmbOperation } from './stmb-operations.js';
+import { advanceStmbRevision, stmbOperationConflict, writeStmbOperation } from './stmb-operations.js';
 import { assertLorebookCheckoutForManagement, getCanonicalLorebookName, getLorebookForManagement } from './lorebook-repository.js';
 import { getStmbMemoryRole, hasStmbSharedRoles } from '../public/scripts/stmb-group-policy.js';
 import { SIDE_PROMPT_HISTORY_KEY } from '../public/scripts/stmb-sideprompt-history.js';
@@ -277,7 +277,7 @@ export function planStmbChatCopyBook(book, { sourceChatId, targetChatId, boundar
 }
 
 /** Executes a prevalidated rollback with per-book before/after hashes for crash recovery. */
-export async function executeStmbRollback(user, db, operation, transaction) {
+export async function executeStmbRollback(user, db, operation, transaction, sessionId = null) {
     if (['applied', 'discarded'].includes(operation.state)) return;
     const header = getChatHeader(db);
     const baseline = header.chat_metadata?.STMemoryBooks || {};
@@ -320,8 +320,7 @@ export async function executeStmbRollback(user, db, operation, transaction) {
         else markers.highestMemoryProcessed = highest;
         delete markers.highestMemoryProcessedManuallySet;
     }
-    header.chat_revision = Number(header.chat_revision || 0) + 1;
-    delete header.last_save_session_id;
+    advanceStmbRevision(header, sessionId);
     delete header.id;
     delete header.order_index;
     db.run('BEGIN IMMEDIATE');

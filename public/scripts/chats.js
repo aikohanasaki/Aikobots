@@ -559,7 +559,7 @@ async function updateServerChatMessageVisibility(start, end, unhide, nameFilter 
             unhide: Boolean(unhide),
             name_filter: String(nameFilter || '').trim(),
         };
-        const { response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
+        const { outcome, response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
             url: isGroupChat ? '/api/chats/group/message-visibility' : '/api/chats/message-visibility',
             method: 'POST',
             headers: getRequestHeaders(),
@@ -570,7 +570,14 @@ async function updateServerChatMessageVisibility(start, end, unhide, nameFilter 
                 base_revision: baseRevision,
                 save_session_id: saveSessionId,
             },
+            onAcknowledged: () => {
+                if (getCurrentChatId() !== operationChatId || selected_group !== operationGroupId) return false;
+                applyLoadedChatMessageVisibility(start, end, !unhide, nameFilter);
+                return true;
+            },
         }));
+        if (outcome === 'saved_requires_sync') return CHAT_MESSAGE_VISIBILITY_SAVE_RESULT.SAVED;
+        if (outcome !== 'saved' && outcome !== 'failed') return CHAT_MESSAGE_VISIBILITY_SAVE_RESULT.STALE;
 
         if (!response.ok) {
             try {
@@ -590,7 +597,6 @@ async function updateServerChatMessageVisibility(start, end, unhide, nameFilter 
             if (responseData?.storageMode || responseData?.storage_mode) {
                 setCurrentChatStorageMode(responseData.storageMode || responseData.storage_mode);
             }
-            applyLoadedChatMessageVisibility(start, end, !unhide, nameFilter);
         }
         return CHAT_MESSAGE_VISIBILITY_SAVE_RESULT.SAVED;
     } catch (error) {

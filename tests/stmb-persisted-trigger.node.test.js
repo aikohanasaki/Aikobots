@@ -201,6 +201,7 @@ test('non-streaming replies notify persistence only after a successful save', as
         const calls = [];
         const identity = { groupId: '', characterId: '0', chatId: 'chat-A' };
         const context = vm.createContext({
+            isChatSynchronized: () => true,
             replyResult: { messageId: 7, type: 'normal' }, generationId: 'synthetic-job', type: 'normal',
             getActiveChatIdentity: () => ({ ...identity }),
             event_types, eventSource: { emit: async (event, _id, _type, persistedIdentity) => {

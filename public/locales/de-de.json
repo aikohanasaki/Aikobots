@@ -7018,5 +7018,13 @@
     "Generating ePub…": "ePub wird erstellt…",
     "Invalid ePub CSS.": "Ungültiges ePub-CSS.",
     "Title is required.": "Ein Titel ist erforderlich.",
-    "Choose an available chapter strategy.": "Wähle eine verfügbare Kapitelstrategie."
+    "Choose an available chapter strategy.": "Wähle eine verfügbare Kapitelstrategie.",
+    "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Chat nicht synchron. Speichern und Einfügen von Antworten pausiert. Ausstehende Antworten verfallen nach 7 Tagen.",
+    "Retry pending save": "Ausstehenden Speichervorgang erneut versuchen",
+    "This save may already have committed. Retrying may apply the original change.": "Dieser Speichervorgang wurde m?glicherweise bereits abgeschlossen. Ein erneuter Versuch kann die urspr?ngliche ?nderung anwenden.",
+    "Copy draft": "Entwurf kopieren",
+    "Keep my changes": "Meine Änderungen behalten",
+    "Chat refreshed. The last action was rejected. Please retry it.": "Chat aktualisiert. Die letzte Aktion wurde abgelehnt. Bitte erneut versuchen.",
+    "Chat refreshed. Check whether your change was saved before retrying.": "Chat aktualisiert. Prüfe vor dem erneuten Versuch, ob die Änderung gespeichert wurde.",
+    "Chat refresh failed. Please retry.": "Chat konnte nicht aktualisiert werden. Bitte erneut versuchen."
 }

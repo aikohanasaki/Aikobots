@@ -65,6 +65,37 @@ afterAll(() => {
     fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
+describe.each(['worlds', 'shared-worlds'])('chapter export with the %s index', directory => {
+    const readChapters = () => getLorebookForManagement(user, templateName, false, 'user', { rejectSecureShadow: true });
+    let indexPath;
+
+    beforeEach(() => {
+        indexPath = path.join(tempRoot, '_secure', directory, 'index.json');
+        fs.mkdirSync(path.dirname(indexPath), { recursive: true });
+    });
+
+    it('allows ordinary books with absent or empty indexes', () => {
+        expect(readChapters().metadata.storage).toBe('user');
+        fs.writeFileSync(indexPath, '{"version":1,"books":{}}');
+        expect(readChapters().metadata.storage).toBe('user');
+    });
+
+    it.each(['{', '{"books":[]}'])('rejects a malformed index (%#)', contents => {
+        fs.writeFileSync(indexPath, contents);
+        expect(readChapters).toThrow('Lorebook catalog is unavailable.');
+    });
+
+    it('rejects an unreadable index', () => {
+        fs.mkdirSync(indexPath);
+        expect(readChapters).toThrow('Lorebook catalog is unavailable.');
+    });
+
+    it('rejects a legacy name even if its ownership metadata is invalid', () => {
+        fs.writeFileSync(indexPath, JSON.stringify({ books: { [`${templateName}.json`]: null } }));
+        expect(readChapters).toThrow('Lorebook not available.');
+    });
+});
+
 describe('designated ordinary template lorebooks', () => {
     it('remains editable but blocks rename, deletion, promotion, generation, and STMB use', async () => {
         await saveRecommendedChatSetup(user, card, {

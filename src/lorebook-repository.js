@@ -2198,16 +2198,23 @@ export function listLorebooksForManagement(user) {
     return items.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Fails closed instead of treating an unreadable index as a successful empty catalog. */
+/** Only an absent index represents an uninitialized catalog. */
+function readSecureIndexBooksStrict(indexPath) {
+    try {
+        const index = readJsonFileSync(indexPath);
+        if (isPlainObject(index?.books)) return index.books;
+    } catch (error) {
+        if (error?.code === 'ENOENT') return {};
+    }
+    throw new LorebookRepositoryError('LorebookCatalogUnavailable', 'Lorebook catalog is unavailable.', 503);
+}
+
+/** Read both catalogs with normalized universe metadata. */
 function readStandaloneUniverseIndexes() {
-    return [[getSecureIndexPath(), normalizeSecureIndexBooks], [getSharedSecureIndexPath(), normalizeSharedSecureIndexBooks]].map(([indexPath, normalize]) => {
-        if (!fs.existsSync(indexPath)) return { books: {} };
-        try {
-            const index = readJsonFileSync(indexPath);
-            if (index?.books && typeof index.books === 'object' && !Array.isArray(index.books)) return { books: normalize(index.books) };
-        } catch { /* Return a content-free error below. */ }
-        throw new LorebookRepositoryError('LorebookCatalogUnavailable', 'Lorebook catalog is unavailable.', 503);
-    });
+    return [
+        { books: normalizeSecureIndexBooks(readSecureIndexBooksStrict(getSecureIndexPath())) },
+        { books: normalizeSharedSecureIndexBooks(readSecureIndexBooksStrict(getSharedSecureIndexPath())) },
+    ];
 }
 
 /** Counts current owned lorebooks using only directory entries and index ownership. */
@@ -2448,13 +2455,19 @@ export function resolveLorebookWithMetadata(user, name, {
     rejectSecureShadow = false,
 } = {}) {
     const canonicalName = assertCanonicalName(name);
-    if (rejectSecureShadow && (getSecureIndexMetadata(canonicalName) || getSharedSecureIndexMetadata(canonicalName))) {
-        throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+    if (rejectSecureShadow) {
+        // Check names before normalization can discard malformed ownership metadata.
+        for (const indexPath of [getSecureIndexPath(), getSharedSecureIndexPath()]) {
+            const books = readSecureIndexBooksStrict(indexPath);
+            if (Object.keys(books).some(key => getCanonicalLorebookName(key) === canonicalName)) {
+                throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+            }
+        }
     }
     const dummyData = allowDummy ? { entries: {} } : null;
     const userRecord = getUserLorebookRecord(user.profile.handle, canonicalName);
-    const secureRecord = getSecureIndexEntry(canonicalName);
-    const sharedSecureRecord = getSharedSecureIndexEntry(canonicalName);
+    const secureRecord = rejectSecureShadow ? null : getSecureIndexEntry(canonicalName);
+    const sharedSecureRecord = rejectSecureShadow ? null : getSharedSecureIndexEntry(canonicalName);
     const preferredStorage = storage === 'secure' ? 'secure' : (storage === 'user' ? 'user' : null);
 
     const buildSecureResponse = (record) => ({

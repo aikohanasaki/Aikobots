@@ -192,7 +192,7 @@ import {
     validateMessageSwipeState,
 } from './scripts/chat-identities.js';
 
-import { canUseServerGenerationPreparation, cancelDebouncedMetadataSave, flushDebouncedMetadataSave, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, loadExtensionSettings, runGenerationInterceptors } from './scripts/extensions.js';
+import { canUseServerGenerationPreparation, cancelDebouncedMetadataSave, capturePendingMetadataSave, restorePendingMetadataSave, hasPendingMetadataSave, flushDebouncedMetadataSave, doDailyExtensionUpdatesCheck, extension_settings, initExtensions, loadExtensionSettings, runGenerationInterceptors } from './scripts/extensions.js';
 import { COMMENT_NAME_DEFAULT, CONNECT_API_MAP, executeSlashCommandsOnChatInput, initDefaultSlashCommands, isExecutingCommandsFromChatInput, pauseScriptExecution, stopScriptExecution, UNIQUE_APIS } from './scripts/slash-commands.js';
 import {
     tag_map,
@@ -1737,59 +1737,69 @@ export function getChatSaveSessionId() {
     return chatSaveSessionId;
 }
 
-export function warnStaleChatSave(errorData) {
-    const lastSaveSessionId = String(errorData?.last_save_session_id || '');
-    const currentSaveSessionId = getChatSaveSessionId();
-    const localRevision = getChatSaveRevision();
-    const serverRevision = Number(errorData?.current_revision);
-    const submittedBaseRevision = Number(errorData?.submitted_base_revision);
-    const sameSessionStale = lastSaveSessionId
-        && lastSaveSessionId === currentSaveSessionId
-        && Number.isInteger(serverRevision)
-        && serverRevision >= localRevision;
-    const canAdoptServerRevision = sameSessionStale && serverRevision > localRevision;
+/** A stale error supplies no proof that the browser incorporated a write. */
+export function warnStaleChatSave() {
+    requireChatRecovery('rejected');
+}
 
-    console.warn('Chat save rejected as stale', {
-        localRevision,
-        submittedBaseRevision: Number.isInteger(submittedBaseRevision) ? submittedBaseRevision : null,
-        serverRevision: Number.isInteger(serverRevision) ? serverRevision : null,
-        lastSaveSessionId: lastSaveSessionId || null,
-        currentSaveSessionId,
-        sameSessionStale,
-        adoptedServerRevision: canAdoptServerRevision,
-    });
+let recovery = null;
 
-    if (sameSessionStale) {
-        if (canAdoptServerRevision) {
-            adoptChatSaveRevision({ chatKey: getActiveChatRevisionKey(), incomingRevision: serverRevision, source: 'same_session_stale_conflict' });
+/** A persisted change may still require reconciliation before another action. */
+export function isChatSynchronized() {
+    return !recovery || (!recovery.replacement && recovery.key !== getActiveChatRevisionKey());
+}
+
+/** Stop dispatch synchronously. UI recovery runs after the caller settles. */
+function requireChatRecovery(reason, pendingRequest, minimumRevision = 0) {
+    if (!isChatSynchronized()) {
+        recovery.minimumRevision = Math.max(recovery.minimumRevision ?? 0, minimumRevision);
+        if (reason === 'uncertain') {
+            recovery.reason = reason;
+            if (pendingRequest) recovery.pendingRequest = pendingRequest;
         }
-        return { adoptedServerRevision: canAdoptServerRevision, sameSessionStale, localRevision, submittedBaseRevision, serverRevision, lastSaveSessionId, currentSaveSessionId };
+        return;
     }
-
-    const conflictMessage = lastSaveSessionId && lastSaveSessionId !== currentSaveSessionId
-        ? t`Another tab or browser session has a newer save. Close all other tabs/sessions before trying again.`
-        : t`This chat has a newer save. Close other tabs/sessions before trying again.`;
-
-    toastr.warning(conflictMessage, t`Chat save conflict`);
-    return { adoptedServerRevision: false, sameSessionStale: false, localRevision, submittedBaseRevision, serverRevision, lastSaveSessionId, currentSaveSessionId };
+    recovery = {
+        key: getActiveChatRevisionKey(), reason, pendingRequest, minimumRevision, version: 0, drafts: new Set(),
+        dirty: Boolean(isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()),
+    };
+    const pending = recovery;
+    setTimeout(() => void recoverChat(pending), 0);
 }
 
 /**
  * Serializes one revision-changing request and retries the same immutable operation after transport failures.
  * The next operation is released only after an HTTP acknowledgement has supplied the expected revision.
  */
-export function queueAcknowledgedChatRevisionRequest(requestFactory) {
-    const operationId = uuidv4();
+export function queueAcknowledgedChatRevisionRequest(requestFactory, retry = null) {
+    const operationId = retry?.operationId ?? uuidv4();
     const chatKey = getActiveChatRevisionKey();
     return queueChatRevisionOperation(async () => {
-        const baseRevision = getChatSaveRevision();
+        const blocked = { outcome: 'blocked', response: null, responseData: null, errorData: null, baseRevision: null, operationId };
+        const current = () => chatKey === getActiveChatRevisionKey();
+        if (!current() || (!isChatSynchronized() && (!retry || recovery.pendingRequest !== retry))) return blocked;
+        const baseRevision = retry?.baseRevision ?? getChatSaveRevision();
         const saveSessionId = getChatSaveSessionId();
-        const request = requestFactory({ baseRevision, operationId, saveSessionId, chatKey });
-        const requestBody = structuredClone(request.body || {});
-        let retryDelay = CHAT_SAVE_REQUEST_RETRY_DELAY_MS;
+        const request = retry?.request ?? requestFactory({ baseRevision, operationId, saveSessionId, chatKey });
+        if (request.requiresSync || (request.snapshotRevision !== undefined && request.snapshotRevision !== baseRevision)) {
+            requireChatRecovery('rejected');
+            return { ...blocked, outcome: 'rejected', baseRevision };
+        }
+        const requestBody = retry?.requestBody ?? structuredClone(request.body || {});
+        let retryDelay = 1000;
+        const deadline = Date.now() + 180_000;
+        const pending = { request, requestBody, operationId, baseRevision, chatKey };
         let attempt = 0;
+        let uncertain = Boolean(retry);
+        let malformed = false;
 
         for (;;) {
+            if (!current() || Date.now() >= deadline) {
+                if (current()) {
+                    requireChatRecovery('uncertain', pending);
+                }
+                return { ...blocked, outcome: 'uncertain', baseRevision };
+            }
             let response;
             console.debug('[ChatRevision] mutation dispatch', {
                 route: request.url,
@@ -1805,18 +1815,20 @@ export function queueAcknowledgedChatRevisionRequest(requestFactory) {
             });
             try {
                 response = await fetch(request.url, {
+                    signal: AbortSignal.timeout(Math.max(1, Math.min(15_000, deadline - Date.now()))),
                     method: request.method || 'POST',
                     headers: request.headers || getRequestHeaders(),
                     cache: request.cache || 'no-cache',
                     body: JSON.stringify(requestBody),
                 });
             } catch (error) {
+                uncertain = true;
                 console.warn('Chat operation acknowledgement was not received; retrying the same operation.', {
                     operationId,
                     baseRevision,
                     error,
                 });
-                await delay(retryDelay);
+                await delay(Math.min(retryDelay, Math.max(0, deadline - Date.now())));
                 retryDelay = Math.min(retryDelay * 2, 10_000);
                 continue;
             }
@@ -1828,35 +1840,60 @@ export function queueAcknowledgedChatRevisionRequest(requestFactory) {
                 // A successful revision-changing request must include a JSON acknowledgement.
             }
 
+            if (!current()) return { ...blocked, outcome: response.ok ? 'saved_requires_sync' : 'uncertain', baseRevision, response, responseData };
+            let outcome = 'failed';
             if (response.ok) {
-                const acknowledgedRevision = Number(responseData?.chat_revision);
-                const isIdempotentNoop = responseData?.status === 'noop' && responseData?.deduplicated_message === true;
-                if (!Number.isInteger(acknowledgedRevision)
-                    || (isIdempotentNoop ? acknowledgedRevision < baseRevision : (acknowledgedRevision !== baseRevision && acknowledgedRevision !== baseRevision + 1))) {
-                    console.warn('Chat operation returned an invalid acknowledgement; retrying the same operation.', {
-                        operationId,
-                        baseRevision,
-                        acknowledgedRevision: responseData?.chat_revision,
-                    });
-                    await delay(retryDelay);
-                    retryDelay = Math.min(retryDelay * 2, 10_000);
-                    continue;
+                const revision = responseData?.chat_revision;
+                if (responseData?.operation_id && responseData.operation_id !== operationId) {
+                    requireChatRecovery('uncertain', pending);
+                    return { ...blocked, outcome: 'uncertain', baseRevision, response };
                 }
-                // Apply local effects before releasing the queue; a stale view must not adopt a newer revision.
-                const allowAdvance = request.onAcknowledged?.(responseData, { baseRevision }) !== false;
-                adoptChatSaveRevision({ chatKey, incomingRevision: acknowledgedRevision, source: responseData?.status === 'replayed' ? 'receipt_replay' : 'mutation_acknowledgement', allowAdvance });
+                if (!Number.isSafeInteger(revision) || revision < 0) {
+                    if (!malformed) {
+                        malformed = uncertain = true;
+                        continue;
+                    }
+                    outcome = 'uncertain';
+                } else {
+                    // STMB may have committed across an intervening append.
+                    const contiguous = revision === baseRevision || revision === baseRevision + 1;
+                    let mirrored = false;
+                    try {
+                        mirrored = !retry && request.onAcknowledged?.(responseData, { baseRevision }) !== false;
+                    } catch {
+                        // Persistence succeeded, but applying the local effects failed.
+                    }
+                    if (!current()) return { ...blocked, outcome: 'saved_requires_sync', baseRevision, response, responseData };
+                    const adopted = contiguous && mirrored && adoptChatSaveRevision({
+                        chatKey, incomingRevision: revision, source: responseData.status === 'replayed' ? 'receipt_replay' : 'mutation_acknowledgement', allowAdvance: true,
+                    }).adopted;
+                    outcome = adopted ? 'saved' : 'saved_requires_sync';
+                }
             } else if (response.status >= 500 || response.status === 408 || response.status === 425 || response.status === 429) {
+                uncertain = true;
                 console.warn('Chat operation received a retryable response; retrying the same operation.', {
                     operationId,
                     baseRevision,
                     status: response.status,
                 });
-                await delay(retryDelay);
+                const retryAfter = response.headers?.get('Retry-After');
+                const wait = retryAfter == null ? 0 : /^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000 : Math.max(0, Date.parse(retryAfter) - Date.now());
+                await delay(Math.min(Math.max(retryDelay, wait || 0), Math.max(0, deadline - Date.now())));
                 retryDelay = Math.min(retryDelay * 2, 10_000);
                 continue;
             }
 
+            if (!response.ok && uncertain) outcome = 'uncertain';
+            else if (!response.ok && ['stale_revision', 'chat_repaired'].includes(responseData?.error)) outcome = 'rejected';
+            if (retry && response.ok && outcome === 'saved_requires_sync') {
+                recovery.pendingRequest = null;
+                recovery.reason = 'saved_requires_sync';
+            }
+            if (['uncertain', 'rejected', 'saved_requires_sync'].includes(outcome)) {
+                requireChatRecovery(outcome, outcome === 'uncertain' ? pending : undefined, outcome === 'saved_requires_sync' ? responseData.chat_revision : undefined);
+            }
             return {
+                outcome,
                 response,
                 responseData: response.ok ? responseData : null,
                 errorData: response.ok ? null : responseData,
@@ -1877,6 +1914,7 @@ export function queueChatRevisionOperation(operation) {
 /** Flushes preparation writes, then captures the source while later saves wait for admission. */
 export async function queueGenerationAdmission(source, admit, signal) {
     const chatKey = getActiveChatRevisionKey();
+    if (!isChatSynchronized()) throw new Error(t`The chat changed before generation could start. Please try again.`);
     const saveResult = await flushDebouncedChatSave();
     if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
         throw new Error(t`Pending chat changes could not be saved. Generation was not started.`);
@@ -1884,7 +1922,7 @@ export async function queueGenerationAdmission(source, admit, signal) {
     return queueChatRevisionOperation(() => {
         signal?.throwIfAborted();
         const current = getServerGenerationSource(source.generationType);
-        if (chatKey !== getActiveChatRevisionKey() || !current
+        if (!isChatSynchronized() || chatKey !== getActiveChatRevisionKey() || !current
             || JSON.stringify(current.chatRef) !== JSON.stringify(source.chatRef)
             || current.anchorMessageUuid !== source.anchorMessageUuid
             || generationPreparationMetadata.get(source) !== JSON.stringify([chat_metadata, chat.at(-1)])) {
@@ -3648,6 +3686,7 @@ function hasVisibleMessageEditDraft() {
  * @returns {boolean} Whether navigation must stop.
  */
 export function blockMessageEditNavigation() {
+    if (!isChatSynchronized()) return true;
     if (!hasVisibleMessageEditDraft()) {
         return false;
     }
@@ -5939,6 +5978,7 @@ function clearPendingStreamingSqliteMutation(message, { result = CHAT_SAVE_RESUL
         const { resolveSettled } = pendingStreamingSqliteMutation;
         pendingStreamingSqliteMutation = null;
         resolveSettled(result);
+        setTimeout(resumeChatRecovery, 0);
         if (result === CHAT_SAVE_RESULT.SAVED) {
             resumeChatSaveAfterStreamingMutation();
         }
@@ -6473,8 +6513,22 @@ export function applyChunkedChatPayload(response, { replace = false, currentView
         return false;
     }
 
-    setChatSaveRevision(header?.chat_revision ?? response?.chat_revision);
+    if (!isChatSynchronized() && !(replace && recovery.replacement === response)) return false;
+    if (replace && !response?.partialRead) {
+        setChatSaveRevision(header?.chat_revision ?? response?.chat_revision);
+    } else if (!matchesChatRevision(response)) {
+        return false;
+    }
 
+    if ((!replace || response.partialRead) && !response.verifyRow) {
+        // A history request fills gaps only. Preserve local edits in overlapping rows.
+        for (let i = 0; i < messages.length; i++) {
+            const existing = chat[loadedRangeStart + i];
+            if (!existing) continue;
+            if (existing[AIKOBOTS_MESSAGE_UUID_KEY] !== messages[i][AIKOBOTS_MESSAGE_UUID_KEY]) return false;
+            messages[i] = existing;
+        }
+    }
     if (replace) {
         chat.length = 0;
         chat.length = totalMessages;
@@ -6537,16 +6591,8 @@ export async function fetchLatestTailForPayload(response, options = {}) {
     });
 }
 
-async function reloadCurrentChatAfterServerRepair(errorData = null) {
-    console.warn('Chat message identity metadata was repaired by the server. Reloading chat before continuing.', errorData);
-    if (hasActiveMessageEditSession()) {
-        deferAuthoritativeReloadAfterMessageEdit();
-        toastr.warning(t`Chat storage was repaired. Your open edit was preserved; cancel it when you are ready to reload the authoritative chat.`);
-        return;
-    }
-
-    toastr.warning(t`Chat storage was repaired. Reloading the chat before saving again.`);
-    await reloadCurrentChat();
+async function reloadCurrentChatAfterServerRepair() {
+    requireChatRecovery('repair');
 }
 
 function getTailPrefetchRange() {
@@ -6671,6 +6717,25 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
     return { ...await response.json(), revisionChatKey };
 }
 
+/** Only merge ranges from the same chat snapshot. */
+function matchesChatRevision(payload) {
+    const value = payload?.header?.chat_revision ?? payload?.chat_revision;
+    return (!payload?.revisionChatKey || payload.revisionChatKey === getActiveChatRevisionKey())
+        && Number(value ?? 0) === getChatSaveRevision();
+}
+
+/** Retry a foreground row read once when a concurrent save overtakes it. */
+async function readCurrentRange(options) {
+    const key = getActiveChatRevisionKey();
+    for (let i = 0; i < 2 && key === getActiveChatRevisionKey() && isChatSynchronized(); i++) {
+        const payload = await fetchChunkedChat(options);
+        if (key !== getActiveChatRevisionKey() || !isChatSynchronized()) return null;
+        if (matchesChatRevision(payload)) return { ...payload, partialRead: true };
+    }
+    if (key === getActiveChatRevisionKey()) requireChatRecovery('changed');
+    return null;
+}
+
 async function ensureChatRangeLoaded(startId, count = null, navigationToken = null) {
     if (isChatFullyHydrated()) {
         return true;
@@ -6692,7 +6757,8 @@ async function ensureChatRangeLoaded(startId, count = null, navigationToken = nu
         return true;
     }
 
-    const response = await fetchChunkedChat({ rangeStart: normalizedStartId, count: windowSize });
+    const response = await readCurrentRange({ rangeStart: normalizedStartId, count: windowSize });
+    if (!response) return false;
     if (navigationToken && !isHistoryWindowNavigationTokenCurrent(navigationToken)) {
         return false;
     }
@@ -6736,7 +6802,8 @@ export async function hydrateCurrentChatForEditing(navigationToken = null) {
 
         const previousStartId = getFirstDisplayedMessageId();
         const previousCount = Math.max(1, chatElement.find('.mes').length || getConfiguredChatWindowSize());
-        const response = await fetchChunkedChat({ hydrateFull: true, count: getTotalChatMessages() });
+        const response = await readCurrentRange({ hydrateFull: true, count: getTotalChatMessages() });
+        if (!response) return false;
         if (!isHistoryWindowNavigationTokenCurrent(activeNavigationToken)) {
             return false;
         }
@@ -6755,6 +6822,7 @@ export async function hydrateCurrentChatForEditing(navigationToken = null) {
 }
 
 async function ensureMessageEditable(messageId, actionLabel = 'modify this message') {
+    if (!isChatSynchronized()) return false;
     if (!isHistoricalChatMessage(messageId)) {
         return true;
     }
@@ -7221,6 +7289,7 @@ async function flushPendingChatSaveQueue() {
 }
 
 export async function flushDebouncedChatSave() {
+    if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     const metadataSaveResult = await flushDebouncedMetadataSave();
     if (metadataSaveResult !== CHAT_SAVE_RESULT.SAVED) {
         return CHAT_SAVE_RESULT.FAILED;
@@ -7241,7 +7310,7 @@ export async function flushDebouncedChatSave() {
         }
         await chatRevisionOperationQueue;
         const finalMessageUpdateResult = await flushPendingSqliteMessageUpdateSave();
-        if (finalMessageUpdateResult === CHAT_SAVE_RESULT.FAILED) {
+        if (!isChatSynchronized() || finalMessageUpdateResult === CHAT_SAVE_RESULT.FAILED) {
             return CHAT_SAVE_RESULT.FAILED;
         }
         return result;
@@ -7257,12 +7326,13 @@ export async function flushDebouncedChatSave() {
         saveChatDebounced();
     }
 
-    return finalMessageUpdateResult === CHAT_SAVE_RESULT.FAILED
+    return !isChatSynchronized() || finalMessageUpdateResult === CHAT_SAVE_RESULT.FAILED
         ? CHAT_SAVE_RESULT.FAILED
         : result;
 }
 
-export async function clearChat({ flushPendingSave = true } = {}) {
+export async function clearChat({ flushPendingSave = true, authorization } = {}) {
+    if (!isChatSynchronized() && authorization !== recovery) throw new Error('Chat recovery pending');
     invalidateHistoryWindowNavigation();
 
     if (flushPendingSave) {
@@ -7279,6 +7349,8 @@ export async function clearChat({ flushPendingSave = true } = {}) {
         chatSaveDeferredForSwipeGeneration = false;
     }
 
+    if (!isChatSynchronized() && authorization !== recovery) throw new Error('Chat recovery pending');
+    activeChatRevisionIdentity = null;
     cancelDebouncedMetadataSave();
     closeMessageEditor();
     extension_prompts = {};
@@ -7303,6 +7375,7 @@ export async function deleteLastMessage({ persist = false, regeneratePrepare = f
         return CHAT_SAVE_RESULT.FAILED;
     }
 
+    if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     const deletedId = chat.length - 1;
     const deletedMessage = chat[deletedId];
     const deletedSnapshotKeys = deletedId >= 0 ? getPromptSnapshotKeysFromMessage(chat[deletedId]) : [];
@@ -7318,6 +7391,7 @@ export async function deleteLastMessage({ persist = false, regeneratePrepare = f
             ? await saveSqliteTailRemoval(deletedId, deletedMessage, { regeneratePrepare })
             : await saveChatConditional({ immediate: true });
         if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+            if (!isChatSynchronized() && recovery.reason === 'rejected') await restoreUnsavedDeletedLastMessage(deletedId, deletedMessage);
             await reloadCurrentChat();
             return CHAT_SAVE_RESULT.FAILED;
         }
@@ -7336,6 +7410,7 @@ export async function deleteLastMessage({ persist = false, regeneratePrepare = f
  * @returns {Promise<boolean|undefined>} True after deletion, false after a persistence failure, or undefined when cancelled.
  */
 export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfirmation = false) {
+    if (!isChatSynchronized()) return;
     const editTarget = activeMessageEditSession ? resolveActiveMessageEditSession() : null;
     if (editTarget && !editTarget.ok) {
         warnStaleMessageEdit();
@@ -7392,6 +7467,7 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
         await messageEditCancel(id);
     }
 
+    const removed = chat[id];
     const deletedMessageUuid = chat[id]?.[AIKOBOTS_MESSAGE_UUID_KEY];
     if (currentChatFileNameLooksSqlite()) {
         const pendingSaveResult = await flushPendingSqliteMessageUpdateSave();
@@ -7401,7 +7477,9 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
         }
     }
 
+    if (!isChatSynchronized() || chat[id] !== removed) return false;
     const deletedSnapshotKeys = getPromptSnapshotKeysFromMessage(chat[id]);
+    const originalLength = chat.length;
     chat.splice(id, 1);
     remapLoadedRangesAfterMessageDeletion(id);
     syncPartialChatRangeStateAfterMutation();
@@ -7421,6 +7499,14 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
         ? await saveSqliteMessageDeleteByUuid(deletedMessageUuid)
         : await saveChatConditional({ immediate: true });
     if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+        if (!isChatSynchronized() && recovery.reason === 'rejected' && chat.length === originalLength - 1) {
+            chat.splice(id, 0, removed);
+            remapLoadedRangesAfterMessageInsertion(id);
+            markChatRangeLoaded(id);
+            syncPartialChatRangeStateAfterMutation();
+            await recomputeTimedWorldInfo();
+            await renderMessageWindow(minId);
+        }
         await reloadCurrentChat();
         return false;
     }
@@ -7464,11 +7550,16 @@ export const reloadChatMutex = new SimpleMutex(reloadCurrentChatUnsafe);
  * @returns {Promise<boolean|void>} True only when the authoritative chat was loaded successfully.
  */
 export async function reloadCurrentChat(options = {}) {
+    if (!isChatSynchronized()) return false;
     if (deferChatReloadForMessageEdit(options.discardMessageEdit)) {
         return false;
     }
 
-    return reloadChatMutex.update(options);
+    try {
+        return await reloadChatMutex.update(options);
+    } finally {
+        resumeChatRecovery();
+    }
 }
 
 /**
@@ -7479,7 +7570,12 @@ export async function reloadCurrentChat(options = {}) {
  * @param {boolean} [options.discardMessageEdit=false] Allow an explicitly confirmed reload to discard an open edit.
  * @returns {Promise<boolean>} Whether the authoritative chat was loaded successfully.
  */
-export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discardMessageEdit = false } = {}) {
+export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discardMessageEdit = false, replacement, authorization } = {}) {
+    if (replacement && authorization && authorization === recovery && recovery.key === getActiveChatRevisionKey()) {
+        flushPendingSave = false;
+        discardMessageEdit = true;
+        recovery.replacement = replacement;
+    } else if (!isChatSynchronized() || replacement) return false;
     if (deferChatReloadForMessageEdit(discardMessageEdit)) {
         return false;
     }
@@ -7487,16 +7583,37 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
     const deferredReloadAtStart = deferredAuthoritativeReloadChatIdentity;
     const deferredLoader = isLoaderVisible() ? null : deferLoader();
 
+    const previous = replacement ? {
+        messages: chat.slice(), metadata: structuredClone(chat_metadata), loadState: chatLoadState,
+        revision: getChatSaveRevision(), identity: activeChatRevisionIdentity, key: activeChatRevisionOpaqueKey,
+        created: chat_create_date, edit: activeMessageEditSession, editId: this_edit_mes_id,
+        visibleStart: visibleChatStartId, visibleEnd: visibleChatEndId, scroll: chatElement.scrollTop(),
+        dirty: chatSaveDirty, options: chatSaveRequestOptions, prompts: extension_prompts,
+        autoEdit: pendingSqliteAutoEditMessage, deferredReload: deferredAuthoritativeReloadChatIdentity,
+        pendingMetadata: capturePendingMetadataSave(),
+        nodes: chatElement.children().detach(),
+    } : null;
+    let completed = false;
     try {
+        if (previous) {
+            cancelPendingSqliteAutoEditSave();
+            deferredAuthoritativeReloadChatIdentity = null;
+            activeMessageEditSession = null;
+            this_edit_mes_id = undefined;
+        }
         preserveNeutralChat();
-        await clearChat({ flushPendingSave });
+        await clearChat({ flushPendingSave, authorization });
+        if (replacement) {
+            if (authorization !== recovery) return false;
+            authorization.key = replacement.revisionChatKey = getActiveChatRevisionKey();
+        }
         chat.length = 0;
 
         if (selected_group) {
-            if (await getGroupChat(selected_group, true) !== true) return false;
+            if (await getGroupChat(selected_group, true, replacement) !== true) return false;
         }
         else if (this_chid !== undefined) {
-            if (await getChat() !== true) return false;
+            if (await (replacement ? loadCharacterChat(replacement) : getChat()) !== true) return false;
         }
         else {
             resetChatState();
@@ -7512,37 +7629,212 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
         if (deferredAuthoritativeReloadChatIdentity === deferredReloadAtStart) {
             deferredAuthoritativeReloadChatIdentity = null;
         }
+        completed = true;
         return true;
     } finally {
+        if (previous && !completed && authorization === recovery) {
+            chat.length = 0;
+            chat.length = previous.messages.length;
+            previous.messages.forEach((message, index) => { chat[index] = message; });
+            chat_metadata = previous.metadata;
+            chatLoadState = previous.loadState;
+            setChatSaveRevision(previous.revision);
+            activeChatRevisionIdentity = previous.identity;
+            activeChatRevisionOpaqueKey = previous.key;
+            chat_create_date = previous.created;
+            activeMessageEditSession = previous.edit;
+            this_edit_mes_id = previous.editId;
+            visibleChatStartId = previous.visibleStart;
+            visibleChatEndId = previous.visibleEnd;
+            chatSaveDirty = previous.dirty;
+            chatSaveRequestOptions = previous.options;
+            pendingSqliteAutoEditMessage = previous.autoEdit;
+            restorePendingMetadataSave(previous.pendingMetadata);
+            deferredAuthoritativeReloadChatIdentity = previous.deferredReload;
+            extension_prompts = previous.prompts;
+            chatElement.children().remove();
+            chatElement.append(previous.nodes).scrollTop(previous.scroll);
+        } else if (previous) {
+            previous.nodes.remove();
+        }
         await deferredLoader?.clear();
     }
 }
 
-/**
- * Replaces the active browser chat state with the authoritative server copy.
- */
+/** Keep rejected text available even after the edit/stream timers settle. */
+function protectMutation(operation, fields) {
+    if (isChatSynchronized() || recovery.replacement) return;
+    if (['delete', 'truncate', 'regeneratePrepare'].includes(operation) && recovery.reason === 'rejected') return;
+    recovery.version++;
+    recovery.dirty = true;
+    if (fields.message?.mes) recovery.drafts.add(fields.message.mes);
+    if (recovery.banner) showRecoveryWarning(recovery);
+}
+
+/** Capture only user-visible draft text, never metadata or prompt data. */
+function recoveryDrafts(state) {
+    const drafts = new Set(state.drafts);
+    for (const field of chatElement.find('.edit_textarea, .reasoning_edit_textarea:visible')) {
+        if (field.value) drafts.add(field.value);
+    }
+    if (pendingSqliteAutoEditMessage?.message?.mes) drafts.add(pendingSqliteAutoEditMessage.message.mes);
+    return [...drafts];
+}
+
+function hasRecoveryWork(state) {
+    return state.dirty || state.reason === 'uncertain' || hasActiveMessageEditSession()
+        || pendingSqliteAutoEditMessage || chatSaveDirty || hasPendingDebouncedChatSave()
+        || hasPendingMetadataSave() || isChatSaving || isPendingStreamingSqliteMutationActive()
+        || hasActiveSwipeOperation() || is_send_press;
+}
+
+/** The warning stays outside the message list so rerenders cannot dismiss it. */
+function showRecoveryWarning(state) {
+    if (state !== recovery || isChatSynchronized()) return;
+    const banner = state.banner ??= $('<div role="status" class="flex-container alignItemsCenter">').prependTo('#form_sheld');
+    banner.empty().append($('<span>').text(t`Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.`));
+    if (state.pendingRequest && !state.retrying && /^(?:\/api\/chats\/(?:group\/)?(?:message\/(?:append|update|delete|move|clone|insert|visibility)|message-visibility|metadata|truncate-after|save)|\/api\/chats\/sync-user-persona|\/api\/stmb\/(?:operations|save-memory|save-group-memory))$/.test(state.pendingRequest.request.url)) {
+        $('<button type="button" class="menu_button">').text(t`Retry pending save`)
+            .on('click', async () => {
+                if (state.busy || state.retrying || state !== recovery || state.key !== getActiveChatRevisionKey()) return;
+                state.retrying = true;
+                try {
+                    if (await Popup.show.confirm(t`Retry pending save`, t`This save may already have committed. Retrying may apply the original change.`) !== POPUP_RESULT.AFFIRMATIVE) return;
+                    if (state !== recovery || state.key !== getActiveChatRevisionKey() || !state.pendingRequest) return;
+                    await queueAcknowledgedChatRevisionRequest(null, state.pendingRequest);
+                } finally {
+                    state.retrying = false;
+                    showRecoveryWarning(state);
+                }
+                await recoverChat(state, true);
+            }).appendTo(banner);
+    }
+    recoveryDrafts(state).forEach((text, index) => {
+        $('<button type="button" class="menu_button">').text(t`Copy draft` + ' ' + (index + 1))
+            .on('click', async () => {
+                const draft = recoveryDrafts(state)[index];
+                if (draft) await copyText(draft);
+            }).appendTo(banner);
+    });
+    $('<button type="button" class="menu_button">').text(t`Refresh Chat From Server`)
+        .on('click', () => void recoverChat(state, true)).appendTo(banner);
+}
+
+/** Stage a validated tail before releasing any local edits or pending work. */
+async function recoverChat(state, manual = false) {
+    const current = () => state === recovery && state.key === getActiveChatRevisionKey();
+    if (!current() || state.busy || state.retrying) return;
+    state.busy = true;
+    try {
+        showRecoveryWarning(state);
+        await chatRevisionOperationQueue;
+        if (!current()) return;
+        if (state.kept && !manual) return;
+        state.kept = false;
+        const version = state.version;
+        const drafts = recoveryDrafts(state);
+        const metadataSnapshot = JSON.stringify(chat_metadata);
+        const discard = manual || state.reason === 'manual' || hasRecoveryWork(state);
+        if (discard && (manual || state.reason !== 'manual')) {
+            const choice = await Popup.show.confirm(t`Refresh Chat From Server`,
+                t`This will discard unsaved browser-side chat changes and replace the current chat with the server version.`,
+                { okButton: t`Refresh`, cancelButton: t`Keep my changes` });
+            if (choice !== POPUP_RESULT.AFFIRMATIVE) {
+                state.kept = true;
+                return;
+            }
+        }
+        if (!current()) return;
+        if (is_send_press || isPendingStreamingSqliteMutationActive() || hasActiveSwipeOperation() || messageEditSaveInFlight) {
+            state.waiting = true;
+            if (state.reason === 'manual') state.reason = 'changed';
+            return;
+        }
+        const minimumRevision = Math.max(getChatSaveRevision(), state.minimumRevision ?? 0);
+        const count = getInitialChatDisplayCount();
+        let payload = await fetchChunkedChat({ count });
+        if (!current()) return;
+        if (payload.chat_repaired) payload = await fetchChunkedChat({ count });
+        if (!chunkedPayloadIncludesLatestTail(payload)) payload = await fetchLatestTailForPayload(payload, { count });
+        if (!current()) return;
+        const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
+        const revision = header?.chat_revision ?? payload.chat_revision;
+        if (payload.chat_repaired || !Number.isSafeInteger(revision) || revision < 0 || payload.revisionChatKey !== state.key
+            || messages.some(message => !message?.[AIKOBOTS_MESSAGE_UUID_KEY])) throw new Error('Invalid replacement');
+        if (revision < minimumRevision || (state.pendingRequest && (revision <= state.pendingRequest.baseRevision || state.pendingRequest.requestBody.force_push || state.pendingRequest.request.url.startsWith('/api/stmb/')))) {
+            showRecoveryWarning(state);
+            return;
+        }
+        if (version !== state.version || metadataSnapshot !== JSON.stringify(chat_metadata) || (!discard && hasRecoveryWork(state))
+            || JSON.stringify(drafts) !== JSON.stringify(recoveryDrafts(state))) {
+            showRecoveryWarning(state);
+            return;
+        }
+        if (reloadChatMutex.isBusy) {
+            state.waiting = true;
+            return;
+        }
+        const anchor = isViewingLiveTail() ? null : chatElement.children('.mes').toArray().find(el =>
+            el.getBoundingClientRect().bottom > chatElement[0].getBoundingClientRect().top);
+        const position = anchor ? Number(anchor.getAttribute('mesid')) : null;
+        const uuid = chat[position]?.[AIKOBOTS_MESSAGE_UUID_KEY];
+        const offset = anchor?.getBoundingClientRect().top;
+        for (const draft of drafts) state.drafts.add(draft);
+        const restored = await reloadChatMutex.update({ replacement: payload, authorization: state });
+        if (restored !== true) throw new Error('Reload unavailable');
+        state.banner?.remove();
+        if (recovery !== state) return;
+        recovery = null;
+        if (uuid && chat.length) {
+            const key = getActiveChatRevisionKey();
+            const target = Math.min(position, chat.length - 1);
+            const rendered = await jumpToMessageWindow(target).catch(() => null);
+            if (key !== getActiveChatRevisionKey()) return;
+            const element = rendered?.length && chatElement.children('.mes').toArray()
+                .find(el => chat[Number(el.getAttribute('mesid'))]?.[AIKOBOTS_MESSAGE_UUID_KEY] === uuid);
+            if (element) chatElement[0].scrollTop += element.getBoundingClientRect().top - offset;
+        }
+        if (state.reason === 'rejected') toastr.info(t`Chat refreshed. The last action was rejected. Please retry it.`);
+        else if (state.reason === 'uncertain') toastr.warning(t`Chat refreshed. Check whether your change was saved before retrying.`);
+        else toastr.success(t`Chat refreshed from server`);
+        void resumePendingGenerationForCurrentChat({ retry: true, refreshed: true });
+    } catch {
+        if (state === recovery && (state.replacement || current())) {
+            state.replacement = null;
+            state.key = getActiveChatRevisionKey();
+            showRecoveryWarning(state);
+            toastr.error(t`Chat refresh failed. Please retry.`);
+        }
+    } finally {
+        state.busy = false;
+        if (state.resumeRequested) {
+            state.resumeRequested = false;
+            setTimeout(resumeChatRecovery, 0);
+        }
+    }
+}
+
+/** Resume a deferred refresh once the current generation or reload settles. */
+function resumeChatRecovery() {
+    if (!recovery?.waiting) return;
+    if (recovery.busy) {
+        recovery.resumeRequested = true;
+        return;
+    }
+    recovery.waiting = false;
+    void recoverChat(recovery);
+}
+
+/** Replace browser changes only after explicit confirmation. */
 async function refreshCurrentChatFromServer() {
-    if (!hasActiveChatContext()) {
-        return;
-    }
-
-    const confirmed = await Popup.show.confirm(
-        t`Refresh Chat From Server`,
+    if (!hasActiveChatContext()) return;
+    if (!isChatSynchronized()) return recoverChat(recovery, true);
+    const key = getActiveChatRevisionKey();
+    const choice = await Popup.show.confirm(t`Refresh Chat From Server`,
         t`This will discard unsaved browser-side chat changes and replace the current chat with the server version.`,
-        { okButton: t`Refresh`, cancelButton: t`Cancel` },
-    );
-
-    if (!confirmed) {
-        return;
-    }
-
-    if (chatSaveQueuePromise) {
-        await chatSaveQueuePromise.catch(() => CHAT_SAVE_RESULT.FAILED);
-    }
-    await waitForPendingStreamingSqliteMutation();
-
-    await reloadCurrentChat({ flushPendingSave: false, discardMessageEdit: true });
-    toastr.success(t`Chat refreshed from server`);
+        { okButton: t`Refresh`, cancelButton: t`Cancel` });
+    if (choice !== POPUP_RESULT.AFFIRMATIVE || key !== getActiveChatRevisionKey() || !isChatSynchronized()) return;
+    requireChatRecovery('manual');
 }
 
 /**
@@ -9853,7 +10145,7 @@ class StreamingProcessor {
             mutation: this.type === 'swipe' || this.type === 'continue' ? 'update' : 'append',
             messageId: sqliteMutationMessageId,
         });
-        if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+        if (!isChatSynchronized() || saveResult !== CHAT_SAVE_RESULT.SAVED) {
             pauseGenerationRecovery(this.generator?.generationId);
             await reloadCurrentChat({ flushPendingSave: false });
             unblockGeneration();
@@ -10941,9 +11233,13 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
             if (continueTimerRollback?.message) {
                 continueTimerRollback.message['gen_started'] = continueTimerRollback.gen_started;
             }
-            await restoreUnsavedDeletedLastMessage(generationStartDeletedId, generationStartDeletedMessage);
+            if (isChatSynchronized() || recovery.reason === 'rejected') await restoreUnsavedDeletedLastMessage(generationStartDeletedId, generationStartDeletedMessage);
             unblockGeneration(type);
             return Promise.resolve();
+        }
+        if (!isChatSynchronized()) {
+            unblockGeneration(type);
+            return;
         }
         await eventSource.emit(event_types.MESSAGE_DELETED, generationStartDeletedId, chat.length);
     }
@@ -11529,6 +11825,12 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
             await eventSource.emit(event_types.MESSAGE_BEFORE_PERSIST, replyResult.messageId, replyResult.type);
             const persistedChatIdentity = getActiveChatIdentity();
             const replySaveResult = await saveSqliteReplyMutation(replyResult);
+            if (!isChatSynchronized()) {
+                pauseGenerationRecovery(generationId);
+                unblockGeneration(type);
+                streamingProcessor = null;
+                return;
+            }
             if (replySaveResult !== CHAT_SAVE_RESULT.SAVED) {
                 pauseGenerationRecovery(generationId);
                 await reloadCurrentChat({ flushPendingSave: false });
@@ -11818,6 +12120,7 @@ async function chooseRecoveryPlacement(preview, texts, speaker, type) {
 
 /** Keep conflict placement separate from live generation and the editable chat. */
 async function resolveGenerationConflict(pending) {
+    if (!isChatSynchronized()) return;
     const { generationId, chatIdentity, type } = pending;
     const current = () => !isActiveSessionLocked && !streamingProcessor && !is_send_press
         && isSameGenerationRecoveryChatIdentity(chatIdentity, getGenerationRecoveryChatIdentity());
@@ -11833,7 +12136,7 @@ async function resolveGenerationConflict(pending) {
         setTimeout(() => { if (current()) void resumePendingGenerationForCurrentChat(); }, 3000);
         return;
     }
-    if (await flushDebouncedChatSave() !== CHAT_SAVE_RESULT.SAVED || !current()) return;
+    if (await flushDebouncedChatSave() !== CHAT_SAVE_RESULT.SAVED || !current() || !isChatSynchronized()) return;
     const request = async (action, fields = {}) => {
         const response = await fetchGenerationResponse('/api/chats/generation-recovery', {
             method: 'POST', headers: getRequestHeaders(), cache: 'no-store',
@@ -11848,7 +12151,9 @@ async function resolveGenerationConflict(pending) {
     };
     let texts;
     while (current()) {
+        if (!isChatSynchronized()) return;
         const preview = await request('preview');
+        if (!isChatSynchronized()) return;
         if (preview.resolved) break;
         if (!current() || hasActiveMessageEditSession()) return;
         const speaker = chatIdentity.characterAvatar && characters.find(character => character?.avatar === chatIdentity.characterAvatar);
@@ -11879,26 +12184,22 @@ async function resolveGenerationConflict(pending) {
         }
         if (action === 'discard' && !await Popup.show.confirm(t`Discard response?`,
             t`You will no longer be able to recover this reply.`)) continue;
+        if (!isChatSynchronized()) return;
         const result = await queueChatRevisionOperation(() => {
-            if (!current() || hasActiveMessageEditSession()) return null;
+            if (!isChatSynchronized() || !current() || hasActiveMessageEditSession()) return null;
             return request(action, {
                 base_revision: preview.chat_revision, save_session_id: getChatSaveSessionId(),
                 ...(action === 'discard' ? {} : { texts, name: speaker?.name }),
             });
         });
+        if (!isChatSynchronized()) return;
         if (result?.resolved) break;
     }
     if (!current()) return;
     clearPendingGeneration(generationId);
     latestGenerationRecoveries = latestGenerationRecoveries.filter(record => record.generationId !== generationId);
     renderChatWorkspaceTabs();
-    if (hasActiveMessageEditSession()) {
-        deferAuthoritativeReloadAfterMessageEdit();
-        return;
-    }
-    if (await reloadCurrentChat() && current()) {
-        setTimeout(() => { void resumePendingGenerationForCurrentChat(); }, 0);
-    }
+    requireChatRecovery('placement');
 }
 
 let recoveryPopup = null;
@@ -11984,14 +12285,14 @@ function pauseGenerationRecovery(generationId) {
 }
 
 /** Reattaches this tab's pending generation after its authoritative chat has loaded. */
-async function resumePendingGenerationForCurrentChat({ retry = false } = {}) {
-    if (pendingGenerationRecoveryPromise || streamingProcessor || is_send_press || isActiveSessionLocked) {
+async function resumePendingGenerationForCurrentChat({ retry = false, refreshed = false } = {}) {
+    if (!isChatSynchronized() || pendingGenerationRecoveryPromise || streamingProcessor || is_send_press || isActiveSessionLocked) {
         return;
     }
 
     const recoveryTask = (async () => {
         const pending = await findGenerationRecoveryForCurrentChat();
-        if (!pending || streamingProcessor || is_send_press || isActiveSessionLocked
+        if (!isChatSynchronized() || !pending || streamingProcessor || is_send_press || isActiveSessionLocked
             || !isSameGenerationRecoveryChatIdentity(pending.chatIdentity, getGenerationRecoveryChatIdentity())) {
             return;
         }
@@ -11999,7 +12300,7 @@ async function resumePendingGenerationForCurrentChat({ retry = false } = {}) {
             if (!retry) return;
             // Local UUIDs may belong to an uncommitted partial response. Only a
             // successful authoritative reload can prove an uncertain save committed.
-            if (await reloadCurrentChat({ flushPendingSave: false }) !== true
+            if ((!refreshed && await reloadCurrentChat({ flushPendingSave: false }) !== true)
                 || streamingProcessor || is_send_press || isActiveSessionLocked
                 || !isSameGenerationRecoveryChatIdentity(pending.chatIdentity, getGenerationRecoveryChatIdentity())) return;
             clearPausedGenerationRecovery(pending.generationId);
@@ -12050,6 +12351,7 @@ eventSource.on(event_types.CHAT_CHANGED, () => {
 //MARK: Generate() ends
 
 export async function Generate(type, options = {}, dryRun = false) {
+    if (!isChatSynchronized()) return;
     if (dryRun) {
         return generateInternal(type, options, dryRun);
     }
@@ -12142,6 +12444,7 @@ function unblockGeneration(type) {
     }
 
     is_send_press = false;
+    setTimeout(resumeChatRecovery, 0);
     activateSendButtons();
     setGenerationProgress(0);
     flushEphemeralStoppingStrings();
@@ -12303,6 +12606,7 @@ export function removeMacros(str) {
  * @returns {Promise<any>} A promise that resolves to the message when it is inserted.
  */
 export async function sendMessageAsUser(messageText, messageBias, insertAt = null, compact = false, name = name1, avatar = user_avatar, sendOptions = {}) {
+    if (!isChatSynchronized()) return null;
     messageText = getRegexedString(messageText, regex_placement.USER_INPUT);
     const callerOwnsAttachmentDraft = Boolean(sendOptions?.attachmentDraft);
     const attachmentDraft = sendOptions?.attachmentDraft ?? capturePendingFileAttachmentDraft();
@@ -12397,7 +12701,7 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
             ? await saveSqliteMessageAppend(chat_id, message)
             : await saveChatConditional();
         if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
-            await rollbackUnsavedInsertedMessage(chat_id, message);
+            if (isChatSynchronized() || recovery.reason === 'rejected') await rollbackUnsavedInsertedMessage(chat_id, message);
             return null;
         }
     }
@@ -13898,6 +14202,11 @@ async function renamePastChats(oldAvatar, newAvatar, newName) {
 }
 
 export function saveChatDebounced() {
+    if (!isChatSynchronized()) {
+        recovery.dirty = true;
+        recovery.version++;
+        return;
+    }
     const chid = this_chid;
     const selectedGroup = selected_group;
 
@@ -13994,12 +14303,12 @@ async function fetchChatSaveWithRetry(requestBody) {
  * @param {{start:number,end:number}|null} [options.forceLoadedRange] Explicit loaded range to save
  * @param {boolean} [options.forceFull] Force a complete chat save even when SQLite range saving is available
  * @param {boolean} [options.requireLoadedRange] Require an explicit loaded-range save
- * @param {boolean} [options.retrySameSessionStale] Retry once when this browser session already advanced the server revision
  * @param {boolean} [options.persistPristine] Persist an explicitly confirmed pristine temporary chat
  *
  * @returns {Promise<void>}
  */
-export async function saveChat({ chatName, withMetadata, mesId, force = false, forcePush = false, forceLoadedRange = null, forceFull = false, requireLoadedRange = false, retrySameSessionStale = true, persistPristine = false } = {}) {
+export async function saveChat({ chatName, withMetadata, mesId, force = false, forcePush = false, forceLoadedRange = null, forceFull = false, requireLoadedRange = false, persistPristine = false } = {}) {
+    if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     if (arguments.length > 0 && typeof arguments[0] !== 'object') {
         console.trace('saveChat called with positional arguments. Please use an object instead.');
         [chatName, withMetadata, mesId, force] = arguments;
@@ -14012,6 +14321,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
 
     const normalizedMesId = Number.isInteger(Number(mesId)) ? Number(mesId) : undefined;
 
+    const snapshotRevision = getChatSaveRevision();
     const metadata = sanitizeChatMetadataForSave({ ...chat_metadata, ...(withMetadata || {}) });
     const existingFileName = chatName ?? characters[this_chid]?.chat;
     const isTemporaryCharacterSave = isCurrentCharacterChatTemporary();
@@ -14096,9 +14406,10 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
             isTemporaryCharacterSave,
             isPendingSoloCharacterSave,
         });
-        const { response: result, responseData, errorData } = shouldQueueRevision
+        const { outcome, response: result, responseData, errorData } = shouldQueueRevision
             ? await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
                 url: '/api/chats/save',
+                snapshotRevision,
                 body: {
                     ...requestBody,
                     base_revision: baseRevision,
@@ -14108,6 +14419,11 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
             : await fetchChatSaveWithRetry(shouldTrackRevision
                 ? { ...requestBody, base_revision: getChatSaveRevision() }
                 : requestBody);
+        if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
+        if (outcome && !['saved', 'failed'].includes(outcome)) {
+            protectMutation('save', {});
+            return CHAT_SAVE_RESULT.FAILED;
+        }
         if (result.ok) {
             if (responseData?.storage_mode) {
                 chatLoadState.storageMode = String(responseData.storage_mode);
@@ -14130,10 +14446,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
         }
 
         if (errorData?.error === 'stale_revision') {
-            const staleResult = warnStaleChatSave(errorData);
-            if (retrySameSessionStale && staleResult.sameSessionStale) {
-                return saveChat({ chatName, withMetadata, mesId, force, forcePush, forceLoadedRange, forceFull, requireLoadedRange, retrySameSessionStale: false, persistPristine });
-            }
+            warnStaleChatSave();
             return CHAT_SAVE_RESULT.FAILED;
         }
 
@@ -14334,10 +14647,15 @@ export async function unshallowCharacter(characterId) {
 }
 
 export async function getChat() {
+    return loadCharacterChat();
+}
+
+/** Render an initial load or an already validated replacement. */
+async function loadCharacterChat(replacement) {
     //console.log('/api/chats/get -- entered for -- ' + characters[this_chid].name);
     try {
         const initialCount = getInitialChatDisplayCount();
-        let response = await fetchChunkedChat({ count: initialCount });
+        let response = replacement ?? await fetchChunkedChat({ count: initialCount });
         if (response?.chat_repaired === true) {
             console.warn('Initial chat load repaired SQLite message identities. Refetching chat before render.');
             toastr.info(t`Chat storage was repaired. Reloading the chat.`);
@@ -15506,7 +15824,7 @@ async function cloneEditedMessage() {
     }
 
     try {
-        const { response, responseData: payload, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
+        const { outcome, response, responseData: payload, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
             url: endpoint,
             body: {
                 ...body,
@@ -15515,6 +15833,8 @@ async function cloneEditedMessage() {
             },
         }));
 
+        if (outcome === 'rejected') await rollbackClone(insertAt);
+        if (outcome !== 'saved' && outcome !== 'failed') return;
         if (!response.ok) {
             if (errorData?.error === 'stale_revision') {
                 warnStaleChatSave(errorData);
@@ -15541,6 +15861,10 @@ async function cloneEditedMessage() {
         await saveItemizedPrompts(getCurrentChatId());
 
         const nextView = Number(payload?.loadedRangeEnd) === Number(payload?.totalMessages) - 1 ? 'tail' : 'history';
+        if (!matchesChatRevision(payload)) {
+            requireChatRecovery('changed');
+            return;
+        }
         applyChunkedChatPayload(payload, { replace: true, currentView: nextView });
         const renderStart = Number.isInteger(payload?.loadedRangeStart) ? payload.loadedRangeStart : payload.inserted_message_id;
         const renderCount = Array.isArray(payload?.messages) && payload.messages.length > 0
@@ -15580,7 +15904,8 @@ async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, sele
         return CHAT_SAVE_RESULT.FAILED;
     }
 
-    const saveMessage = () => saveSqliteChatMutation('update', {
+    const revisionKey = getActiveChatRevisionKey();
+    const saveMessage = () => revisionKey !== getActiveChatRevisionKey() ? CHAT_SAVE_RESULT.FAILED : saveSqliteChatMutation('update', {
         message_uuid: messageUuid,
         message: structuredClone(message),
         ...(ordinaryTextEdit ? {
@@ -15648,7 +15973,7 @@ async function saveSqliteMessageMoveByUuid(messageUuid, targetMessageUuid) {
     }, t`Message move failed.`);
 }
 
-async function saveSqliteChatMutation(operation, fields, defaultErrorMessage = t`Chat update failed.`, { retrySameSessionStale = true } = {}) {
+async function saveSqliteChatMutation(operation, fields, defaultErrorMessage = t`Chat update failed.`) {
     const endpoint = getSqliteChatMutationEndpoint(operation);
     if (!endpoint) {
         return CHAT_SAVE_RESULT.FAILED;
@@ -15659,17 +15984,29 @@ async function saveSqliteChatMutation(operation, fields, defaultErrorMessage = t
     let responseData = null;
     let errorData = null;
     try {
-        ({ response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
-            url: endpoint,
-            body: {
-                ...ownerFields,
-                ...fields,
-                base_revision: baseRevision,
-                save_session_id: getChatSaveSessionId(),
-                operation_id: operationId,
-                display_count: getConfiguredLongChatDisplayCount(),
-            },
-        })));
+        let outcome;
+        ({ outcome, response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => {
+            const target = operation === 'update' ? findMessageByAikobotsUuid(chat, fields.message_uuid) : null;
+            if (target && !target.ok) return { requiresSync: true };
+            return {
+                url: endpoint,
+                body: {
+                    ...ownerFields,
+                    ...fields,
+                    ...(target && { message: { ...fields.message, is_system: target.message.is_system } }),
+                    ...(operation === 'metadata' && { chat_metadata: sanitizeChatMetadataForSave({ ...chat_metadata }) }),
+                    base_revision: baseRevision,
+                    save_session_id: getChatSaveSessionId(),
+                    operation_id: operationId,
+                    display_count: getConfiguredLongChatDisplayCount(),
+                },
+            };
+        }));
+        if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
+        if (outcome !== 'saved' && outcome !== 'failed') {
+            protectMutation(operation, fields);
+            return CHAT_SAVE_RESULT.FAILED;
+        }
     } catch (error) {
         console.error('SQLite chat mutation failed', error);
         toastr.error(defaultErrorMessage);
@@ -15679,10 +16016,7 @@ async function saveSqliteChatMutation(operation, fields, defaultErrorMessage = t
     if (!response.ok) {
         try {
             if (errorData?.error === 'stale_revision') {
-                const staleResult = warnStaleChatSave(errorData);
-                if (retrySameSessionStale && staleResult.sameSessionStale) {
-                    return saveSqliteChatMutation(operation, fields, defaultErrorMessage, { retrySameSessionStale: false });
-                }
+                warnStaleChatSave();
             } else if (errorData?.error === 'chat_repaired') {
                 await reloadCurrentChatAfterServerRepair(errorData);
             } else if (operation === 'append' && (errorData?.error === 'chat_not_found' || errorData?.error === 'message_append_requires_sqlite')) {
@@ -15881,7 +16215,7 @@ async function saveSqliteReplyMutation(replyResult) {
             saveResult = await saveMessageUpdateByUuid(message);
         }
 
-        if (saveResult !== CHAT_SAVE_RESULT.SAVED || !currentChatFileNameLooksSqlite()) {
+        if (!isChatSynchronized() || saveResult !== CHAT_SAVE_RESULT.SAVED || !currentChatFileNameLooksSqlite()) {
             finalResult = saveResult;
             return saveResult;
         }
@@ -15901,7 +16235,10 @@ async function saveSqliteReplyMutation(replyResult) {
  */
 async function replaceClientMessageWithAuthoritativeSqliteMessage(messageId, expectedMessageUuid) {
     try {
-        const response = await fetchChunkedChat({ rangeStart: messageId, count: 1 });
+        const expected = chat[messageId];
+        const response = await readCurrentRange({ rangeStart: messageId, count: 1 });
+        if (!response || expected !== chat[messageId] || activeMessageEditSession?.messageUuid === expectedMessageUuid) return CHAT_SAVE_RESULT.SAVED;
+        response.verifyRow = true;
         const loadedRangeStart = Number(response?.loadedRangeStart);
         const messageOffset = messageId - loadedRangeStart;
         const authoritativeMessage = response?.messages?.[messageOffset];
@@ -15921,10 +16258,9 @@ async function replaceClientMessageWithAuthoritativeSqliteMessage(messageId, exp
             refreshSwipeButtons();
         }
         return CHAT_SAVE_RESULT.SAVED;
-    } catch (error) {
-        console.error('Failed to replace streamed message with the authoritative SQLite row', error);
-        toastr.error(t`The saved response could not be verified. Reloading the chat from the server.`);
-        return CHAT_SAVE_RESULT.FAILED;
+    } catch {
+        requireChatRecovery('saved_requires_sync');
+        return CHAT_SAVE_RESULT.SAVED;
     }
 }
 
@@ -15996,6 +16332,7 @@ async function messageEditDone(div) {
 
     if (editEventError) {
         messageEditSaveInFlight = false;
+        setTimeout(resumeChatRecovery, 0);
         if (deferAuthoritativeReloadAfterMessageEdit(editChatIdentity)) {
             await messageEdit(messageId);
         }
@@ -16024,6 +16361,7 @@ async function messageEditDone(div) {
         saveResult = CHAT_SAVE_RESULT.FAILED;
     } finally {
         messageEditSaveInFlight = false;
+        setTimeout(resumeChatRecovery, 0);
     }
 
     if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
@@ -17471,7 +17809,6 @@ async function epubBoundaries(strategy, metadata, messages, filename) {
 /** Open the per-export draft and generate an EPUB from the selected chat. */
 async function exportManageChatsEpub(rowContext, filename) {
     $('#epub-return-export').remove();
-    await saveChatConditional();
     const payload = await fetchManageChatsHtmlExportMessages(rowContext, filename, true);
     const records = Array.isArray(payload) ? payload : payload.messages;
     if (!Array.isArray(records)) throw new Error(t`Could not export ePub.`);
@@ -17609,7 +17946,6 @@ async function exportManageChatsEpub(rowContext, filename) {
 }
 
 async function exportManageChatsChatAsHtml(rowContext, filename) {
-    await saveChatConditional();
     const messages = await fetchManageChatsHtmlExportMessages(rowContext, filename);
     const html = await buildManageChatsHtmlExport(rowContext, filename, messages);
     download(html, `${filename.replace(/\.(jsonl|sqlite)$/i, '')}.html`, 'text/html');
@@ -17623,7 +17959,6 @@ async function exportManageChatsOwnerChat(ownerContext, filename, format) {
         return;
     }
 
-    await saveChatConditional();
     const body = {
         is_group: details.isGroup,
         avatar_url: details.avatarUrl || null,
@@ -17711,7 +18046,6 @@ async function deleteOrphanCharacterChat(orphanKey, fileName) {
 }
 
 async function exportOrphanCharacterChat(orphanKey, filename, format) {
-    await saveChatConditional();
     const body = {
         is_group: false,
         avatar_url: makeOrphanAvatarUrl(orphanKey),
@@ -19358,6 +19692,7 @@ export function hideSwipeButtons({ hideCounters = false } = {}) {
  * @returns {Promise<number>|undefined} - The ID of the new swipe after deletion.
  */
 export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
+    if (!isChatSynchronized()) return;
     messageId = Number(messageId);
     const editTarget = activeMessageEditSession ? resolveActiveMessageEditSession() : null;
     if (editTarget && !editTarget.ok) {
@@ -19396,6 +19731,7 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
         return;
     }
 
+    const beforeDelete = structuredClone(message);
     const deletedSwipeSnapshotKey = message.swipe_info?.[swipeId]?.extra?.promptSnapshotKey;
     message.swipes.splice(swipeId, 1);
 
@@ -19464,6 +19800,10 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
         ? await saveMessageUpdateByUuid(message)
         : await saveChatConditional({ immediate: true });
     if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+        if (!isChatSynchronized() && recovery.reason === 'rejected' && chat[messageId] === message) {
+            chat[messageId] = beforeDelete;
+            updateMessageBlock(messageId, beforeDelete);
+        }
         await reloadCurrentChat();
         return;
     }
@@ -19664,6 +20004,11 @@ function resumeChatSaveAfterSwipeGeneration() {
 }
 
 export async function saveChatConditional(options = {}) {
+    if (!isChatSynchronized()) {
+        recovery.dirty = true;
+        recovery.version++;
+        return CHAT_SAVE_RESULT.FAILED;
+    }
     const immediate = options?.immediate === true;
     const saveOptions = { ...(options || {}) };
     delete saveOptions.immediate;
@@ -20429,6 +20774,7 @@ function formatSwipeCounter(current, total) {
  * @param {boolean} [params.persist=true] Whether to persist the selected swipe.
  */
 export async function swipe(event, direction, { source, repeated, message = chat[chat.length - 1], forceMesId, forceSwipeId, forceDuration, persist = true } = {}) {
+    if (!isChatSynchronized()) return;
     if (chat.length === 0) {
         console.warn('Swipe was called on an empty chat.');
         return;
@@ -20633,6 +20979,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
         delete document.body.dataset.swiping;
         showSwipeButtons();
         resumeChatSaveAfterSwipeGeneration();
+        setTimeout(resumeChatRecovery, 0);
         if (willGenerateSwipe && !generation) {
             unblockGeneration('swipe');
         }
@@ -22522,6 +22869,7 @@ jQuery(async function () {
 
     //confirms message deletion with the "ok" button
     $('#dialogue_del_mes_ok').on('click', async function () {
+        if (!isChatSynchronized()) return;
         $('#dialogue_del_mes').css('display', 'none');
         $('#send_form').css('display', css_send_form_display);
         $('.del_checkbox').each(function () {
@@ -22533,6 +22881,7 @@ jQuery(async function () {
 
         if (this_del_mes >= 0) {
             const deletedMessageId = this_del_mes;
+            const removed = chat.slice(deletedMessageId);
             const retainedMessage = deletedMessageId > 0 ? chat[deletedMessageId - 1] : null;
             chatElement.find(`.mes[mesid="${this_del_mes}"]`).nextAll('div').remove();
             chatElement.find(`.mes[mesid="${this_del_mes}"]`).remove();
@@ -22552,6 +22901,12 @@ jQuery(async function () {
                 saveResult = await saveChatConditional();
             }
             if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+                if (!isChatSynchronized() && recovery.reason === 'rejected' && chat.length === deletedMessageId) {
+                    for (const message of removed) chat.push(message);
+                    syncPartialChatRangeStateAfterMutation();
+                    await recomputeTimedWorldInfo();
+                    await renderLiveTailWindowAfterSend();
+                }
                 showSwipeButtons();
                 this_del_mes = -1;
                 is_delete_mode = false;
@@ -23487,7 +23842,7 @@ jQuery(async function () {
     await firstLoadInit();
 
     window.addEventListener('beforeunload', (e) => {
-        if (isChatSaving || hasPendingDebouncedChatSave() || this_edit_mes_id >= 0
+        if (!isChatSynchronized() || isChatSaving || hasPendingDebouncedChatSave() || this_edit_mes_id >= 0
             || hasUnsavedCharacterEdits()) {
             e.preventDefault();
             e.returnValue = true;

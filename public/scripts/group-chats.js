@@ -78,6 +78,8 @@ import {
     getChatSaveRevision,
     setChatSaveRevision,
     getChatSaveSessionId,
+    isChatSynchronized,
+    getActiveChatRevisionKey,
     warnStaleChatSave,
     queueAcknowledgedChatRevisionRequest,
     currentChatFileNameLooksSqlite,
@@ -409,7 +411,7 @@ async function regenerateGroup() {
             }
 
             const deleteResult = await deleteLastMessage({ persist: true, regeneratePrepare: true });
-            if (deleteResult === CHAT_SAVE_RESULT.FAILED) {
+            if (!isChatSynchronized() || deleteResult === CHAT_SAVE_RESULT.FAILED) {
                 return;
             }
         }
@@ -501,7 +503,7 @@ async function validateGroup(group) {
     }
 }
 
-export async function getGroupChat(groupId, reload = false) {
+export async function getGroupChat(groupId, reload = false, replacement) {
     const group = groups.find((x) => x.id === groupId);
     if (!group) {
         console.warn('Group not found', groupId);
@@ -513,10 +515,11 @@ export async function getGroupChat(groupId, reload = false) {
     await unshallowGroupMembers(groupId);
 
     const chat_id = group.chat_id;
+    const revisionChatKey = getActiveChatRevisionKey();
     const initialCount = getInitialChatDisplayCount();
     let payload;
     try {
-        payload = await loadGroupChat(chat_id, { withMetadata: true, chunked: true });
+        payload = replacement ?? await loadGroupChat(chat_id, { withMetadata: true, chunked: true });
         if (!chunkedPayloadIncludesLatestTail(payload)) {
             console.warn('Initial group chat payload did not include the latest tail. Refetching latest tail before render.', {
                 totalMessages: payload?.totalMessages,
@@ -534,10 +537,12 @@ export async function getGroupChat(groupId, reload = false) {
         return;
     }
 
+    if ((!replacement && !isChatSynchronized()) || revisionChatKey !== getActiveChatRevisionKey()) return false;
+    payload.revisionChatKey = revisionChatKey;
     const data = payload.messages;
     const metadata = payload.chat_metadata;
     const totalMessages = Number.isInteger(Number(payload.totalMessages)) ? Number(payload.totalMessages) : (Array.isArray(data) ? data.length : 0);
-    const freshChat = !metadata.tainted && totalMessages === 0;
+    const freshChat = !replacement && !metadata.tainted && totalMessages === 0;
 
     updateChatMetadata(metadata, true);
     await ensureDeferredLoaderShown({ force: totalMessages >= LONG_CHAT_DISPLAY_MIN || freshChat });
@@ -574,8 +579,8 @@ export async function getGroupChat(groupId, reload = false) {
         } else {
             await saveGroupChat(groupId, false);
         }
-    } else if (Array.isArray(data) && data.length) {
-        applyChunkedChatPayload(payload, { replace: true, currentView: 'tail' });
+    } else if (Array.isArray(data) && (data.length || replacement)) {
+        if (applyChunkedChatPayload(payload, { replace: true, currentView: 'tail' }) === false) return false;
         const firstLoadedMessage = chat.find(message => message);
         if (firstLoadedMessage) {
             firstLoadedMessage.is_group = true;
@@ -932,12 +937,14 @@ function resetSelectedGroup() {
     is_group_generating = false;
 }
 
-async function saveGroupChat(groupId, shouldSaveGroup, { force = false, forcePush = false, forceLoadedRange = null, requireLoadedRange = false, retrySameSessionStale = true } = {}) {
+async function saveGroupChat(groupId, shouldSaveGroup, { force = false, forcePush = false, forceLoadedRange = null, requireLoadedRange = false } = {}) {
+    if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     const group = groups.find(x => x.id == groupId);
     const chat_id = group.chat_id;
     group['date_last_chat'] = Date.now();
     const shouldTrackRevision = String(selected_group) === String(groupId) && String(getCurrentChatId() || '') === String(chat_id || '');
     normalizeChatIdentities(chat, { generateUuid: uuidv4 });
+    const snapshotRevision = getChatSaveRevision();
     const savePayload = await prepareCurrentChatSavePayload({
         allowPartialSave: shouldTrackRevision,
         forceLoadedRange,
@@ -966,14 +973,18 @@ async function saveGroupChat(groupId, shouldSaveGroup, { force = false, forcePus
     let responseData = null;
     let errorData = null;
     if (shouldTrackRevision && currentChatFileNameLooksSqlite()) {
-        ({ response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
+        let outcome;
+        ({ outcome, response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
             url: '/api/chats/group/save',
+            snapshotRevision,
             body: {
                 ...requestBody,
                 base_revision: baseRevision,
                 operation_id: operationId,
             },
         })));
+        if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
+        if (outcome !== 'saved' && outcome !== 'failed') return CHAT_SAVE_RESULT.FAILED;
     } else {
         response = await fetch('/api/chats/group/save', {
             method: 'POST',
@@ -988,11 +999,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, { force = false, forcePus
         try {
             errorData ??= await response.json();
             if (errorData?.error === 'stale_revision') {
-                const staleResult = warnStaleChatSave(errorData);
-                console.error('Group chat save rejected as stale', errorData);
-                if (retrySameSessionStale && staleResult.sameSessionStale) {
-                    return saveGroupChat(groupId, shouldSaveGroup, { force, forcePush, forceLoadedRange, requireLoadedRange, retrySameSessionStale: false });
-                }
+                warnStaleChatSave();
                 return CHAT_SAVE_RESULT.FAILED;
             }
         } catch {
@@ -1091,13 +1098,16 @@ export async function saveCurrentGroupMessageIncremental(messageId, message) {
         message_uuid: messageUuid,
         message: structuredClone(message),
     };
-    const { response, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
+    const { outcome, response, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
         url: '/api/chats/group/message/update',
         method: 'PATCH',
         headers: getRequestHeaders(),
         operationType: 'group_incremental_update',
-        body: { ...operation, operation_id: operationId, base_revision: baseRevision, save_session_id: saveSessionId },
+        requiresSync: chat[targetMessageId]?.aikobots_message_uuid !== messageUuid,
+        body: { ...operation, message: { ...operation.message, is_system: chat[targetMessageId]?.is_system }, operation_id: operationId, base_revision: baseRevision, save_session_id: saveSessionId },
     }));
+    if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
+    if (outcome !== 'saved' && outcome !== 'failed') return CHAT_SAVE_RESULT.FAILED;
 
     if (!response.ok) {
         try {

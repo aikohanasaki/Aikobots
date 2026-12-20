@@ -50,6 +50,11 @@ export async function resolveStmbOperation(chatRef, id, action = 'retry', isCurr
             },
         };
     });
+    if (result.outcome === 'saved_requires_sync') return { ...result.responseData, requiresChatReload: true };
+    if (result.outcome && !['saved', 'failed'].includes(result.outcome)) {
+        const code = 'StmbRecoveryRevisionChanged';
+        throw Object.assign(new Error(getStmbRecoveryErrorMessage({ code })), { code });
+    }
     if (!result.response.ok) {
         const error = result.errorData?.error;
         throw Object.assign(new Error('Memory Books recovery could not complete.'), {
@@ -147,6 +152,11 @@ async function saveStmbOperation(path, payload, { signal, isCurrent, onAcknowled
             },
         };
     });
+    if (result.outcome === 'saved_requires_sync') return { ...result.responseData, requiresChatReload: true };
+    if (result.outcome && !['saved', 'failed'].includes(result.outcome)) {
+        const code = 'StmbRecoveryRevisionChanged';
+        throw Object.assign(new Error(getStmbRecoveryErrorMessage({ code })), { code });
+    }
     if (!result.response.ok) {
         const error = result.errorData?.error;
         throw Object.assign(new Error(getStmbRecoveryErrorMessage(error)), { code: error?.code, type: error?.type, status: result.response.status });

@@ -1776,13 +1776,14 @@ async function syncUserNameToPersona() {
         persona_avatar: user_avatar,
         integrity: chat_metadata?.integrity,
     };
-    const { response, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
+    const { outcome, response, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => ({
         url: '/api/chats/sync-user-persona',
         method: 'POST',
         headers: getRequestHeaders(),
         operationType: 'persona_sync',
         body: { ...operation, operation_id: operationId, base_revision: baseRevision, save_session_id: saveSessionId },
     }));
+    if (outcome !== 'saved' && outcome !== 'failed') return;
 
     if (!response.ok) {
         if (errorData?.error === 'stale_revision') {

@@ -7021,5 +7021,13 @@
     "Generating ePub…": "ePub を生成中…",
     "Invalid ePub CSS.": "無効な ePub CSS です。",
     "Title is required.": "タイトルは必須です。",
-    "Choose an available chapter strategy.": "利用可能な章の作成方法を選択してください。"
+    "Choose an available chapter strategy.": "利用可能な章の作成方法を選択してください。",
+    "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "チャットが同期されていません。保存と返信の挿入を停止中です。保留中の返信は7日後に期限切れになります。",
+    "Retry pending save": "??????????",
+    "This save may already have committed. Retrying may apply the original change.": "??????????????????????????????????????????????",
+    "Copy draft": "下書きをコピー",
+    "Keep my changes": "変更を保持",
+    "Chat refreshed. The last action was rejected. Please retry it.": "チャットを更新しました。直前の操作が拒否されました。もう一度お試しください。",
+    "Chat refreshed. Check whether your change was saved before retrying.": "チャットを更新しました。再試行する前に変更が保存されたか確認してください。",
+    "Chat refresh failed. Please retry.": "チャットの更新に失敗しました。もう一度お試しください。"
 }
