@@ -17,6 +17,35 @@ function browserFunction(source, start, end, name, context) {
     return vm.runInNewContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))).replace(/^export /gm, '') + `\n${name}`, { getSavedClaudeCacheMode, updateGoogleSamplingControls() {}, ...context });
 }
 
+test('failed Z.AI status checks only change status for the requested endpoint', async () => {
+    for (const failFetch of [false, true]) {
+        for (const [source, endpoint] of [['zai', 'common'], ['zai', 'coding'], ['openai', 'common']]) {
+            const settings = { chat_completion_source: 'zai', zai_endpoint: 'common' };
+            const statuses = [];
+            let requestedEndpoint;
+            let completed = 0;
+            const check = browserFunction(openaiSource, 'async function runStatusOpen(', 'async function getStatusOpen(', 'runStatusOpen', {
+                oai_settings: settings,
+                chat_completion_sources: { ZAI: 'zai', OPENAI: 'openai', CLAUDE: 'claude' },
+                providerConfigs: {}, isCurrentStatusCheck: () => true,
+                getRequestHeaders: () => ({}),
+                fetch: async (_url, options) => {
+                    requestedEndpoint = JSON.parse(options.body).zai_endpoint;
+                    Object.assign(settings, { chat_completion_source: source, zai_endpoint: endpoint });
+                    if (failFetch) throw new Error('Synthetic network failure');
+                    return { ok: false, statusText: 'Synthetic HTTP failure' };
+                },
+                console: { error() {} }, setOnlineStatus: status => statuses.push(status),
+                updateFeatureSupportFlags() {}, resultCheckStatus() { completed++; },
+            });
+            await check(1, new AbortController());
+            assert.equal(requestedEndpoint, 'common');
+            assert.deepEqual(statuses, source === 'zai' && endpoint === 'common' ? ['no_connection'] : []);
+            assert.equal(completed, 1);
+        }
+    }
+});
+
 test('regular Generate selects the output token field for its actual endpoint', async () => {
     const settings = { openai_max_tokens: 512, openai_model: 'synthetic', azure_openai_model: 'synthetic', gemini_cache_write_mode: 'off', openai_cache_mode: 'off' };
     const build = browserFunction(openaiSource, 'async function buildOpenAIGenerateData(', 'async function sendOpenAIRequest(', 'buildOpenAIGenerateData', {

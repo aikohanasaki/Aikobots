@@ -4848,7 +4848,9 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
 
     if (selected_group || String(this_chid) !== String(id)) {
         const key = getActiveChatRevisionKey();
-        const character = characters[id];
+        let character = characters[id];
+        const fileName = character.chat;
+        const avatar = character.avatar;
         //if clicked on a different character from what was currently selected
         if (!is_send_press) {
             if (isChatSynchronized() && blockMessageEditNavigation()) {
@@ -4861,7 +4863,24 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
 
             const deferredLoader = deferLoader();
             try {
-                if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => characters[id] === character && getActiveChatRevisionKey() === key && validateDestination(stage) })) return;
+                let replacement;
+                if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
+                    if (characters[id] !== character || character.avatar !== avatar || (loadChat && character.chat !== fileName) || getActiveChatRevisionKey() !== key) return false;
+                    if (!stage || !loadChat) return validateDestination(stage);
+                    return (async () => {
+                        try {
+                            if (!await validateDestination(stage)) return false;
+                            await unshallowCharacter(id);
+                            const hydrated = characters[id];
+                            if (!hydrated || hydrated.shallow || hydrated.avatar !== avatar || hydrated.chat !== fileName || getActiveChatRevisionKey() !== key) return false;
+                            character = hydrated;
+                            replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName);
+                            return Boolean(replacement);
+                        } catch {
+                            return false;
+                        }
+                    })();
+                } })) return;
                 discardTemporaryCharacterChat();
                 cancelTtsPlay();
                 resetSelectedGroup();
@@ -4871,7 +4890,10 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
                 chat.length = 0;
                 chat_metadata = {};
                 if (loadChat) {
-                    await getChat();
+                    if (replacement) {
+                        replacement.revisionChatKey = getActiveChatRevisionKey();
+                        await loadCharacterChat(replacement);
+                    } else await getChat();
                 }
             } finally {
                 await deferredLoader.clear();
@@ -7888,7 +7910,10 @@ async function recoverChat(state, manual = false) {
         state.banner?.remove();
         if (recovery !== state) return;
         recovery = null;
-        if (state.firstSaveFileName) await finalizeFirstCharacterChatSave(state.firstSaveFileName);
+        if (state.firstSaveFileName) {
+            await finalizeFirstCharacterChatSave(state.firstSaveFileName);
+            if (state.key !== getActiveChatRevisionKey()) return;
+        }
         if (uuid && chat.length) {
             const key = getActiveChatRevisionKey();
             const target = Math.min(position, chat.length - 1);
@@ -14597,9 +14622,14 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
 
 /** Completes the local and remote chat identity transition after a confirmed first save. */
 async function finalizeFirstCharacterChatSave(fileName) {
+    const characterId = this_chid;
     clearTemporaryCharacterChat();
-    characters[this_chid]['date_last_chat'] = Date.now();
-    await updateRemoteChatName(this_chid, fileName);
+    characters[characterId]['date_last_chat'] = Date.now();
+    const remoteUpdate = updateRemoteChatName(characterId, fileName);
+    // The remote update assigns the saved filename synchronously, changing the chat key.
+    const key = getActiveChatRevisionKey();
+    await remoteUpdate;
+    if (String(characterId) !== String(this_chid) || key !== getActiveChatRevisionKey()) return;
     $('#selected_chat_pole').val(fileName);
     await eventSource.emit(event_types.CHAT_CREATED);
 }

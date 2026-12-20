@@ -4910,6 +4910,11 @@ async function runStatusOpen(statusCheckId, statusCheckController) {
             return;
         }
 
+        if (data.chat_completion_source === chat_completion_sources.ZAI
+            && (oai_settings.chat_completion_source !== chat_completion_sources.ZAI || data.zai_endpoint !== oai_settings.zai_endpoint)) {
+            return resultCheckStatus();
+        }
+
         console.error(error);
 
         if (oai_settings.chat_completion_source === chat_completion_sources.CLAUDE) {

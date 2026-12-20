@@ -504,7 +504,7 @@ async function validateGroup(group) {
     }
 }
 
-export async function getGroupChat(groupId, reload = false, replacement) {
+export async function getGroupChat(groupId, reload = false, replacement, initializeFreshChat = !replacement) {
     const group = groups.find((x) => x.id === groupId);
     if (!group) {
         console.warn('Group not found', groupId);
@@ -543,7 +543,7 @@ export async function getGroupChat(groupId, reload = false, replacement) {
     const data = payload.messages;
     const metadata = payload.chat_metadata;
     const totalMessages = Number.isInteger(Number(payload.totalMessages)) ? Number(payload.totalMessages) : (Array.isArray(data) ? data.length : 0);
-    const freshChat = !replacement && !metadata.tainted && totalMessages === 0;
+    const freshChat = initializeFreshChat && !metadata.tainted && totalMessages === 0;
 
     updateChatMetadata(metadata, true);
     await ensureDeferredLoaderShown({ force: totalMessages >= LONG_CHAT_DISPLAY_MIN || freshChat });
@@ -2368,7 +2368,8 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
         return false;
     }
 
-    if (!groups.find(x => x.id === groupId)) {
+    const group = groups.find(x => x.id === groupId);
+    if (!group) {
         console.log('Group not found', groupId);
         return false;
     }
@@ -2379,7 +2380,17 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
 
     if (!is_send_press && !is_group_generating) {
         if (selected_group !== groupId) {
-            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => groups.some(group => group.id === groupId) && validateDestination(stage) })) return false;
+            const fileName = group.chat_id;
+            let replacement;
+            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
+                if (!groups.includes(group) || (loadChat && group.chat_id !== fileName)) return false;
+                if (!stage || !loadChat) return validateDestination(stage);
+                return Promise.resolve(validateDestination(stage)).then(async valid => {
+                    if (!valid) return false;
+                    replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName);
+                    return Boolean(replacement);
+                });
+            } })) return false;
             select_group_chats(groupId);
             clearManualSpeakerQueue({ forceDisplayReset: true });
             discardTemporaryCharacterChat();
@@ -2391,7 +2402,7 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
             updateChatMetadata({}, true);
             chat.length = 0;
             if (loadChat) {
-                await getGroupChat(groupId);
+                await getGroupChat(groupId, false, replacement, true);
             }
             return true;
         }

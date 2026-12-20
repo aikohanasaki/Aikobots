@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+const groupChats = fs.readFileSync(new URL('../public/scripts/group-chats.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const reasoning = fs.readFileSync(new URL('../public/scripts/reasoning.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const openai = fs.readFileSync(new URL('../public/scripts/openai.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const fallback = 'Only reasoning tokens were returned. No response text was generated.';
@@ -973,6 +974,61 @@ test('recovery waits for dispatched acknowledgements before fetching a replaceme
     assert.equal(context.recovery, null);
 });
 
+test('first-save recovery completion stays with the saved chat after navigation', async () => {
+    for (const destination of ['same chat', 'other character', 'other chat']) {
+        const state = { key: '0:temporary', firstSaveFileName: 'saved', reason: 'saved_requires_sync', version: 0, drafts: new Set() };
+        let finishRemote;
+        let remoteStarted;
+        const started = new Promise(resolve => { remoteStarted = resolve; });
+        const updates = [];
+        const events = [];
+        let resumed = 0;
+        let notifications = 0;
+        const context = vm.createContext({
+            recovery: state, this_chid: 0, characters: [{ chat: 'temporary', avatar: 'a.png' }, { chat: 'other', avatar: 'b.png' }],
+            getActiveChatRevisionKey: () => `${context.this_chid}:${context.characters[context.this_chid].chat}`,
+            getChatSaveRevision: () => 5, chatRevisionOperationQueue: Promise.resolve(), chat_metadata: {},
+            showRecoveryWarning() {}, recoveryDrafts: () => [], hasRecoveryWork: () => false,
+            t: parts => parts.join(''), toastr: { success: () => notifications++ },
+            is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
+            hasActiveSwipeOperation: () => false, messageEditSaveInFlight: false,
+            getInitialChatDisplayCount: () => 10, chunkedPayloadIncludesLatestTail: () => true,
+            fetchChunkedChat: async () => ({ revisionChatKey: state.key, chat_revision: 5, messages: [] }),
+            validateChunkedChatPayload: payload => payload, isViewingLiveTail: () => true, chat: [],
+            reloadChatMutex: { update: async () => {
+                context.characters[0].chat = 'saved';
+                state.key = context.getActiveChatRevisionKey();
+                return true;
+            } },
+            clearTemporaryCharacterChat() {}, getRequestHeaders: () => ({}),
+            fetch: async (url, options) => {
+                assert.equal(url, '/api/characters/merge-attributes');
+                assert.deepEqual(JSON.parse(options.body), { avatar: 'a.png', chat: 'saved' });
+                remoteStarted();
+                return new Promise(resolve => { finishRemote = resolve; });
+            },
+            $: () => ({ val: value => updates.push(value) }),
+            eventSource: { emit: async event => events.push(event) }, event_types: { CHAT_CREATED: 'created' },
+            resumePendingGenerationForCurrentChat: () => resumed++,
+        });
+        vm.runInContext([
+            'async function recoverChat(', 'async function finalizeFirstCharacterChatSave(', 'export async function updateRemoteChatName(',
+        ].map(signature => declaration(script, signature)).join('\n'), context);
+        const refresh = context.recoverChat(state);
+        await started;
+        assert.equal(context.recovery, null);
+        if (destination === 'other character') context.this_chid = 1;
+        if (destination === 'other chat') context.characters[0].chat = 'other';
+        finishRemote({ ok: true });
+        await refresh;
+        const active = destination === 'same chat';
+        assert.deepEqual(updates, active ? ['saved'] : []);
+        assert.deepEqual(events, active ? ['created'] : []);
+        assert.equal(resumed, Number(active));
+        assert.equal(notifications, Number(active));
+    }
+});
+
 test('failed direct and group replacement restores detached drafts and loaded state', async () => {
     for (const group of [null, 'group']) {
         const state = { key: 'chat' };
@@ -1101,5 +1157,76 @@ test('a staged group destination must still belong to the group on the server', 
         });
         vm.runInContext(declaration(script, 'export async function stageRecoveryChatDestination('), context);
         assert.equal(await context.stageRecoveryChatDestination(owner.ownerContext, 'target'), available ? payload : null);
+    }
+});
+
+test('direct owner selection retains the staged chat before discarding recovery', async () => {
+    for (const type of ['character', 'group']) {
+        for (const outcome of ['available', 'missing', 'changed', 'synchronized', 'managed']) {
+            const character = { avatar: 'target.png', chat: 'target', shallow: true };
+            const group = { id: 'group', chat_id: 'target' };
+            const payload = { header: { chat_revision: 1 }, messages: [] };
+            const calls = [];
+            const context = vm.createContext({
+                characters: [{}, character], groups: [group], this_chid: 0, selected_group: null,
+                chat: [{ mes: 'retained draft' }], chat_metadata: {},
+                isChatSaving: false, is_send_press: false, is_group_generating: false,
+                isChatSynchronized: () => outcome === 'synchronized',
+                blockMessageEditNavigation: () => false,
+                getActiveChatRevisionKey: () => calls.includes('switch') ? 'destination' : 'source',
+                confirmCharacterEditorNavigation: async () => true,
+                deferLoader: () => ({ clear: async () => {} }),
+                unshallowCharacter: async id => {
+                    context.characters[id] = { ...character, shallow: false };
+                },
+                clearChatForNavigation: async ({ validateDestination }) => {
+                    if (!validateDestination()) return false;
+                    if (outcome !== 'synchronized' && (!await validateDestination(true) || !validateDestination())) return false;
+                    calls.push('clear');
+                    return true;
+                },
+                stageRecoveryChatDestination: async (owner, fileName) => {
+                    assert.equal(owner.type, type);
+                    assert.equal(fileName, 'target');
+                    calls.push('stage');
+                    if (outcome === 'changed') {
+                        if (type === 'character') context.characters[1].chat = 'other';
+                        else group.chat_id = 'other';
+                    }
+                    return outcome === 'missing' ? null : payload;
+                },
+                discardTemporaryCharacterChat() {}, cancelTtsPlay() {}, resetSelectedGroup() {},
+                setCharacterId() { calls.push('switch'); },
+                select_group_chats() {}, clearManualSpeakerQueue() {}, setCharacterName() {},
+                setEditedMessageId() {}, updateChatMetadata() {},
+                loadCharacterChat: async replacement => {
+                    assert.equal(replacement, payload);
+                    assert.equal(replacement.revisionChatKey, 'destination');
+                    calls.push('render');
+                },
+                getChat: async () => calls.push('fetch'),
+                getGroupChat: async (id, reload, replacement) => {
+                    assert.equal(id, group.id);
+                    if (replacement) assert.equal(replacement, payload);
+                    calls.push(replacement ? 'render' : 'fetch');
+                },
+            });
+            vm.runInContext(declaration(type === 'character' ? script : groupChats,
+                type === 'character' ? 'export async function selectCharacterById(' : 'export async function openGroupById('), context);
+            const options = outcome === 'managed' ? {
+                loadChat: false,
+                validateDestination: stage => { if (stage) calls.push('managed stage'); return true; },
+            } : {};
+            if (type === 'character') await context.selectCharacterById(1, options);
+            else await context.openGroupById(group.id, options);
+            assert.deepEqual(calls, {
+                available: ['stage', 'clear', 'switch', 'render'],
+                missing: ['stage'],
+                changed: ['stage'],
+                synchronized: ['clear', 'switch', 'fetch'],
+                managed: ['managed stage', 'clear', 'switch'],
+            }[outcome]);
+            assert.equal(context.chat.length, ['missing', 'changed'].includes(outcome) ? 1 : 0);
+        }
     }
 });
