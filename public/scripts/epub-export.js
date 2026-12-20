@@ -80,10 +80,10 @@ function repair(root) {
     for (const node of root.querySelectorAll('table,dl')) {
         const children = [...node.children].map(child => child.localName);
         const valid = node.localName === 'table'
-            ? /^(caption )?(thead )?(?:(tbody )+|(tr )+)(tfoot )?$/.test(children.map(tag => tag+' ').join(''))
+            ? /^(caption )?(thead )?(?:(tbody )+|(tr )+)(tfoot )?$/.test(children.map(tag => tag + ' ').join(''))
                 && [...node.querySelectorAll('thead,tbody,tfoot')].every(section => section.children.length && [...section.children].every(child => child.localName === 'tr'))
                 && [...node.querySelectorAll('tr')].every(row => row.children.length && [...row.children].every(cell => ['td','th'].includes(cell.localName)))
-            : /^(?:(?:dt )+(?:dd )+)+$/.test(children.map(tag => tag+' ').join(''));
+            : /^(?:(?:dt )+(?:dd )+)+$/.test(children.map(tag => tag + ' ').join(''));
         if (valid && ![...node.childNodes].some(child => child.nodeType === 3 && child.textContent.trim())) continue;
         const structural = node.localName === 'table' ? 'caption,thead,tbody,tfoot,tr,td,th' : 'dt,dd';
         for (const child of [...node.querySelectorAll(structural)].reverse()) {
@@ -322,22 +322,22 @@ export async function generateEpub({ messages, settings, title, author, language
             const raw = String(message.extra?.display_text || message.mes || '');
             const block = element(chapter.body,'div',null,{ class:'message ' + (settings.borders ? 'message-border ' : '') + (raw.includes('[OOC:') || raw.includes('[Okia:') ? 'ooc-message' : message.is_system ? 'system-message' : message.is_user ? 'user-message' : 'character-message') });
             if (settings.speaker || settings.timestamps || settings.avatars || settings.numbers) {
-                const meta = element(block,'div',null,{class:'message-metadata'});
+                const meta = element(block,'div',null,{ class:'message-metadata' });
                 if (settings.avatars) {
                     const resource = await image(avatar(message));
-                    if (resource) element(meta,'img',null,{class:'message-avatar',src:'../'+resource,alt:''});
+                    if (resource) element(meta,'img',null,{ class:'message-avatar',src:'../' + resource,alt:'' });
                 }
-                if (settings.speaker) element(meta,'strong',speaker(message),{class:'message-speaker'});
-                if (settings.numbers) element(meta,'span',' #' + messageNumber,{class:'message-number'});
-                if (settings.timestamps) element(meta,'div',message.send_date || '',{class:'message-timestamp'});
+                if (settings.speaker) element(meta,'strong',speaker(message),{ class:'message-speaker' });
+                if (settings.numbers) element(meta,'span',' #' + messageNumber,{ class:'message-number' });
+                if (settings.timestamps) element(meta,'div',message.send_date || '',{ class:'message-timestamp' });
             }
-            copyBody(element(block,'div',null,{class:'message-text'}),body);
+            copyBody(element(block,'div',null,{ class:'message-text' }),body);
             count++; size += body.innerHTML.length;
             if (segmenter) for (const word of segmenter.segment(body.textContent)) if (word.isWordLike) words++;
             if (i % 20 === 0) { progress(i, messages.length); await new Promise(resolve => setTimeout(resolve,0)); }
         }
         progress(messages.length,messages.length);
-        if (!ordinal) element(element(list,'li'),'a',title,{href:'title.xhtml'});
+        if (!ordinal) element(element(list,'li'),'a',title,{ href:'title.xhtml' });
         flush();
     } finally { frame.remove(); }
     add('nav.xhtml',serialize(nav.doc),'application/xhtml+xml','nav');
@@ -350,22 +350,22 @@ export async function generateEpub({ messages, settings, title, author, language
     bytes[8] = (bytes[8] & 63) | 128;
     const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
     const uuid = [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join('-');
-    element(metadata,'dc:identifier','urn:uuid:'+uuid,{id:'book-id'},DC);
+    element(metadata,'dc:identifier','urn:uuid:' + uuid,{ id:'book-id' },DC);
     element(metadata,'dc:title',title,{},DC);
     element(metadata,'dc:language',language,{},DC);
     if (author) element(metadata,'dc:creator',author,{},DC);
     element(metadata,'dc:publisher','Aikobots',{},DC);
     const modified = new Date().toISOString().replace(/\.\d{3}Z$/,'Z');
     element(metadata,'dc:date',modified.slice(0,10),{},DC);
-    element(metadata,'meta',modified,{property:'dcterms:modified'});
+    element(metadata,'meta',modified,{ property:'dcterms:modified' });
     const manifestNode = element(root,'manifest');
     for (const item of manifest) element(manifestNode,'item',null,item);
     const spineNode = element(root,'spine');
-    for (const id of spine) element(spineNode,'itemref',null,{idref:id});
-    zip.file('EPUB/content.opf',serialize(packageDoc),{createFolders:false});
+    for (const id of spine) element(spineNode,'itemref',null,{ idref:id });
+    zip.file('EPUB/content.opf',serialize(packageDoc),{ createFolders:false });
     const container = xmlDocument('urn:oasis:names:tc:opendocument:xmlns:container','container');
     container.documentElement.setAttribute('version','1.0');
-    element(element(container.documentElement,'rootfiles'),'rootfile',null,{'full-path':'EPUB/content.opf','media-type':'application/oebps-package+xml'});
-    zip.file('META-INF/container.xml',serialize(container),{createFolders:false});
-    return zip.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/epub+zip'});
+    element(element(container.documentElement,'rootfiles'),'rootfile',null,{ 'full-path':'EPUB/content.opf','media-type':'application/oebps-package+xml' });
+    zip.file('META-INF/container.xml',serialize(container),{ createFolders:false });
+    return zip.generateAsync({ type:'blob',compression:'DEFLATE',mimeType:'application/epub+zip' });
 }

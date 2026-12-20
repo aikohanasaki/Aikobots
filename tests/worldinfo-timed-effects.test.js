@@ -61,6 +61,7 @@ describe('world info timed effects recompute endpoint', () => {
                 }],
                 getHiddenBooks: () => [],
                 hasLorebook: () => true,
+                filterGlobalLorebookNames: (_user, names) => names,
             },
         );
 

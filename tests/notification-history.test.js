@@ -243,7 +243,8 @@ describe('toast exceptions in the browser', () => {
     beforeAll(async () => {
         browser = await chromium.launch({ executablePath: resolveSystemChromiumPath() || undefined });
     });
-    afterAll(async () => { await browser?.close(); });
+    // Closing the external Chromium process can exceed Jest's five-second hook timeout on Windows.
+    afterAll(async () => { await browser?.close(); }, 15_000);
     afterEach(async () => { await page?.close(); });
     beforeEach(async () => {
         page = await browser.newPage();

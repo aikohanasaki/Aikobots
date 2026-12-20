@@ -3636,6 +3636,10 @@ router.post('/status', async function (request, statusResponse) {
         apiUrl = new URL(request.body.reverse_proxy || API_XAI).toString();
         apiKey = request.body.reverse_proxy ? request.body.proxy_password : readRequestSecret(request, SECRET_KEYS.XAI);
         headers = {};
+    } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.ZAI) {
+        apiUrl = request.body.zai_endpoint === ZAI_ENDPOINT.CODING ? API_ZAI_CODING : API_ZAI_COMMON;
+        apiKey = readRequestSecret(request, SECRET_KEYS.ZAI);
+        if (!apiKey) return statusResponse.status(400).send({ error: true });
     } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.AIMLAPI) {
         apiUrl = API_AIMLAPI;
         apiKey = readRequestSecret(request, SECRET_KEYS.AIMLAPI);
@@ -3813,6 +3817,13 @@ router.post('/status', async function (request, statusResponse) {
             /** @type {any} */
             let data = await response.json();
 
+            if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.ZAI) {
+                const models = Array.isArray(data?.data)
+                    ? data.data.filter(model => typeof model?.id === 'string' && model.id.trim()).map(model => ({ id: model.id }))
+                    : [];
+                return statusResponse.send(models.length ? { data: models } : { error: true, bypass: true, data: [] });
+            }
+
             if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.POLLINATIONS && Array.isArray(data)) {
                 data = { data: data.map(model => ({ id: model.name, ...model })) };
             }
@@ -3868,7 +3879,7 @@ router.post('/status', async function (request, statusResponse) {
         }
         else {
             if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.ZAI) {
-                console.warn('Z.AI models endpoint status check failed:', response.status, response.statusText);
+                console.warn('Z.AI models endpoint status check failed:', response.status);
                 return statusResponse.send({ error: true, bypass: true, data: [] });
             }
 
@@ -3877,7 +3888,7 @@ router.post('/status', async function (request, statusResponse) {
         }
     } catch (e) {
         if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.ZAI) {
-            console.warn('Z.AI models status check connection error:', e?.message || e);
+            console.warn('Z.AI models status check connection error.');
             return statusResponse.send({ error: true, bypass: true, data: [] });
         }
 

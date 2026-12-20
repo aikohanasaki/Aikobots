@@ -7021,10 +7021,19 @@
     "Choose an available chapter strategy.": "Wähle eine verfügbare Kapitelstrategie.",
     "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Chat nicht synchron. Speichern und Einfügen von Antworten pausiert. Ausstehende Antworten verfallen nach 7 Tagen.",
     "Retry pending save": "Ausstehenden Speichervorgang erneut versuchen",
-    "This save may already have committed. Retrying may apply the original change.": "Dieser Speichervorgang wurde m?glicherweise bereits abgeschlossen. Ein erneuter Versuch kann die urspr?ngliche ?nderung anwenden.",
+    "This save may already have committed. Retrying may apply the original change.": "Dieser Speichervorgang wurde möglicherweise bereits abgeschlossen. Ein erneuter Versuch kann die ursprüngliche Änderung anwenden.",
+    "Could not export the current chat because pending changes could not be saved. Finish editing or resolve chat recovery first.": "Der aktuelle Chat konnte nicht exportiert werden, da ausstehende Änderungen nicht gespeichert werden konnten. Beende zuerst die Bearbeitung oder die Chat-Wiederherstellung.",
+    "The destination chat is unavailable. Your current chat was kept.": "Der Zielchat ist nicht verfügbar. Dein aktueller Chat wurde beibehalten.",
+    "The server has not confirmed the pending save. Retry it before refreshing, or leave the chat to discard local changes.": "Der Server hat den ausstehenden Speichervorgang noch nicht bestätigt. Versuche ihn vor der Aktualisierung erneut oder verlasse den Chat, um lokale Änderungen zu verwerfen.",
+    "The chat changed while you were confirming. Please try again.": "Der Chat hat sich während der Bestätigung geändert. Bitte versuche es erneut.",
+    "Leaving will discard unsaved changes in this chat. A pending save may still commit on the server.": "Beim Verlassen werden nicht gespeicherte Änderungen in diesem Chat verworfen. Ein ausstehender Speichervorgang kann auf dem Server noch abgeschlossen werden.",
+    "Leave chat": "Chat verlassen",
+    "Please wait for chat recovery or the current save to finish before leaving.": "Bitte warte, bis die Chat-Wiederherstellung oder der aktuelle Speichervorgang abgeschlossen ist, bevor du den Chat verlässt.",
+    "Chat out of sync. Retry the pending save or refresh the chat first.": "Chat nicht synchronisiert. Versuche den ausstehenden Speichervorgang erneut oder aktualisiere zuerst den Chat.",
     "Copy draft": "Entwurf kopieren",
     "Keep my changes": "Meine Änderungen behalten",
     "Chat refreshed. The last action was rejected. Please retry it.": "Chat aktualisiert. Die letzte Aktion wurde abgelehnt. Bitte erneut versuchen.",
     "Chat refreshed. Check whether your change was saved before retrying.": "Chat aktualisiert. Prüfe vor dem erneuten Versuch, ob die Änderung gespeichert wurde.",
-    "Chat refresh failed. Please retry.": "Chat konnte nicht aktualisiert werden. Bitte erneut versuchen."
+    "Chat refresh failed. Please retry.": "Chat konnte nicht aktualisiert werden. Bitte erneut versuchen.",
+    "This temporary chat has not been saved yet.": "Dieser tempor?re Chat wurde noch nicht gespeichert."
 }

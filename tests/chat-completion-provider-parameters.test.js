@@ -18,14 +18,41 @@ jest.unstable_mockModule('../src/claude.js', () => ({ ...claude, resolveClaudeCa
 jest.unstable_mockModule('../src/endpoints/google.js', () => ({ ...google, getVertexAIAuth: async () => ({ authHeader: 'Bearer test-key', authType: 'express' }) }));
 
 let generate;
+let status;
 beforeAll(async () => {
-    ({ handleChatCompletionsGenerate: generate } = await import('../src/endpoints/backends/chat-completions.js'));
+    const module = await import('../src/endpoints/backends/chat-completions.js');
+    generate = module.handleChatCompletionsGenerate;
+    status = module.router.stack.find(layer => layer.route?.path === '/status').route.stack[0].handle;
 });
 beforeEach(() => {
     fetchMock.mockReset();
     for (const method of ['debug', 'info', 'warn', 'error']) jest.spyOn(console, method).mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
+
+/** Calls the model discovery route with mocked provider transport and a synthetic key. */
+async function discoverZai(endpoint) {
+    const response = { setHeader() {}, send: jest.fn() };
+    await status({ body: { chat_completion_source: 'zai', zai_endpoint: endpoint, reverse_proxy: 'https://example.invalid', proxy_password: 'dummy-proxy-key' } }, response);
+    return response.send.mock.calls[0][0];
+}
+
+it.each([['common', 'api/paas'], ['coding', 'api/coding/paas']])('discovers Z.AI models on the %s endpoint using the saved key', async (endpoint, base) => {
+    fetchMock.mockResolvedValue(new nodeFetch.Response(JSON.stringify({ data: [{ id: 'glm-test-new' }, { id: null }, {}, null] })));
+    expect(await discoverZai(endpoint)).toEqual({ data: [{ id: 'glm-test-new' }] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe(`https://api.z.ai/${base}/v4/models`);
+    expect(fetchMock.mock.calls[0][1]).toEqual({ method: 'GET', headers: { Authorization: 'Bearer test-key' } });
+});
+
+it('preserves the Z.AI model discovery bypass when the catalog is unavailable', async () => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response('', { status: 503 }));
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ data: [] })));
+    fetchMock.mockRejectedValueOnce(new Error('Synthetic connection failure'));
+    for (let attempt = 0; attempt < 3; attempt++) {
+        expect(await discoverZai('coding')).toEqual({ error: true, bypass: true, data: [] });
+    }
+});
 
 /** Runs the real dispatcher with an in-memory request/response and mocked provider transport. */
 async function run(source, stream, parameters = {}) {

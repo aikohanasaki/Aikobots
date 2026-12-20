@@ -1069,7 +1069,7 @@ const providerConfigs = {
         apiKey: SECRET_KEYS.ZAI,
         apiKeySelector: '#api_key_zai',
         supportsReverseProxy: false,
-        supportsStatusCheck: false,
+        supportsStatusCheck: true,
     },
 };
 
@@ -2427,6 +2427,11 @@ function saveModelList(data, responseData = {}) {
         }
 
         $('#model_moonshot_select').val(oai_settings.moonshot_model).trigger('change');
+    }
+
+    if (oai_settings.chat_completion_source === chat_completion_sources.ZAI) {
+        rebuildZaiModelSelect(model_list);
+        $('#model_zai_select').trigger('change');
     }
 }
 
@@ -4660,6 +4665,7 @@ function loadOpenAISettings(data, settings) {
         }
     }
 
+    rebuildZaiModelSelect();
     $(`#settings_preset_openai option[value="${openai_setting_names[oai_settings.preset_settings_openai]}"]`).prop('selected', true);
     $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '');
 
@@ -4853,6 +4859,10 @@ async function runStatusOpen(statusCheckId, statusCheckController) {
         data.custom_include_headers = '';
     }
 
+    if (oai_settings.chat_completion_source === chat_completion_sources.ZAI) {
+        data.zai_endpoint = oai_settings.zai_endpoint;
+    }
+
     const canBypass = (oai_settings.chat_completion_source === chat_completion_sources.OPENAI && oai_settings.bypass_status_check) || oai_settings.chat_completion_source === chat_completion_sources.CUSTOM;
     if (canBypass) {
         setOnlineStatus(t`Status check bypassed`);
@@ -4878,6 +4888,11 @@ async function runStatusOpen(statusCheckId, statusCheckController) {
         const responseData = await response.json();
         if (!isCurrentStatusCheck(statusCheckId, statusCheckController)) {
             return;
+        }
+
+        if (data.chat_completion_source === chat_completion_sources.ZAI
+            && (oai_settings.chat_completion_source !== chat_completion_sources.ZAI || data.zai_endpoint !== oai_settings.zai_endpoint)) {
+            return resultCheckStatus();
         }
 
         if ('data' in responseData && Array.isArray(responseData.data)) {
@@ -5714,6 +5729,26 @@ function getGroqMaxContext(model, isUnlocked) {
 
     // Return context size if model found, otherwise use the unknown model fallback
     return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || getUnknownModelMaxContext(model);
+}
+
+/**
+ * Refreshes Z.AI model choices while retaining built-in options and the saved model ID.
+ * @param {{id: string}[]} models Model records returned by the API
+ */
+function rebuildZaiModelSelect(models = []) {
+    const select = $('#model_zai_select');
+    select.find('option[data-zai-discovered]').remove();
+    const selectedModel = oai_settings.zai_model || default_settings.zai_model;
+    const modelIds = new Set(select.find('option').map((_, option) => option.value).get());
+    for (const id of [...models.map(model => model.id), selectedModel]) {
+        if (!modelIds.has(id)) {
+            const option = new Option(id, id);
+            option.dataset.zaiDiscovered = '';
+            select.append(option);
+            modelIds.add(id);
+        }
+    }
+    select.val(selectedModel);
 }
 
 /**
@@ -7849,7 +7884,11 @@ export function initOpenAI() {
         saveSettingsDebounced();
     });
     $('#zai_endpoint').on('input', function () {
-        oai_settings.zai_endpoint = String($(this).val());
+        const endpoint = String($(this).val());
+        if (oai_settings.zai_endpoint !== endpoint) {
+            oai_settings.zai_endpoint = endpoint;
+            rebuildZaiModelSelect();
+        }
         saveSettingsDebounced();
     });
     $('#vertexai_service_account_json').on('input', onVertexAIServiceAccountJsonChange);

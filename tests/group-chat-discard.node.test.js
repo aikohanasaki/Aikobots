@@ -10,8 +10,7 @@ test('group chat navigation does not issue a redundant whole-chat save', async (
     const openGroupChatSource = source.slice(functionStart, functionEnd);
 
     assert.doesNotMatch(openGroupChatSource, /persistActiveGroupChat|saveGroupChat/u);
-    assert.match(openGroupChatSource, /if \(flushPendingSave\) \{\s*const pendingSaveResult = await flushDebouncedChatSave\(\);/u);
-    assert.match(openGroupChatSource, /await clearChat\(\{ flushPendingSave \}\)/u);
+    assert.match(openGroupChatSource, /await clearChatForNavigation\(\{ flushPendingSave,/u);
 });
 
 test('new group chats flush pending changes without a second whole-chat save', async () => {
@@ -21,8 +20,8 @@ test('new group chats flush pending changes without a second whole-chat save', a
     const createNewGroupChatSource = source.slice(functionStart, functionEnd);
 
     assert.doesNotMatch(createNewGroupChatSource, /persistActiveGroupChat|saveGroupChat/u);
-    assert.match(createNewGroupChatSource, /const pendingSaveResult = await flushDebouncedChatSave\(\)/u);
-    assert.ok(createNewGroupChatSource.indexOf('flushDebouncedChatSave()') < createNewGroupChatSource.indexOf('group.chat_id = newChatName'));
+    assert.match(createNewGroupChatSource, /await clearChatForNavigation\(\{ allowRecoveryDiscard,/u);
+    assert.ok(createNewGroupChatSource.indexOf('clearChatForNavigation(') < createNewGroupChatSource.indexOf('group.chat_id = newChatName'));
 });
 
 test('group chat loading refetches a missing latest tail before recovery can inspect it', async () => {

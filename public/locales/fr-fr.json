@@ -7081,11 +7081,20 @@
     "Title is required.": "Le titre est obligatoire.",
     "Choose an available chapter strategy.": "Choisissez une méthode de découpage disponible.",
     "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Discussion désynchronisée. Enregistrement et insertion des réponses en pause. Les réponses en attente expirent après 7 jours.",
-    "Retry pending save": "R?essayer l?enregistrement en attente",
-    "This save may already have committed. Retrying may apply the original change.": "Cet enregistrement a peut-?tre d?j? ?t? effectu?. R?essayer peut appliquer la modification initiale.",
+    "Retry pending save": "Réessayer l’enregistrement en attente",
+    "This save may already have committed. Retrying may apply the original change.": "Cet enregistrement a peut-être déjà été effectué. Réessayer peut appliquer la modification initiale.",
+    "Could not export the current chat because pending changes could not be saved. Finish editing or resolve chat recovery first.": "Impossible d’exporter le chat actuel car les modifications en attente n’ont pas pu être enregistrées. Terminez la modification ou résolvez d’abord la récupération du chat.",
+    "The destination chat is unavailable. Your current chat was kept.": "Le chat de destination est indisponible. Votre chat actuel a été conservé.",
+    "The server has not confirmed the pending save. Retry it before refreshing, or leave the chat to discard local changes.": "Le serveur n’a pas confirmé l’enregistrement en attente. Réessayez avant d’actualiser ou quittez le chat pour abandonner les modifications locales.",
+    "The chat changed while you were confirming. Please try again.": "Le chat a changé pendant la confirmation. Veuillez réessayer.",
+    "Leaving will discard unsaved changes in this chat. A pending save may still commit on the server.": "Quitter le chat supprimera les modifications locales non enregistrées. Un enregistrement en attente peut encore être effectué sur le serveur.",
+    "Leave chat": "Quitter le chat",
+    "Please wait for chat recovery or the current save to finish before leaving.": "Attendez la fin de la récupération du chat ou de l’enregistrement en cours avant de quitter.",
+    "Chat out of sync. Retry the pending save or refresh the chat first.": "Chat désynchronisé. Réessayez l’enregistrement en attente ou actualisez d’abord le chat.",
     "Copy draft": "Copier le brouillon",
     "Keep my changes": "Conserver mes modifications",
     "Chat refreshed. The last action was rejected. Please retry it.": "Discussion actualisée. La dernière action a été refusée. Réessayez.",
     "Chat refreshed. Check whether your change was saved before retrying.": "Discussion actualisée. Vérifiez si la modification a été enregistrée avant de réessayer.",
-    "Chat refresh failed. Please retry.": "Échec de l’actualisation de la discussion. Réessayez."
+    "Chat refresh failed. Please retry.": "Échec de l’actualisation de la discussion. Réessayez.",
+    "This temporary chat has not been saved yet.": "Cette conversation temporaire n?a pas encore ?t? enregistr?e."
 }

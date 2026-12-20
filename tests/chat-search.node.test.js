@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 import { fetchChatSearchResults, findChatMessages, getChatMessagePreview, showChatMessagePicker } from '../public/scripts/chat-search.js';
+import { DEFAULT_CLIP_FORMAT, withClipFormatData } from '../public/scripts/stmb-clip-format-policy.js';
 
 test('every Topical Clip save revalidates its captured selection before a write', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/stmb-clips.js', import.meta.url), 'utf8');
@@ -12,6 +13,7 @@ test('every Topical Clip save revalidates its captured selection before a write'
     const events = [];
     let stale = true;
     const save = vm.runInNewContext(source.slice(start, end) + '; saveTopicalClipDraft', {
+        DEFAULT_CLIP_FORMAT, withClipFormatData,
         tr: text => text,
         loadWorldInfo: async () => ({ entries: { 1: { uid: 1, comment: 'About topic [STMB Clip]' } } }),
         captureExtractedMessages: async selection => { events.push(selection); if (stale) throw new Error('changed source'); },

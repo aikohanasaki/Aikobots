@@ -749,6 +749,7 @@ test('a required partial read retries once without adopting older or newer revis
         let recoveries = 0;
         const context = vm.createContext({
             getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => 5,
+            chatRevisionOperationQueue: Promise.resolve(),
             isChatSynchronized: () => true, requireChatRecovery: () => recoveries++,
             fetchChunkedChat: async () => {
                 reads++;
@@ -763,14 +764,185 @@ test('a required partial read retries once without adopting older or newer revis
     }
 });
 
+test('a range read overtaken by a successful edit or swipe waits for its acknowledgement', async () => {
+    for (const incoming of [5, 6]) {
+        let revision = 5;
+        let finishWrite;
+        let reads = 0;
+        const context = vm.createContext({
+            getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => revision,
+            chatRevisionOperationQueue: new Promise(resolve => { finishWrite = resolve; }),
+            isChatSynchronized: () => true, requireChatRecovery: () => assert.fail('Unnecessary recovery'),
+            fetchChunkedChat: async () => ({ revisionChatKey: 'chat', chat_revision: ++reads === 1 ? incoming : revision }),
+        });
+        vm.runInContext(declaration(script, 'function matchesChatRevision(') + '\n'
+            + declaration(script, 'async function readCurrentRange('), context);
+        // Both reads see the commit before the local acknowledgement arrives.
+        if (incoming === 5) revision = 6;
+        const read = context.readCurrentRange({ count: 1 });
+        await Promise.resolve();
+        revision = 6;
+        finishWrite();
+        assert.equal((await read).chat_revision, 6);
+        assert.equal(reads, incoming === 6 ? 1 : 2);
+    }
+});
+
+test('navigation requires confirmation for protected work and rechecks its destination and drafts', async () => {
+    for (const outcome of ['cancel', 'leave', 'changed', 'missing destination', 'changed chat', 'destructive']) {
+        let key = 'chat';
+        let available = true;
+        let clears = 0;
+        let cancellations = 0;
+        const state = { key, reason: 'uncertain', version: 0, drafts: new Set(['draft']), pendingRequest: { operationId: 'original' } };
+        const context = vm.createContext({
+            recovery: state, getActiveChatRevisionKey: () => key,
+            isChatSynchronized: () => false, blockMessageEditNavigation: () => true,
+            is_send_press: false, is_group_generating: false, isChatSaving: false, messageEditSaveInFlight: false,
+            isPendingStreamingSqliteMutationActive: () => false, hasActiveSwipeOperation: () => false,
+            reloadChatMutex: { isBusy: false }, chatRevisionOperationQueue: Promise.resolve(),
+            waitForSqliteMessageUpdateSaveQueue: async () => {}, chat_metadata: {},
+            recoveryDrafts: value => [...value.drafts],
+            Popup: { show: { confirm: async () => {
+                if (outcome === 'changed') state.drafts.add('new draft');
+                if (outcome === 'missing destination') available = false;
+                if (outcome === 'changed chat') key = 'other';
+                return outcome === 'cancel' ? 0 : 1;
+            } } },
+            POPUP_RESULT: { AFFIRMATIVE: 1 }, t: parts => parts.join(''), toastr: { warning() {} },
+            showRecoveryWarning() {}, cancelPendingSqliteAutoEditSave: () => cancellations++,
+            clearChat: async options => {
+                assert.equal(options.authorization, state);
+                assert.equal(options.flushPendingSave, false);
+                assert.equal(state.leaving, true);
+                clears++;
+            },
+            deferredAuthoritativeReloadChatIdentity: {},
+        });
+        vm.runInContext(declaration(script, 'export async function clearChatForNavigation('), context);
+        assert.equal(await context.clearChatForNavigation({ flushPendingSave: false,
+            allowRecoveryDiscard: outcome !== 'destructive', validateDestination: () => available }), outcome === 'leave');
+        assert.equal(clears, outcome === 'leave' ? 1 : 0);
+        assert.equal(cancellations, clears);
+        assert.equal(context.recovery, outcome === 'leave' ? null : state);
+        assert.equal(state.pendingRequest.operationId, 'original');
+    }
+});
+
+test('workspace tab closing leaves the tab and detached reply intact if navigation is cancelled', async () => {
+    for (const leave of [false, true]) {
+        let current = true;
+        let removed = 0;
+        const tab = { key: 'old' };
+        const context = vm.createContext({
+            isChatSynchronized: () => false, getWorkspaceTabRecovery: () => ({ state: 'failed', generationId: 'detached' }),
+            isCurrentWorkspaceTab: () => current, is_send_press: false,
+            listChatWorkspaceTabs: () => [tab, { key: 'next' }],
+            openChatWorkspaceTab: async () => { if (leave) current = false; },
+            acknowledgeGenerationRecovery: () => assert.fail('Discarding local edits must preserve detached generation recovery'),
+            removeChatWorkspaceTab: key => { assert.equal(key, tab.key); removed++; },
+            renderChatWorkspaceTabs() {},
+        });
+        vm.runInContext(declaration(script, 'async function closeChatWorkspaceTab('), context);
+        await context.closeChatWorkspaceTab(tab);
+        assert.equal(removed, leave ? 1 : 0);
+    }
+});
+
+test('uncertain refresh explains why a pending save still prevents reconciliation', async () => {
+    for (const [url, forcePush, revision] of [
+        ['/api/chats/message/update', false, 5],
+        ['/api/chats/save', true, 6],
+        ['/api/stmb/operations', false, 6],
+    ]) {
+        const state = { key: 'chat', reason: 'uncertain', version: 0, drafts: new Set(),
+            pendingRequest: { baseRevision: 5, requestBody: { force_push: forcePush }, request: { url } } };
+        let warnings = 0;
+        const context = vm.createContext({
+            recovery: state, getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => 5,
+            chatRevisionOperationQueue: Promise.resolve(), chat_metadata: {},
+            showRecoveryWarning() {}, recoveryDrafts: () => [], hasRecoveryWork: () => true,
+            Popup: { show: { confirm: async () => 1 } }, POPUP_RESULT: { AFFIRMATIVE: 1 },
+            t: parts => parts.join(''), toastr: { warning: () => warnings++, error: () => assert.fail('Unexpected refresh error') },
+            is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
+            hasActiveSwipeOperation: () => false, messageEditSaveInFlight: false,
+            getInitialChatDisplayCount: () => 10, chunkedPayloadIncludesLatestTail: () => true,
+            fetchChunkedChat: async () => ({ revisionChatKey: 'chat', chat_revision: revision, messages: [] }),
+            validateChunkedChatPayload: payload => payload,
+            reloadChatMutex: { update: () => assert.fail('Unverified write must remain protected') },
+        });
+        vm.runInContext(declaration(script, 'async function recoverChat('), context);
+        await context.recoverChat(state, true);
+        assert.equal(warnings, 1);
+        assert.equal(context.recovery, state);
+        assert.ok(state.pendingRequest);
+    }
+});
+
+test('all export formats share an active-chat persistence barrier', async () => {
+    const start = script.indexOf('async function flushManageChatsExport(');
+    const end = script.indexOf('async function handleDeleteChat(', start);
+    for (const scenario of ['active', 'inactive', 'different owner', 'orphan', 'failed', 'editing', 'deferred', 'changed chat', 'unsynchronized']) {
+        for (const format of ['epub', 'html', 'txt', 'sqlite']) {
+            let flushes = 0;
+            let exports = 0;
+            let key = 'chat';
+            const active = { type: 'character', id: 1 };
+            const owner = scenario === 'different owner' ? { type: 'character', id: 2 } : active;
+            const row = { ownerContext: owner, rowType: scenario === 'orphan' ? 'orphan-character' : 'live-character', orphanKey: 'synthetic' };
+            const context = vm.createContext({
+                getCurrentManageChatsOwner: () => active, isSameManageChatsOwner: (a, b) => a.id === b.id && a.type === b.type,
+                normalizeTopChatFileName: name => name.replace(/\.(sqlite|jsonl)$/i, ''),
+                getCurrentChatId: () => 'active', getActiveChatRevisionKey: () => key,
+                isChatSynchronized: () => scenario !== 'unsynchronized', hasActiveMessageEditSession: () => scenario === 'editing',
+                is_send_press: false, is_group_generating: false, hasActiveSwipeOperation: () => false,
+                isPendingStreamingSqliteMutationActive: () => false, isChatSaving: false, chatSaveDirty: scenario === 'deferred',
+                hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false, pendingSqliteAutoEditMessage: null,
+                CHAT_SAVE_RESULT: { SAVED: 'saved' }, t: parts => parts.join(''),
+                flushDebouncedChatSave: async () => {
+                    flushes++;
+                    if (scenario === 'changed chat') key = 'other';
+                    return scenario === 'failed' ? 'failed' : 'saved';
+                },
+                exportManageChatsEpub: async () => exports++, exportManageChatsChatAsHtml: async () => exports++,
+                exportManageChatsOwnerChat: async () => exports++, exportOrphanCharacterChat: async () => exports++,
+            });
+            vm.runInContext(script.slice(start, end), context);
+            const call = context.exportManageChatsChat(row, scenario === 'inactive' ? 'other.sqlite' : 'active.sqlite', format);
+            const success = ['active', 'inactive', 'different owner', 'orphan'].includes(scenario);
+            if (success) await call;
+            else await assert.rejects(call, /pending changes could not be saved/);
+            assert.equal(exports, success ? 1 : 0, scenario);
+            assert.equal(flushes, ['active', 'failed', 'deferred', 'changed chat'].includes(scenario) ? 1 : 0, scenario);
+        }
+    }
+});
+
+test('recovery translations retain their non-ASCII characters', () => {
+    const keys = ['Retry pending save', 'This save may already have committed. Retrying may apply the original change.'];
+    for (const locale of ['de-de', 'fr-fr', 'ja-jp', 'pt-pt', 'ru-ru']) {
+        const translations = JSON.parse(fs.readFileSync(new URL(`../public/locales/${locale}.json`, import.meta.url), 'utf8'));
+        for (const key of keys) {
+            assert.equal(typeof translations[key], 'string');
+            assert.doesNotMatch(translations[key], /[?\uFFFD]/u);
+            if (locale !== 'de-de' || key === keys[1]) {
+                assert.match(translations[key], /[^\x00-\x7F]/u);
+            }
+        }
+    }
+});
+
 test('recovery waits for dispatched acknowledgements before fetching a replacement', async () => {
     let finishWrite;
+    let finishSave;
     let revision = 5;
     let reads = 0;
-    const state = { key: 'chat', reason: 'changed', version: 0, drafts: new Set() };
+    const state = { key: 'chat', reason: 'changed', version: 0, drafts: new Set(),
+        settlingSave: new Promise(resolve => { finishSave = resolve; }) };
     const context = vm.createContext({
         recovery: state, getActiveChatRevisionKey: () => 'chat', getChatSaveRevision: () => revision,
         chatRevisionOperationQueue: new Promise(resolve => { finishWrite = resolve; }), chat_metadata: {},
+        CHAT_SAVE_RESULT: { SAVED: 'saved' },
         showRecoveryWarning() {}, recoveryDrafts: () => [], hasRecoveryWork: () => false,
         t: parts => parts.join(''), toastr: { error() {}, info() {}, success() {} },
         is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
@@ -793,6 +965,9 @@ test('recovery waits for dispatched acknowledgements before fetching a replaceme
     assert.equal(reads, 0);
     revision = 6;
     finishWrite();
+    await Promise.resolve();
+    assert.equal(reads, 0);
+    finishSave('saved');
     await refresh;
     assert.equal(reads, 1);
     assert.equal(context.recovery, null);
@@ -868,4 +1043,63 @@ test('deferred recovery remembers completion while the coordinator is busy', asy
     context.resumeChatRecovery();
     context.resumeChatRecovery();
     assert.equal(resumed, 1);
+});
+
+
+test('provider selection cannot cross an awaited Z.AI discovery', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/slash-commands.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    let finish;
+    const context = vm.createContext({
+        main_api: 'openai', oai_settings: { chat_completion_source: 'zai', zai_endpoint: 'common' },
+        chat_completion_sources: { ZAI: 'zai' }, isTrueBoolean: Boolean,
+        waitForCurrentOpenAIConnection: () => new Promise(resolve => { finish = resolve; }),
+        getModelOptions: () => assert.fail('Changed provider must not receive the model'),
+    });
+    vm.runInContext(declaration(source, 'async function modelCallback('), context);
+    const pending = context.modelCallback({}, 'glm-4.7');
+    context.oai_settings.chat_completion_source = 'custom';
+    finish();
+    assert.equal(await pending, '');
+});
+
+
+test('legacy hydration preserves overlapping local identities while SQLite rejects mismatches', () => {
+    for (const storageMode of ['jsonl', 'sqlite']) {
+        const local = { aikobots_message_uuid: 'local-identity', mes: 'local edit' };
+        const context = vm.createContext({
+            chat: [local], AIKOBOTS_MESSAGE_UUID_KEY: 'aikobots_message_uuid',
+            getActiveChatRevisionKey: () => 'chat', isChatSynchronized: () => true,
+            matchesChatRevision: () => true, validateChunkedChatPayload: response => response,
+            resetChatLoadState() {}, normalizeActiveChatIdentities() {}, ensureMessageMediaIsArray() {},
+            assignChunkMessagesByAbsoluteId: (chat, payload) => { chat[0] = payload.messages[0]; },
+            mergeLoadedRange() {}, getContiguousLoadedTailStartId: () => 0, isChatFullyHydrated: () => true,
+            getTotalChatMessages: () => 1, chatLoadState: {}, console: { warn() {} },
+        });
+        vm.runInContext(declaration(script, 'export function applyChunkedChatPayload('), context);
+        const header = { chat_revision: 1 };
+        const result = context.applyChunkedChatPayload({
+            storageMode, header, messages: [{ mes: 'stored text' }], totalMessages: 1,
+            loadedRangeStart: 0, loadedRangeEnd: 0, partialRead: true,
+        }, { replace: true });
+        assert.equal(result, storageMode === 'jsonl' ? header : false);
+        assert.equal(context.chat[0], local);
+    }
+});
+
+
+test('a staged group destination must still belong to the group on the server', async () => {
+    const group = { id: 'group', chats: ['target'] };
+    const owner = { ownerContext: { type: 'group', id: 'group' }, group, groupId: 'group', isGroup: true, avatarUrl: '' };
+    const payload = { header: { chat_revision: 1 }, messages: [] };
+    for (const available of [false, true]) {
+        const context = vm.createContext({
+            getManageChatsOwnerDetails: () => owner, getActiveChatRevisionKey: () => 'source',
+            isUnsafeTemporaryChatFileName: () => false, getRequestHeaders: () => ({}),
+            getInitialChatDisplayCount: () => 10, getConfiguredLongChatDisplayCount: () => 10,
+            validateChunkedChatPayload: response => response,
+            fetch: async url => ({ ok: true, json: async () => url === '/api/groups/all' ? [{ id: 'group', chats: available ? ['target'] : [] }] : payload }),
+        });
+        vm.runInContext(declaration(script, 'export async function stageRecoveryChatDestination('), context);
+        assert.equal(await context.stageRecoveryChatDestination(owner.ownerContext, 'target'), available ? payload : null);
+    }
 });

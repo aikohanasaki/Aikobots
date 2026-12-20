@@ -125,8 +125,8 @@ export function wordCounter(locale) {
                     if (!part.isWordLike) continue;
                     const word = normalize(part.segment);
                     vocabulary.delete(word);
-                    vocabulary.delete(word + "'s");
-                    vocabulary.delete(word + "’s");
+                    vocabulary.delete(word + '\'s');
+                    vocabulary.delete(word + '’s');
                 }
             }
             const winners = { combined: [], individual: [], group: [] };

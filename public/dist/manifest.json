@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "initialRequestCount": 10,
-  "initialGzipBytes": 1756046,
+  "initialGzipBytes": 1758265,
   "builtinExtensionCount": 13,
   "stmbModuleCount": 40,
   "assets": [
@@ -13,9 +13,9 @@
     },
     {
       "name": "app.js",
-      "bytes": 1995585,
-      "gzipBytes": 545364,
-      "sha256": "e592dff5d47fe15ce5f6e2d520c97130e85489583d5a028db85bc91a8bf40bf1"
+      "bytes": 2003073,
+      "gzipBytes": 547583,
+      "sha256": "653b59135e446d1a2826094f98a5c26662f2eacbbc90850396e5fc49e02abcda"
     },
     {
       "name": "chunks/account-stats-dashboard.js",

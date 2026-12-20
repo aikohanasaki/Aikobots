@@ -7023,11 +7023,20 @@
     "Title is required.": "タイトルは必須です。",
     "Choose an available chapter strategy.": "利用可能な章の作成方法を選択してください。",
     "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "チャットが同期されていません。保存と返信の挿入を停止中です。保留中の返信は7日後に期限切れになります。",
-    "Retry pending save": "??????????",
-    "This save may already have committed. Retrying may apply the original change.": "??????????????????????????????????????????????",
+    "Retry pending save": "保留中の保存を再試行",
+    "This save may already have committed. Retrying may apply the original change.": "この保存はすでに完了している可能性があります。再試行すると元の変更が適用されることがあります。",
+    "Could not export the current chat because pending changes could not be saved. Finish editing or resolve chat recovery first.": "保留中の変更を保存できなかったため、現在のチャットをエクスポートできません。先に編集を完了するか、チャットを復旧してください。",
+    "The destination chat is unavailable. Your current chat was kept.": "移動先のチャットは利用できません。現在のチャットは保持されました。",
+    "The server has not confirmed the pending save. Retry it before refreshing, or leave the chat to discard local changes.": "サーバーが保留中の保存を確認していません。更新前に保存を再試行するか、チャットを離れてローカルの変更を破棄してください。",
+    "The chat changed while you were confirming. Please try again.": "確認中にチャットが変更されました。もう一度お試しください。",
+    "Leaving will discard unsaved changes in this chat. A pending save may still commit on the server.": "チャットを離れると未保存の変更が破棄されます。保留中の保存がサーバーで完了する可能性があります。",
+    "Leave chat": "チャットを離れる",
+    "Please wait for chat recovery or the current save to finish before leaving.": "チャットを離れる前に、復旧または現在の保存が完了するまでお待ちください。",
+    "Chat out of sync. Retry the pending save or refresh the chat first.": "チャットが同期されていません。保留中の保存を再試行するか、先にチャットを更新してください。",
     "Copy draft": "下書きをコピー",
     "Keep my changes": "変更を保持",
     "Chat refreshed. The last action was rejected. Please retry it.": "チャットを更新しました。直前の操作が拒否されました。もう一度お試しください。",
     "Chat refreshed. Check whether your change was saved before retrying.": "チャットを更新しました。再試行する前に変更が保存されたか確認してください。",
-    "Chat refresh failed. Please retry.": "チャットの更新に失敗しました。もう一度お試しください。"
+    "Chat refresh failed. Please retry.": "チャットの更新に失敗しました。もう一度お試しください。",
+    "This temporary chat has not been saved yet.": "?????????????????????"
 }

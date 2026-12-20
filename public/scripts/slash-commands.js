@@ -67,7 +67,7 @@ import { hideChatMessageRange } from './chats.js';
 import { getContext, saveMetadataDebounced } from './extensions.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { findGroupMemberId, groups, is_group_generating, openGroupById, resetSelectedGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
-import { chat_completion_sources, oai_settings, promptManager, ZAI_ENDPOINT, ZANITY_ENDPOINT } from './openai.js';
+import { chat_completion_sources, oai_settings, promptManager, waitForCurrentOpenAIConnection, ZAI_ENDPOINT, ZANITY_ENDPOINT } from './openai.js';
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, flushEphemeralStoppingStrings, power_user } from './power-user.js';
 import { decodeTextTokens, getAvailableTokenizers, getFriendlyTokenizerName, getTextTokens, getTokenCountAsync, selectTokenizer } from './tokenizers.js';
@@ -4722,10 +4722,15 @@ function getModelOptions(quiet) {
  * Sets a model for the current API.
  * @param {object} args Named arguments
  * @param {string} model New model name
- * @returns {string} New or existing model name
+ * @returns {Promise<string>} New or existing model name
  */
-function modelCallback(args, model) {
+async function modelCallback(args, model) {
     const quiet = isTrueBoolean(args?.quiet);
+    if (main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.ZAI && model) {
+        const endpoint = oai_settings.zai_endpoint;
+        await waitForCurrentOpenAIConnection();
+        if (main_api !== 'openai' || oai_settings.chat_completion_source !== chat_completion_sources.ZAI || endpoint !== oai_settings.zai_endpoint) return '';
+    }
     const { control: modelSelectControl, options } = getModelOptions(quiet);
 
     // If no model was found, the reason was already logged, we just return here

@@ -527,6 +527,179 @@ async function testAdditionalParameters(page) {
     }, originalSource);
 }
 
+/** Checks Z.AI discovery, model selection through slash commands, and the static fallback. */
+async function testZaiModelDiscovery(page) {
+    const statusRoute = '**/api/backends/chat-completions/status';
+    const endpoints = [];
+    let unavailable = false;
+    await page.route(statusRoute, async route => {
+        const { chat_completion_source, zai_endpoint } = route.request().postDataJSON();
+        if (chat_completion_source !== 'zai') return route.continue();
+        endpoints.push(zai_endpoint);
+        const data = [{ id: 'glm-4.6' }, { id: `glm-test-${zai_endpoint}` }, { id: `glm-test-${zai_endpoint}-other` }];
+        await route.fulfill({ json: unavailable ? { error: true, bypass: true, data: [] } : { data } });
+    });
+    try {
+        const connectAndSelect = endpoint => page.evaluate(async endpoint => {
+            const { commands } = globalThis.SillyTavern.getContext().SlashCommandParser;
+            await commands['api-url'].callback({ quiet: 'true' }, endpoint);
+            return await commands.model.callback({ quiet: 'true' }, `glm-test-${endpoint}`);
+        }, endpoint);
+        await page.evaluate(() => {
+            globalThis.jQuery('#chat_completion_source').val('zai').trigger('change');
+            globalThis.jQuery('#api_key_zai').val('synthetic-zai-key');
+        });
+        const select = page.locator('#model_zai_select');
+        assert.equal(await connectAndSelect('common'), 'glm-test-common');
+        assert.equal(await select.inputValue(), 'glm-test-common');
+        assert.equal(await select.locator('option[value="glm-4.6"]').count(), 1);
+        assert.equal(await connectAndSelect('coding'), 'glm-test-coding');
+        assert.equal(await select.locator('option[value="glm-test-common-other"]').count(), 0);
+        unavailable = true;
+        await page.evaluate(() => { globalThis.jQuery('#api_button_openai').trigger('click'); });
+        await select.locator('option[value="glm-test-coding-other"]').waitFor({ state: 'detached' });
+        assert.equal(await select.inputValue(), 'glm-test-coding');
+        assert.equal(await select.locator('option[value="glm-4.7"]').count(), 1);
+        assert.deepEqual(endpoints, ['common', 'coding', 'coding']);
+    } finally {
+        await page.unroute(statusRoute);
+    }
+}
+
+/** Exercises revision recovery through the real chat UI and synthetic persisted chats. */
+async function testChatRevisionRecovery(page, dataRoot) {
+    const avatar = await page.evaluate(async () => {
+        const ctx = SillyTavern.getContext();
+        const result = await fetch('/api/characters/create', {
+            method: 'POST', headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({ ch_name: 'Revision Smoke', first_mes: 'Synthetic greeting.' }),
+        });
+        if (!result.ok) throw new Error('Could not create synthetic character');
+        const avatar = await result.text();
+        await ctx.getCharacters();
+        const current = SillyTavern.getContext();
+        await current.selectCharacterById(current.characters.findIndex(character => character.avatar === avatar));
+        return avatar;
+    });
+    const banner = page.locator('#form_sheld [role="status"]');
+    const confirm = () => page.locator('dialog[open] .popup-button-ok').last().click();
+    const refresh = async () => {
+        const read = page.waitForResponse(response => response.url().endsWith('/api/chats/get'));
+        await page.locator('#option_refresh_current_chat').evaluate(element => element.click());
+        await confirm();
+        await read;
+        await page.getByText('Chat refreshed from server', { exact: true }).last().waitFor();
+        await banner.waitFor({ state: 'detached' });
+    };
+    await page.locator('#option_refresh_current_chat').evaluate(element => element.click());
+    await page.getByText('This temporary chat has not been saved yet.', { exact: true }).waitFor();
+    assert.equal(await banner.count(), 0);
+
+    await page.waitForFunction(() => { const button = document.querySelector('#top_chat_bar_rename_chat'); return button && !button.classList.contains('not-in-chat') && !button.disabled; });
+    await page.locator('#top_chat_bar_rename_chat').evaluate(element => element.click());
+    await page.locator('dialog[open] textarea').last().fill('Revision-renamed');
+    await confirm();
+    await page.waitForFunction(() => [...document.querySelectorAll('#top_chat_bar_chat_name option')].some(option => option.textContent === 'Revision-renamed'));
+    const saveRoute = '**/api/chats/save';
+    let attempts = 0;
+    let operationId;
+    await page.route(saveRoute, async route => {
+        const body = route.request().postDataJSON();
+        if (body.file_name !== 'Revision-renamed') return route.continue();
+        operationId ??= body.operation_id;
+        assert.equal(body.operation_id, operationId);
+        if (++attempts <= 2) return route.fulfill({ json: {} });
+        return route.continue();
+    });
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().saveChat({ immediate: true, persistPristine: true })), 'failed');
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    await banner.getByText('Retry pending save', { exact: true }).click();
+    await confirm();
+    await confirm();
+    await banner.waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chatId), 'Revision-renamed');
+    assert.equal(attempts, 3);
+    await page.unroute(saveRoute);
+
+    // A protected draft survives a stored destination disappearing while consent is open.
+    await page.route(saveRoute, route => route.fulfill({ status: 409, json: { error: 'stale_revision' } }));
+    await page.evaluate(async () => {
+        const ctx = SillyTavern.getContext();
+        ctx.chat[0].mes = 'Synthetic protected draft';
+        await ctx.saveChat({ immediate: true });
+    });
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    await banner.waitFor();
+    const listRoute = '**/api/characters/chats';
+    await page.route(listRoute, route => route.fulfill({ json: [{ file_name: 'removed-destination.sqlite' }] }));
+    await page.evaluate(() => { window.testNavigation = SillyTavern.getContext().openCharacterChat('removed-destination'); });
+    await confirm();
+    await page.evaluate(() => window.testNavigation);
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chatId), 'Revision-renamed');
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chat[0].mes), 'Synthetic protected draft');
+    assert.equal(await banner.count(), 1);
+    await page.unroute(listRoute);
+    await page.unroute(saveRoute);
+    await banner.getByText('Refresh Chat From Server', { exact: true }).click();
+    await confirm();
+    await banner.waitFor({ state: 'detached' });
+
+    await page.evaluate(() => SillyTavern.getContext().SlashCommandParser.commands.send.callback({ return: 'none' }, 'Synthetic user message'));
+    const regenerateRoute = '**/api/chats/regenerate-prepare';
+    let regenerationAttempts = 0;
+    let originalRegeneration;
+    await page.route(regenerateRoute, async route => {
+        const body = route.request().postDataJSON();
+        originalRegeneration ??= body;
+        assert.deepEqual(body, originalRegeneration);
+        if (++regenerationAttempts <= 2) return route.fulfill({ json: {} });
+        return route.continue();
+    });
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().deleteLastMessage({ persist: true, regeneratePrepare: true })), 'failed');
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    await banner.getByText('Retry pending save', { exact: true }).click();
+    await confirm();
+    await confirm();
+    await banner.waitFor({ state: 'detached' });
+    assert.equal(regenerationAttempts, 3);
+    await page.unroute(regenerateRoute);
+
+    const folder = path.join(dataRoot, 'default-user', 'chats', path.basename(avatar, '.png'));
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, 'legacy.jsonl'), [
+        { chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' },
+        ...Array.from({ length: 2400 }, (_, index) => ({ mes: 'Synthetic ' + index, name: 'Revision Smoke', is_user: false })),
+    ].map(record => JSON.stringify(record)).join('\n'));
+    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('legacy'));
+    await page.evaluate(() => SillyTavern.getContext().SlashCommandParser.commands['chat-jump'].callback({}, '20'));
+    await page.locator('#load_full_chat_for_editing').evaluate(element => element.click());
+    await page.waitForFunction(() => SillyTavern.getContext().chat.filter(Boolean).length === 2400);
+    await refresh();
+
+    // Return to a persisted chat before testing a new group against its prior revision.
+    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('Revision-renamed', { flushPendingSave: false }));
+    const groupCreated = await page.evaluate(async () => {
+        const ctx = SillyTavern.getContext();
+        const group = await fetch('/api/groups/create', {
+            method: 'POST', headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({ name: 'Revision Group', avatar_url: 'img/five.png', members: [ctx.characters[ctx.characterId].avatar], chat_id: 'revision-group', chats: ['revision-group'] }),
+        });
+        if (!group.ok) return false;
+        await ctx.getCharacters();
+        await SillyTavern.getContext().SlashCommandParser.commands.go.callback({}, 'Revision Group');
+        return true;
+    });
+    assert.equal(groupCreated, true);
+    assert.ok(await page.evaluate(() => SillyTavern.getContext().groupId), 'Expected active group');
+    assert.equal(await banner.count(), 0);
+    const [appended] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith('/api/chats/group/message/append')),
+        page.evaluate(() => SillyTavern.getContext().SlashCommandParser.commands.send.callback({ return: 'none' }, 'Synthetic user message')),
+    ]);
+    assert.equal(appended.status(), 200);
+    assert.equal(await banner.count(), 0);
+}
+
 /** Verifies a direct streaming chat updates one toast and never renders retry progress as a reply. */
 async function testGoogleRetryProgress(page) {
     await page.evaluate(async () => {
@@ -641,9 +814,11 @@ async function testStmbPromptOrderControls(page) {
         return dialog;
     };
     const readBlocks = dialog => dialog.locator('[data-stmb-block]').evaluateAll(rows => rows.map(row => row.dataset.stmbBlock));
-    const waitForOrderSave = predicate => page.waitForResponse(response => response.url().endsWith('/api/settings/save')
-        && response.request().method() === 'POST'
-        && predicate(response.request().postDataJSON().stmb_settings?.moduleSettings?.promptBlockOrders));
+    const waitForOrderSave = predicate => page.waitForEvent('requestfinished', {
+        predicate: request => request.url().endsWith('/api/settings/save')
+            && request.method() === 'POST'
+            && predicate(request.postDataJSON().stmb_settings?.moduleSettings?.promptBlockOrders),
+    }).then(request => request.response());
     const closeManagers = async () => {
         while (await page.locator('dialog[open]').count()) {
             const dialog = page.locator('dialog[open]').last();
@@ -1570,9 +1745,15 @@ try {
         await testWrappedPresentation(page);
         await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
+    } else if (process.argv.includes('--chat-revision')) {
+        await testChatRevisionRecovery(page, dataRoot);
+        assert.deepEqual(pageErrors, [], 'Chat recovery produced browser errors.');
     } else if (process.argv.includes('--google-retry')) {
         await testGoogleRetryProgress(page);
         assert.deepEqual(pageErrors, [], 'Google retry progress produced browser errors.');
+    } else if (process.argv.includes('--zai-models')) {
+        await testZaiModelDiscovery(page);
+        assert.deepEqual(pageErrors, [], 'Z.AI model discovery produced browser errors.');
     } else if (process.argv.includes('--stmb-clips')) {
         await testChatExtractor(page);
         await testStmbClipJobs(page);
@@ -1580,6 +1761,7 @@ try {
     } else if (process.argv.includes('--stmb-prompt-order')) {
         await testStmbPromptOrderControls(page);
         assert.deepEqual(pageErrors, [], 'STMB prompt ordering produced browser errors.');
+        assert.deepEqual(fatalBrowserDiagnostics.filter(diagnostic => diagnostic.includes('/api/settings/save')), [], 'STMB prompt ordering interrupted a settings save.');
     } else if (process.argv.includes('--manage-chats')) {
         await testManageChatsSorting(page);
         assert.deepEqual(pageErrors, [], 'Manage Chats sorting produced browser errors.');
@@ -1625,6 +1807,7 @@ try {
         await testStmbClipJobs(page);
         await testManageChatsSorting(page);
         await testChatOnlyControls(page);
+        await testZaiModelDiscovery(page);
         assert.deepEqual(pageErrors, [], 'Chat extraction produced browser errors.');
     }
     assert.equal(await page.evaluate(async () => (await (await globalThis.fetch('/version')).json()).pkgVersion), '6.0.0', 'Runtime version is not v6.');

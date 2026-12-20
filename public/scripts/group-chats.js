@@ -82,7 +82,6 @@ import {
     getActiveChatRevisionKey,
     warnStaleChatSave,
     queueAcknowledgedChatRevisionRequest,
-    currentChatFileNameLooksSqlite,
     setCharacterSettingsOverrides,
     system_avatar,
     isChatSaving,
@@ -99,6 +98,8 @@ import {
     ensureMessageMediaIsArray,
     hasActiveMessageEditSession,
     blockMessageEditNavigation,
+    clearChatForNavigation,
+    stageRecoveryChatDestination,
     flushDebouncedChatSave,
     applyChunkedChatPayload,
     chunkedPayloadIncludesLatestTail,
@@ -551,6 +552,8 @@ export async function getGroupChat(groupId, reload = false, replacement) {
     await loadItemizedPrompts(getCurrentChatId());
 
     if (group && Array.isArray(group.members) && freshChat) {
+        setChatSaveRevision(payload.header?.chat_revision ?? payload.chat_revision);
+        setCurrentChatStorageMode(payload.storageMode || payload.storage_mode);
         chat.splice(0, chat.length);
         chatElement.find('.mes').remove();
         for (let member of group.members) {
@@ -573,13 +576,8 @@ export async function getGroupChat(groupId, reload = false, replacement) {
             addOneMessage(mes);
             await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
         }
-        if (chat.length === 0) {
-            setChatSaveRevision(payload.header?.chat_revision ?? payload.chat_revision);
-            setCurrentChatStorageMode(payload.storageMode || payload.storage_mode);
-        } else {
-            await saveGroupChat(groupId, false);
-        }
-    } else if (Array.isArray(data) && (data.length || replacement)) {
+        if (chat.length && (await saveGroupChat(groupId, false) !== CHAT_SAVE_RESULT.SAVED || !isChatSynchronized())) return false;
+    } else if (Array.isArray(data)) {
         if (applyChunkedChatPayload(payload, { replace: true, currentView: 'tail' }) === false) return false;
         const firstLoadedMessage = chat.find(message => message);
         if (firstLoadedMessage) {
@@ -972,7 +970,7 @@ async function saveGroupChat(groupId, shouldSaveGroup, { force = false, forcePus
     let response;
     let responseData = null;
     let errorData = null;
-    if (shouldTrackRevision && currentChatFileNameLooksSqlite()) {
+    if (shouldTrackRevision) {
         let outcome;
         ({ outcome, response, responseData, errorData } = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
             url: '/api/chats/group/save',
@@ -2364,7 +2362,7 @@ function updateFavButtonState(state) {
     $('#group_favorite_button').toggleClass('fav_off', !fav_grp_checked);
 }
 
-export async function openGroupById(groupId, { loadChat = true, flushPendingSave = true } = {}) {
+export async function openGroupById(groupId, { loadChat = true, flushPendingSave = true, validateDestination = () => true } = {}) {
     if (isChatSaving) {
         toastr.info(t`Please wait until the chat is saved before switching characters.`, t`Your chat is still saving...`);
         return false;
@@ -2375,16 +2373,15 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
         return false;
     }
 
-    if (selected_group !== groupId && blockMessageEditNavigation()) {
+    if (selected_group !== groupId && isChatSynchronized() && blockMessageEditNavigation()) {
         return false;
     }
 
     if (!is_send_press && !is_group_generating) {
-        select_group_chats(groupId);
-
         if (selected_group !== groupId) {
+            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => groups.some(group => group.id === groupId) && validateDestination(stage) })) return false;
+            select_group_chats(groupId);
             clearManualSpeakerQueue({ forceDisplayReset: true });
-            await clearChat({ flushPendingSave });
             discardTemporaryCharacterChat();
             cancelTtsPlay();
             selected_group = groupId;
@@ -2398,6 +2395,7 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
             }
             return true;
         }
+        select_group_chats(groupId);
     }
 
     return false;
@@ -2483,26 +2481,17 @@ async function createGroup() {
  * @param {string} groupId Group id
  * @returns {Promise<boolean>} Whether the new group chat was created
  */
-export async function createNewGroupChat(groupId) {
+export async function createNewGroupChat(groupId, { allowRecoveryDiscard = true } = {}) {
     const group = groups.find(x => x.id === groupId);
 
     if (!group) {
         return false;
     }
 
-    if (blockMessageEditNavigation()) {
-        return false;
-    }
-
-    const pendingSaveResult = await flushDebouncedChatSave();
-    if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) {
-        return false;
-    }
-
     const newChatName = humanizedDateTime();
     const hadExistingChats = group.chats.length > 0;
 
-    await clearChat();
+    if (!await clearChatForNavigation({ allowRecoveryDiscard, validateDestination: () => groups.includes(group) })) return false;
     chat.length = 0;
     group.chats.push(newChatName);
     group.chat_id = newChatName;
@@ -2541,7 +2530,7 @@ export async function getGroupPastChats(groupId) {
     }
 }
 
-export async function openGroupChat(groupId, chatId, { skipClear = false, flushPendingSave = true } = {}) {
+export async function openGroupChat(groupId, chatId, { skipClear = false, flushPendingSave = true, replacement } = {}) {
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
     const group = groups.find(x => x.id === groupId);
 
@@ -2549,22 +2538,22 @@ export async function openGroupChat(groupId, chatId, { skipClear = false, flushP
         return;
     }
 
-    if (blockMessageEditNavigation()) {
+    if (!isChatSynchronized() && (skipClear || chatId === group.chat_id)) {
+        blockMessageEditNavigation();
         return;
-    }
-
-    if (flushPendingSave) {
-        const pendingSaveResult = await flushDebouncedChatSave();
-        if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) {
-            return;
-        }
     }
 
     const deferredLoader = deferLoader();
 
     try {
         if (!skipClear) {
-            await clearChat({ flushPendingSave });
+            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
+                if (!groups.includes(group) || !group.chats.includes(chatId)) return false;
+                if (!stage) return true;
+                return stageRecoveryChatDestination({ type: 'group', id: groupId }, chatId).then(payload => { replacement = payload; return Boolean(payload); });
+            } })) return;
+        } else if (blockMessageEditNavigation()) {
+            return;
         }
         discardTemporaryCharacterChat();
         chat.length = 0;
@@ -2573,7 +2562,7 @@ export async function openGroupChat(groupId, chatId, { skipClear = false, flushP
         updateChatMetadata({}, true);
 
         await editGroup(groupId, true, false);
-        await getGroupChat(groupId);
+        await getGroupChat(groupId, false, replacement);
     } finally {
         await deferredLoader.clear();
     }
@@ -2605,6 +2594,10 @@ export async function renameGroupChat(groupId, oldChatId, newChatId) {
 export async function deleteGroupChatByName(groupId, chatName) {
     const group = groups.find(x => x.id === groupId);
     if (!group || !group.chats.includes(chatName)) {
+        return;
+    }
+    if (String(selected_group) === String(groupId) && getCurrentChatId() === chatName && !isChatSynchronized()) {
+        blockMessageEditNavigation();
         return;
     }
 
@@ -2658,6 +2651,10 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true, b
 
     const isCurrentChat = group.chat_id === chatId;
     const isActiveCurrentChat = isCurrentChat && String(selected_group) === String(groupId);
+    if (isActiveCurrentChat && !isChatSynchronized()) {
+        blockMessageEditNavigation();
+        return false;
+    }
 
     const revisionFields = await getGroupChatDeleteRevisionFields(groupId, chatId);
     const response = await fetch('/api/chats/group/delete', {
@@ -2687,7 +2684,7 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true, b
         if (power_user.delete_current_chat_to_welcome) {
             prepareNextGroupChat(group);
             await editGroup(groupId, true, false);
-            await closeCurrentChat();
+            await closeCurrentChat({ allowRecoveryDiscard: false });
         } else if (group.chats.length) {
             const newChatId = group.chats[group.chats.length - 1];
             group.chat_id = newChatId;
@@ -2696,7 +2693,7 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true, b
             await editGroup(groupId, true, false);
             await getGroupChat(groupId);
         } else {
-            await createNewGroupChat(groupId);
+            await createNewGroupChat(groupId, { allowRecoveryDiscard: false });
         }
     } else {
         await editGroup(groupId, true, false);

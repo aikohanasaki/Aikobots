@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 
 // Exercise the production assembly boundary without booting the browser UI.
 const assemblyStart = source.indexOf('    // Determine token limit', source.indexOf('async function generateInternal('));

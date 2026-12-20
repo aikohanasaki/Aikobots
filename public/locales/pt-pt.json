@@ -2476,11 +2476,20 @@
     "Title is required.": "O título é obrigatório.",
     "Choose an available chapter strategy.": "Escolha uma estratégia de capítulos disponível.",
     "Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.": "Conversa dessincronizada. A gravação e a inserção de respostas estão em pausa. As respostas pendentes expiram após 7 dias.",
-    "Retry pending save": "Repetir grava??o pendente",
-    "This save may already have committed. Retrying may apply the original change.": "Esta grava??o pode j? ter sido conclu?da. A repeti??o pode aplicar a altera??o original.",
+    "Retry pending save": "Repetir gravação pendente",
+    "This save may already have committed. Retrying may apply the original change.": "Esta gravação pode já ter sido concluída. A repetição pode aplicar a alteração original.",
+    "Could not export the current chat because pending changes could not be saved. Finish editing or resolve chat recovery first.": "Não foi possível exportar a conversa atual porque não foi possível guardar as alterações pendentes. Termine a edição ou resolva primeiro a recuperação da conversa.",
+    "The destination chat is unavailable. Your current chat was kept.": "A conversa de destino não está disponível. A conversa atual foi mantida.",
+    "The server has not confirmed the pending save. Retry it before refreshing, or leave the chat to discard local changes.": "O servidor ainda não confirmou a gravação pendente. Repita-a antes de atualizar ou saia da conversa para descartar as alterações locais.",
+    "The chat changed while you were confirming. Please try again.": "A conversa foi alterada durante a confirmação. Tente novamente.",
+    "Leaving will discard unsaved changes in this chat. A pending save may still commit on the server.": "Ao sair, as alterações não guardadas nesta conversa serão descartadas. Uma gravação pendente ainda pode ser concluída no servidor.",
+    "Leave chat": "Sair da conversa",
+    "Please wait for chat recovery or the current save to finish before leaving.": "Aguarde a conclusão da recuperação da conversa ou da gravação atual antes de sair.",
+    "Chat out of sync. Retry the pending save or refresh the chat first.": "A conversa está dessincronizada. Repita a gravação pendente ou atualize primeiro a conversa.",
     "Copy draft": "Copiar rascunho",
     "Keep my changes": "Manter as minhas alterações",
     "Chat refreshed. The last action was rejected. Please retry it.": "Conversa atualizada. A última ação foi rejeitada. Tente novamente.",
     "Chat refreshed. Check whether your change was saved before retrying.": "Conversa atualizada. Verifique se a alteração foi guardada antes de tentar novamente.",
-    "Chat refresh failed. Please retry.": "Falha ao atualizar a conversa. Tente novamente."
+    "Chat refresh failed. Please retry.": "Falha ao atualizar a conversa. Tente novamente.",
+    "This temporary chat has not been saved yet.": "Esta conversa tempor?ria ainda n?o foi guardada."
 }

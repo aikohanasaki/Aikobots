@@ -1746,7 +1746,7 @@ let recovery = null;
 
 /** A persisted change may still require reconciliation before another action. */
 export function isChatSynchronized() {
-    return !recovery || (!recovery.replacement && recovery.key !== getActiveChatRevisionKey());
+    return !recovery || (!recovery.replacement && !recovery.leaving && recovery.key !== getActiveChatRevisionKey());
 }
 
 /** Stop dispatch synchronously. UI recovery runs after the caller settles. */
@@ -1761,7 +1761,8 @@ function requireChatRecovery(reason, pendingRequest, minimumRevision = 0) {
     }
     recovery = {
         key: getActiveChatRevisionKey(), reason, pendingRequest, minimumRevision, version: 0, drafts: new Set(),
-        dirty: Boolean(isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()),
+        dirty: Boolean((reason !== 'changed' && isChatSaving) || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()),
+        settlingSave: reason === 'changed' && isChatSaving ? chatSaveQueuePromise : null,
     };
     const pending = recovery;
     setTimeout(() => void recoverChat(pending), 0);
@@ -1886,12 +1887,14 @@ export function queueAcknowledgedChatRevisionRequest(requestFactory, retry = nul
             if (!response.ok && uncertain) outcome = 'uncertain';
             else if (!response.ok && ['stale_revision', 'chat_repaired'].includes(responseData?.error)) outcome = 'rejected';
             if (retry && response.ok && outcome === 'saved_requires_sync') {
+                if (request.firstSaveFileName) recovery.firstSaveFileName = request.firstSaveFileName;
                 recovery.pendingRequest = null;
                 recovery.reason = 'saved_requires_sync';
             }
             if (['uncertain', 'rejected', 'saved_requires_sync'].includes(outcome)) {
                 requireChatRecovery(outcome, outcome === 'uncertain' ? pending : undefined, outcome === 'saved_requires_sync' ? responseData.chat_revision : undefined);
             }
+            if (outcome === 'saved_requires_sync' && request.firstSaveFileName) recovery.firstSaveFileName = request.firstSaveFileName;
             return {
                 outcome,
                 response,
@@ -3049,7 +3052,7 @@ async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
     }
     discardCurrentChat ||= parkResult.parked;
 
-    if (!discardCurrentChat) {
+    if (!discardCurrentChat && isChatSynchronized()) {
         const pendingSaveResult = await flushDebouncedChatSave();
         if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) {
             return;
@@ -3122,6 +3125,7 @@ async function cancelWorkspaceRecovery(recovery) {
 
 async function closeChatWorkspaceTab(tab) {
     let discardCurrentChat = false;
+    const wasSynchronized = isChatSynchronized();
     let recovery = getWorkspaceTabRecovery(tab);
     const isGenerating = ['queued', 'running'].includes(recovery?.state)
         || (isCurrentWorkspaceTab(tab) && is_send_press);
@@ -3148,11 +3152,10 @@ async function closeChatWorkspaceTab(tab) {
             }
             discardCurrentChat = parkResult.parked;
         }
-    } else if (recovery?.state === 'failed') {
+    } else if (recovery?.state === 'failed' && !isCurrentWorkspaceTab(tab)) {
         await acknowledgeGenerationRecovery(recovery.generationId);
     }
 
-    removeChatWorkspaceTab(tab.key);
     if (isCurrentWorkspaceTab(tab)) {
         const nextTab = listChatWorkspaceTabs().find(candidate => candidate.key !== tab.key);
         if (nextTab) {
@@ -3160,7 +3163,10 @@ async function closeChatWorkspaceTab(tab) {
         } else {
             await closeCurrentChat({ discardPending: discardCurrentChat });
         }
+        if (isCurrentWorkspaceTab(tab)) return;
+        if (wasSynchronized && recovery?.state === 'failed') await acknowledgeGenerationRecovery(recovery.generationId);
     }
+    removeChatWorkspaceTab(tab.key);
     renderChatWorkspaceTabs();
 }
 
@@ -3686,7 +3692,10 @@ function hasVisibleMessageEditDraft() {
  * @returns {boolean} Whether navigation must stop.
  */
 export function blockMessageEditNavigation() {
-    if (!isChatSynchronized()) return true;
+    if (!isChatSynchronized()) {
+        toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+        return true;
+    }
     if (!hasVisibleMessageEditDraft()) {
         return false;
     }
@@ -4823,7 +4832,7 @@ export function resultCheckStatus() {
  * @param {boolean} [options.flushPendingSave=true] Whether to flush the current chat before clearing it.
  * @returns {Promise<void>} A promise that resolves when the character is switched.
  */
-export async function selectCharacterById(id, { switchMenu = true, loadChat = true, flushPendingSave = true } = {}) {
+export async function selectCharacterById(id, { switchMenu = true, loadChat = true, flushPendingSave = true, validateDestination = () => true } = {}) {
     if (characters[id] === undefined) {
         return;
     }
@@ -4838,9 +4847,11 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
     }
 
     if (selected_group || String(this_chid) !== String(id)) {
+        const key = getActiveChatRevisionKey();
+        const character = characters[id];
         //if clicked on a different character from what was currently selected
         if (!is_send_press) {
-            if (blockMessageEditNavigation()) {
+            if (isChatSynchronized() && blockMessageEditNavigation()) {
                 return;
             }
 
@@ -4850,7 +4861,7 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
 
             const deferredLoader = deferLoader();
             try {
-                await clearChat({ flushPendingSave });
+                if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => characters[id] === character && getActiveChatRevisionKey() === key && validateDestination(stage) })) return;
                 discardTemporaryCharacterChat();
                 cancelTtsPlay();
                 resetSelectedGroup();
@@ -5537,6 +5548,10 @@ async function getCharacterChatDeleteRevisionFields(avatarUrl, chatfile) {
         && String(characters[this_chid]?.chat || '') === normalizedChatFile;
 
     if (isActiveChat) {
+        if (!isChatSynchronized()) {
+            blockMessageEditNavigation();
+            throw new Error('Chat recovery pending');
+        }
         return {
             base_revision: getChatSaveRevision(),
             save_session_id: getChatSaveSessionId(),
@@ -6525,7 +6540,8 @@ export function applyChunkedChatPayload(response, { replace = false, currentView
         for (let i = 0; i < messages.length; i++) {
             const existing = chat[loadedRangeStart + i];
             if (!existing) continue;
-            if (existing[AIKOBOTS_MESSAGE_UUID_KEY] !== messages[i][AIKOBOTS_MESSAGE_UUID_KEY]) return false;
+            const legacyMissingIdentity = response.storageMode === 'jsonl' && !messages[i][AIKOBOTS_MESSAGE_UUID_KEY] && totalMessages === chat.length;
+            if (!legacyMissingIdentity && existing[AIKOBOTS_MESSAGE_UUID_KEY] !== messages[i][AIKOBOTS_MESSAGE_UUID_KEY]) return false;
             messages[i] = existing;
         }
     }
@@ -6651,7 +6667,7 @@ export async function prefetchCurrentChatTailBuffer(chatId) {
 
 
 
-async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull = false } = {}) {
+async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull = false, fileName = null } = {}) {
     const normalizedCount = Number(count);
     const requestedCount = count !== null
         && count !== undefined
@@ -6700,7 +6716,7 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
         cache: 'no-cache',
         body: JSON.stringify({
             ch_name: character.name,
-            file_name: character.chat,
+            file_name: fileName ?? character.chat,
             avatar_url: character.avatar,
             chunked: true,
             range_start: rangeStart,
@@ -6729,6 +6745,10 @@ async function readCurrentRange(options) {
     const key = getActiveChatRevisionKey();
     for (let i = 0; i < 2 && key === getActiveChatRevisionKey() && isChatSynchronized(); i++) {
         const payload = await fetchChunkedChat(options);
+        if (key !== getActiveChatRevisionKey() || !isChatSynchronized()) return null;
+        if (matchesChatRevision(payload)) return { ...payload, partialRead: true };
+        // A read can observe a committed write before its acknowledgement arrives.
+        await chatRevisionOperationQueue;
         if (key !== getActiveChatRevisionKey() || !isChatSynchronized()) return null;
         if (matchesChatRevision(payload)) return { ...payload, partialRead: true };
     }
@@ -6967,11 +6987,10 @@ export async function renderMessageWindow(startId = 0, count = null, navigationT
     clearDetachedMessageEditState();
 
     return serializeHistoryWindowNavigation(async (activeNavigationToken) => {
-        closeMessageEditor();
-        removeHistoryControls();
-        chatElement.children(`.mes, .${CHAT_GAP_INDICATOR_CLASS}`).remove();
-
         if (!chat.length) {
+            closeMessageEditor();
+            removeHistoryControls();
+            chatElement.children(`.mes, .${CHAT_GAP_INDICATOR_CLASS}`).remove();
             setVisibleChatRange(null, null);
             return;
         }
@@ -6982,9 +7001,12 @@ export async function renderMessageWindow(startId = 0, count = null, navigationT
         const endId = Math.min(chat.length - 1, normalizedStartId + windowSize - 1);
 
         const isLoaded = await ensureChatRangeLoaded(normalizedStartId, windowSize, activeNavigationToken);
-        if (!isLoaded || !isHistoryWindowNavigationTokenCurrent(activeNavigationToken)) {
-            return;
+        if (!isLoaded || !isHistoryWindowNavigationTokenCurrent(activeNavigationToken) || hasVisibleMessageEditDraft()) {
+            return false;
         }
+        closeMessageEditor();
+        removeHistoryControls();
+        chatElement.children(`.mes, .${CHAT_GAP_INDICATOR_CLASS}`).remove();
 
         for (let i = normalizedStartId; i <= endId; i++) {
             if (!chat[i]) continue;
@@ -7347,6 +7369,7 @@ export async function clearChat({ flushPendingSave = true, authorization } = {})
         chatSaveRequestOptions = {};
         chatSaveDeferredForStreamingMutation = false;
         chatSaveDeferredForSwipeGeneration = false;
+        if (authorization?.leaving) await flushPendingChatSaveQueue();
     }
 
     if (!isChatSynchronized() && authorization !== recovery) throw new Error('Chat recovery pending');
@@ -7368,6 +7391,72 @@ export async function clearChat({ flushPendingSave = true, authorization } = {})
     setLatestItemizedPrompt(null);
     await saveItemizedPrompts(getCurrentChatId());
     refreshPromptInspectorButton();
+}
+
+/** Clear at an explicit navigation boundary, with separate consent for protected recovery work. */
+export async function clearChatForNavigation({ flushPendingSave = true, allowRecoveryDiscard = true, validateDestination = () => true } = {}) {
+    if (!validateDestination()) {
+        toastr.warning(t`The destination chat is unavailable. Your current chat was kept.`);
+        return false;
+    }
+    if (isChatSynchronized()) {
+        if (blockMessageEditNavigation()) return false;
+        try {
+            await clearChat({ flushPendingSave });
+            return true;
+        } catch (error) {
+            if (isChatSynchronized()) throw error;
+            blockMessageEditNavigation();
+            return false;
+        }
+    }
+    if (!allowRecoveryDiscard) {
+        blockMessageEditNavigation();
+        return false;
+    }
+    const state = recovery;
+    const current = () => state === recovery && state.key === getActiveChatRevisionKey();
+    const activeWork = () => is_send_press || is_group_generating || isPendingStreamingSqliteMutationActive()
+        || hasActiveSwipeOperation() || messageEditSaveInFlight || isChatSaving || reloadChatMutex.isBusy;
+    if (!current() || state.busy || state.retrying || activeWork()) {
+        toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
+        return false;
+    }
+    state.busy = true;
+    try {
+        await chatRevisionOperationQueue;
+        await waitForSqliteMessageUpdateSaveQueue();
+        if (!current() || activeWork() || !validateDestination()) {
+            toastr.warning(t`The chat changed while you were confirming. Please try again.`);
+            return false;
+        }
+        const version = state.version;
+        const drafts = JSON.stringify(recoveryDrafts(state));
+        const metadata = JSON.stringify(chat_metadata);
+        const choice = await Popup.show.confirm(t`Leave chat`,
+            t`Leaving will discard unsaved changes in this chat. A pending save may still commit on the server.`,
+            { okButton: t`Leave chat`, cancelButton: t`Keep my changes` });
+        if (choice !== POPUP_RESULT.AFFIRMATIVE) return false;
+        if (!await validateDestination(true) || !current() || activeWork() || !validateDestination() || version !== state.version
+            || drafts !== JSON.stringify(recoveryDrafts(state)) || metadata !== JSON.stringify(chat_metadata)) {
+            toastr.warning(t`The chat changed while you were confirming. Please try again.`);
+            return false;
+        }
+        state.leaving = true;
+        cancelPendingSqliteAutoEditSave();
+        await clearChat({ flushPendingSave: false, authorization: state });
+        deferredAuthoritativeReloadChatIdentity = null;
+        state.banner?.remove();
+        recovery = null;
+        return true;
+    } finally {
+        state.busy = false;
+        state.leaving = false;
+        if (state === recovery) {
+            state.kept = true;
+            showRecoveryWarning(state);
+        }
+    }
 }
 
 export async function deleteLastMessage({ persist = false, regeneratePrepare = false } = {}) {
@@ -7591,6 +7680,7 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
         dirty: chatSaveDirty, options: chatSaveRequestOptions, prompts: extension_prompts,
         autoEdit: pendingSqliteAutoEditMessage, deferredReload: deferredAuthoritativeReloadChatIdentity,
         pendingMetadata: capturePendingMetadataSave(),
+        fileName: authorization?.firstSaveFileName ? getCurrentChatId() : null,
         nodes: chatElement.children().detach(),
     } : null;
     let completed = false;
@@ -7605,6 +7695,7 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
         await clearChat({ flushPendingSave, authorization });
         if (replacement) {
             if (authorization !== recovery) return false;
+            if (authorization.firstSaveFileName) characters[this_chid].chat = authorization.firstSaveFileName;
             authorization.key = replacement.revisionChatKey = getActiveChatRevisionKey();
         }
         chat.length = 0;
@@ -7639,6 +7730,7 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
             chat_metadata = previous.metadata;
             chatLoadState = previous.loadState;
             setChatSaveRevision(previous.revision);
+            if (previous.fileName != null) characters[this_chid].chat = previous.fileName;
             activeChatRevisionIdentity = previous.identity;
             activeChatRevisionOpaqueKey = previous.key;
             chat_create_date = previous.created;
@@ -7693,7 +7785,7 @@ function showRecoveryWarning(state) {
     if (state !== recovery || isChatSynchronized()) return;
     const banner = state.banner ??= $('<div role="status" class="flex-container alignItemsCenter">').prependTo('#form_sheld');
     banner.empty().append($('<span>').text(t`Chat out of sync. Saving and reply placement are paused. Pending replies expire after 7 days.`));
-    if (state.pendingRequest && !state.retrying && /^(?:\/api\/chats\/(?:group\/)?(?:message\/(?:append|update|delete|move|clone|insert|visibility)|message-visibility|metadata|truncate-after|save)|\/api\/chats\/sync-user-persona|\/api\/stmb\/(?:operations|save-memory|save-group-memory))$/.test(state.pendingRequest.request.url)) {
+    if (state.pendingRequest && !state.retrying && /^(?:\/api\/chats\/(?:group\/)?(?:message\/(?:append|update|delete|move|clone|insert|visibility)|message-visibility|metadata|truncate-after|regenerate-prepare|save)|\/api\/chats\/sync-user-persona|\/api\/stmb\/(?:operations|save-memory|save-group-memory))$/.test(state.pendingRequest.request.url)) {
         $('<button type="button" class="menu_button">').text(t`Retry pending save`)
             .on('click', async () => {
                 if (state.busy || state.retrying || state !== recovery || state.key !== getActiveChatRevisionKey()) return;
@@ -7728,6 +7820,10 @@ async function recoverChat(state, manual = false) {
     try {
         showRecoveryWarning(state);
         await chatRevisionOperationQueue;
+        if (state.settlingSave) {
+            if (await state.settlingSave !== CHAT_SAVE_RESULT.SAVED) state.dirty = true;
+            state.settlingSave = null;
+        }
         if (!current()) return;
         if (state.kept && !manual) return;
         state.kept = false;
@@ -7752,17 +7848,23 @@ async function recoverChat(state, manual = false) {
         }
         const minimumRevision = Math.max(getChatSaveRevision(), state.minimumRevision ?? 0);
         const count = getInitialChatDisplayCount();
-        let payload = await fetchChunkedChat({ count });
+        const fileName = state.firstSaveFileName ?? state.pendingRequest?.request.firstSaveFileName;
+        let payload = await fetchChunkedChat({ count, fileName });
         if (!current()) return;
-        if (payload.chat_repaired) payload = await fetchChunkedChat({ count });
-        if (!chunkedPayloadIncludesLatestTail(payload)) payload = await fetchLatestTailForPayload(payload, { count });
+        if (payload.chat_repaired) payload = await fetchChunkedChat({ count, fileName });
+        if (!chunkedPayloadIncludesLatestTail(payload)) payload = await fetchLatestTailForPayload(payload, { count, fileName });
         if (!current()) return;
         const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
         const revision = header?.chat_revision ?? payload.chat_revision;
         if (payload.chat_repaired || !Number.isSafeInteger(revision) || revision < 0 || payload.revisionChatKey !== state.key
-            || messages.some(message => !message?.[AIKOBOTS_MESSAGE_UUID_KEY])) throw new Error('Invalid replacement');
-        if (revision < minimumRevision || (state.pendingRequest && (revision <= state.pendingRequest.baseRevision || state.pendingRequest.requestBody.force_push || state.pendingRequest.request.url.startsWith('/api/stmb/')))) {
+            || messages.some(message => !message || (payload.storageMode !== 'jsonl' && !message[AIKOBOTS_MESSAGE_UUID_KEY]))) throw new Error('Invalid replacement');
+        if (revision < minimumRevision) {
+            if (manual) toastr.error(t`Chat refresh failed. Please retry.`);
+            return;
+        }
+        if (state.pendingRequest && (revision <= state.pendingRequest.baseRevision || state.pendingRequest.request.firstSaveFileName || state.pendingRequest.requestBody.force_push || state.pendingRequest.request.url.startsWith('/api/stmb/'))) {
             showRecoveryWarning(state);
+            if (manual) toastr.warning(t`The server has not confirmed the pending save. Retry it before refreshing, or leave the chat to discard local changes.`);
             return;
         }
         if (version !== state.version || metadataSnapshot !== JSON.stringify(chat_metadata) || (!discard && hasRecoveryWork(state))
@@ -7780,11 +7882,13 @@ async function recoverChat(state, manual = false) {
         const uuid = chat[position]?.[AIKOBOTS_MESSAGE_UUID_KEY];
         const offset = anchor?.getBoundingClientRect().top;
         for (const draft of drafts) state.drafts.add(draft);
+        if (fileName) state.firstSaveFileName = fileName;
         const restored = await reloadChatMutex.update({ replacement: payload, authorization: state });
         if (restored !== true) throw new Error('Reload unavailable');
         state.banner?.remove();
         if (recovery !== state) return;
         recovery = null;
+        if (state.firstSaveFileName) await finalizeFirstCharacterChatSave(state.firstSaveFileName);
         if (uuid && chat.length) {
             const key = getActiveChatRevisionKey();
             const target = Math.min(position, chat.length - 1);
@@ -7829,6 +7933,10 @@ function resumeChatRecovery() {
 async function refreshCurrentChatFromServer() {
     if (!hasActiveChatContext()) return;
     if (!isChatSynchronized()) return recoverChat(recovery, true);
+    if (isCurrentCharacterChatTemporary()) {
+        toastr.info(t`This temporary chat has not been saved yet.`);
+        return;
+    }
     const key = getActiveChatRevisionKey();
     const choice = await Popup.show.confirm(t`Refresh Chat From Server`,
         t`This will discard unsaved browser-side chat changes and replace the current chat with the server version.`,
@@ -7864,7 +7972,7 @@ export async function sendTextareaMessage() {
         }
 
         if (textareaText && !selected_group && this_chid === undefined && name2 !== neutralCharacterName) {
-            await newAssistantChat({ temporary: false });
+            await newAssistantChat({ temporary: false, allowRecoveryDiscard: false });
         }
 
         return await Generate(generateType, { consumeComposer: generateType === 'normal' });
@@ -14409,6 +14517,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
         const { outcome, response: result, responseData, errorData } = shouldQueueRevision
             ? await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
                 url: '/api/chats/save',
+                firstSaveFileName: isTemporaryCharacterSave || isPendingSoloCharacterSave ? fileName : null,
                 snapshotRevision,
                 body: {
                     ...requestBody,
@@ -14430,11 +14539,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
             }
             chatLoadState.hasLocalPristineGreeting = false;
             if (isPendingSoloCharacterSave || isTemporaryCharacterSave) {
-                clearTemporaryCharacterChat();
-                characters[this_chid]['date_last_chat'] = Date.now();
-                await updateRemoteChatName(this_chid, fileName);
-                $('#selected_chat_pole').val(fileName);
-                await eventSource.emit(event_types.CHAT_CREATED);
+                await finalizeFirstCharacterChatSave(fileName);
             }
 
             return CHAT_SAVE_RESULT.SAVED;
@@ -14488,6 +14593,15 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
         );
         return CHAT_SAVE_RESULT.FAILED;
     }
+}
+
+/** Completes the local and remote chat identity transition after a confirmed first save. */
+async function finalizeFirstCharacterChatSave(fileName) {
+    clearTemporaryCharacterChat();
+    characters[this_chid]['date_last_chat'] = Date.now();
+    await updateRemoteChatName(this_chid, fileName);
+    $('#selected_chat_pole').val(fileName);
+    await eventSource.emit(event_types.CHAT_CREATED);
 }
 
 /** Persists the current temporary direct chat after an explicit setup confirmation. */
@@ -14681,7 +14795,7 @@ async function loadCharacterChat(replacement) {
             return false;
         }
         if (header) {
-            clearTemporaryCharacterChat();
+            if (!replacement || !recovery?.firstSaveFileName) clearTemporaryCharacterChat();
         } else {
             setTemporaryCharacterChat(characters[this_chid]?.chat);
         }
@@ -14904,9 +15018,16 @@ export async function refreshPristineFirstMessage() {
     return true;
 }
 
-export async function openCharacterChat(file_name, { skipClear = false, flushPendingSave = true } = {}) {
-    if (blockMessageEditNavigation()) {
-        return;
+export async function openCharacterChat(file_name, { skipClear = false, flushPendingSave = true, replacement } = {}) {
+    const character = characters[this_chid];
+    const owner = { type: 'character', id: this_chid };
+    if (!character || isUnsafeTemporaryChatFileName(file_name)) return;
+    if (!isChatSynchronized()) {
+        if (skipClear || normalizeTopChatFileName(file_name) === normalizeTopChatFileName(getCurrentChatId())) {
+            blockMessageEditNavigation();
+            return;
+        }
+        if (!await validateRecoveryChatDestination({ type: 'character', id: this_chid }, file_name)) return;
     }
 
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
@@ -14914,14 +15035,23 @@ export async function openCharacterChat(file_name, { skipClear = false, flushPen
 
     try {
         if (!skipClear) {
-            await clearChat({ flushPendingSave });
+            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
+                if (characters[this_chid] !== character) return false;
+                if (!stage) return true;
+                return stageRecoveryChatDestination(owner, file_name).then(payload => { replacement = payload; return Boolean(payload); });
+            } })) return;
+        } else if (blockMessageEditNavigation()) {
+            return;
         }
         discardTemporaryCharacterChat();
         const previousChatFileName = String(characters[this_chid]?.chat || '');
         characters[this_chid]['chat'] = file_name;
         chat.length = 0;
         chat_metadata = {};
-        await getChat();
+        if (replacement) {
+            replacement.revisionChatKey = getActiveChatRevisionKey();
+            await loadCharacterChat(replacement);
+        } else await getChat();
         setTemporaryCharacterChatPreviousFileName(previousChatFileName);
         $('#selected_chat_pole').val(file_name);
         if (!isCurrentCharacterChatTemporary()) {
@@ -17054,7 +17184,7 @@ function initManageChatsOwnerSelect() {
     manageChatsOwnerSelectorInitialized = true;
 }
 
-async function switchToManageChatsOwner(ownerContext, { loadChat = true, flushPendingSave = true } = {}) {
+async function switchToManageChatsOwner(ownerContext, { loadChat = true, flushPendingSave = true, validateDestination = () => true } = {}) {
     const normalizedOwner = normalizeManageChatsOwner(ownerContext);
     if (!normalizedOwner) {
         return false;
@@ -17065,15 +17195,74 @@ async function switchToManageChatsOwner(ownerContext, { loadChat = true, flushPe
             return true;
         }
 
-        return await openGroupById(String(normalizedOwner.id), { loadChat, flushPendingSave });
+        return await openGroupById(String(normalizedOwner.id), { loadChat, flushPendingSave, validateDestination });
     }
 
     if (!selected_group && String(this_chid) === String(normalizedOwner.id)) {
         return true;
     }
 
-    await selectCharacterById(Number(normalizedOwner.id), { switchMenu: false, loadChat, flushPendingSave });
+    await selectCharacterById(Number(normalizedOwner.id), { switchMenu: false, loadChat, flushPendingSave, validateDestination });
     return !selected_group && String(this_chid) === String(normalizedOwner.id);
+}
+
+/** Confirm the selected stored chat still belongs to the requested owner before discarding local work. */
+async function validateRecoveryChatDestination(ownerContext, fileName) {
+    const key = getActiveChatRevisionKey();
+    const owner = getManageChatsOwnerDetails(ownerContext);
+    const name = normalizeTopChatFileName(fileName);
+    let available = false;
+    try {
+        if (owner.ownerContext && !isUnsafeTemporaryChatFileName(fileName)) {
+            available = owner.isGroup
+                ? owner.group.chats.some(id => normalizeTopChatFileName(id) === name)
+                : (await getSimplePastCharacterChatNames(owner.characterId)).includes(name);
+        }
+    } catch {
+        // A failed listing cannot establish that the destination is available.
+    }
+    const latest = getManageChatsOwnerDetails(ownerContext);
+    if (!available || key !== getActiveChatRevisionKey()
+        || !isSameManageChatsOwner(owner.ownerContext, latest.ownerContext)
+        || owner.avatarUrl !== latest.avatarUrl || owner.group !== latest.group) {
+        toastr.warning(t`The destination chat is unavailable. Your current chat was kept.`);
+        return false;
+    }
+    return true;
+}
+
+/** Reads a stored destination before protected local work is discarded. */
+export async function stageRecoveryChatDestination(ownerContext, fileName) {
+    const owner = getManageChatsOwnerDetails(ownerContext);
+    const key = getActiveChatRevisionKey();
+    try {
+        if (!owner.ownerContext || isUnsafeTemporaryChatFileName(fileName)) return null;
+        const response = await fetch(owner.isGroup ? '/api/chats/group/get' : '/api/chats/get', {
+            method: 'POST', headers: getRequestHeaders(), cache: 'no-cache',
+            body: JSON.stringify({
+                ...(owner.isGroup ? { id: fileName, with_metadata: true } : { avatar_url: owner.avatarUrl, file_name: fileName }),
+                chunked: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount(),
+            }),
+        });
+        if (!response.ok || key !== getActiveChatRevisionKey()) return null;
+        const payload = await response.json();
+        const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
+        const revision = header?.chat_revision ?? payload.chat_revision;
+        if (!header || payload.chat_repaired || !Number.isSafeInteger(revision) || revision < 0
+            || messages.some(message => !message || (payload.storageMode !== 'jsonl' && !message[AIKOBOTS_MESSAGE_UUID_KEY]))) return null;
+        if (owner.isGroup) {
+            const catalog = await fetch('/api/groups/all', { method: 'POST', headers: getRequestHeaders(), cache: 'no-cache' });
+            if (!catalog.ok) return null;
+            const serverGroups = await catalog.json();
+            if (!Array.isArray(serverGroups) || !serverGroups.some(group => String(group.id) === owner.groupId
+                && (group.chats ?? [group.chat_id ?? group.id]).some(id => String(id) === fileName))) return null;
+        }
+        const latest = getManageChatsOwnerDetails(ownerContext);
+        if (key !== getActiveChatRevisionKey() || latest.avatarUrl !== owner.avatarUrl || latest.group !== owner.group) return null;
+        return payload;
+    } catch {
+        return null;
+    }
 }
 
 export async function openManageChatsOwnerChat(ownerContext, fileName, { discardCurrentChat = false } = {}) {
@@ -17081,6 +17270,21 @@ export async function openManageChatsOwnerChat(ownerContext, fileName, { discard
     if (!normalizedOwner || !fileName) {
         return;
     }
+    const owner = getManageChatsOwnerDetails(normalizedOwner);
+    let replacement;
+    const validateDestination = stage => {
+        const latest = getManageChatsOwnerDetails(normalizedOwner);
+        const available = !!latest.ownerContext && (latest.isGroup
+            ? latest.group === owner.group && latest.group.chats.includes(fileName)
+            : latest.avatarUrl === owner.avatarUrl && !isUnsafeTemporaryChatFileName(fileName));
+        if (!available || !stage) return available;
+        return stageRecoveryChatDestination(normalizedOwner, fileName).then(payload => { replacement = payload; return Boolean(payload); });
+    };
+    if (!validateDestination()) {
+        toastr.warning(t`The destination chat is unavailable. Your current chat was kept.`);
+        return;
+    }
+    if (!isChatSynchronized() && !await validateRecoveryChatDestination(normalizedOwner, fileName)) return;
 
     const ownerAlreadyActive = normalizedOwner.type === 'group'
         ? String(selected_group) === String(normalizedOwner.id)
@@ -17088,6 +17292,7 @@ export async function openManageChatsOwnerChat(ownerContext, fileName, { discard
     const switched = await switchToManageChatsOwner(normalizedOwner, {
         loadChat: false,
         flushPendingSave: !discardCurrentChat,
+        validateDestination,
     });
     if (!switched) {
         return;
@@ -17097,11 +17302,13 @@ export async function openManageChatsOwnerChat(ownerContext, fileName, { discard
         await openGroupChat(String(normalizedOwner.id), fileName, {
             skipClear: !ownerAlreadyActive,
             flushPendingSave: !discardCurrentChat,
+            replacement,
         });
     } else {
         await openCharacterChat(fileName, {
             skipClear: !ownerAlreadyActive,
             flushPendingSave: !discardCurrentChat,
+            replacement,
         });
     }
 }
@@ -17692,13 +17899,13 @@ function initEpubSettings() {
             if (key === 'css') {
                 input.attr('id','epub-custom-css').addClass('monospace');
                 $('<button type="button" class="menu_button menu_button_icon editor_maximize fa-solid fa-maximize">')
-                    .attr({'data-for':'epub-custom-css','title':t`Expand the editor`,'aria-label':t`Expand the editor`}).insertBefore(input);
+                    .attr({ 'data-for':'epub-custom-css','title':t`Expand the editor`,'aria-label':t`Expand the editor` }).insertBefore(input);
             }
-            if (typeof value === 'number') input.attr({type:'number', min:1, step:1});
+            if (typeof value === 'number') input.attr({ type:'number', min:1, step:1 });
             if (key === 'language') {
-                input.attr({placeholder:getCurrentLocale(),list:'epub-language-options'});
+                input.attr({ placeholder:getCurrentLocale(),list:'epub-language-options' });
                 const list = $('<datalist id="epub-language-options">').appendTo(row);
-                const names = new Intl.DisplayNames([getCurrentLocale()],{type:'language'});
+                const names = new Intl.DisplayNames([getCurrentLocale()],{ type:'language' });
                 for (const lang of new Set([getCurrentLocale(),'en','de','fr','ja','pt','ru','es','zh','ko','ar','it','nl','pl','uk'])) {
                     list.append($('<option>').val(lang).text(names.of(lang)));
                 }
@@ -17762,7 +17969,7 @@ async function epubCover(sources, split = false) {
     for (const [i, bitmap] of images.entries()) {
         const w = images.length === 3 && i === 2 ? canvas.width : canvas.width / columns, h = canvas.height / rows;
         const scale = Math.max(w / bitmap.width, h / bitmap.height);
-        ctx.drawImage(bitmap,(bitmap.width-w/scale)/2,(bitmap.height-h/scale)/2,w/scale,h/scale,(i%columns)*w,Math.floor(i/columns)*h,w,h);
+        ctx.drawImage(bitmap,(bitmap.width - w / scale) / 2,(bitmap.height - h / scale) / 2,w / scale,h / scale,(i % columns) * w,Math.floor(i / columns) * h,w,h);
         bitmap.close();
     }
     return new Promise(resolve => canvas.toBlob(resolve,'image/png'));
@@ -17772,11 +17979,11 @@ async function epubCover(sources, split = false) {
 async function epubBoundaries(strategy, metadata, messages, filename) {
     let entries;
     if (strategy === 'bookmarks') {
-        entries = (metadata.bookmarks || []).map(b => ({index:Number(b.messageNum),title:String(b.title ?? '')}));
+        entries = (metadata.bookmarks || []).map(b => ({ index:Number(b.messageNum),title:String(b.title ?? '') }));
     } else if (strategy === 'memory') {
         const name = metadata.world_info;
         if (!name || getSecureWorldNames().includes(name)) throw new Error('Unavailable memory book');
-        const response = await fetch('/api/worldinfo/get', { method:'POST', headers:getRequestHeaders(), body:JSON.stringify({name,storage:'user',epub_chapters:true}) });
+        const response = await fetch('/api/worldinfo/get', { method:'POST', headers:getRequestHeaders(), body:JSON.stringify({ name,storage:'user',epub_chapters:true }) });
         if (!response.ok) throw new Error('Unavailable memory book');
         const result = await response.json();
         if (result.metadata?.storage !== 'user' || result.metadata?.shadowingSecure) throw new Error('Unavailable memory book');
@@ -17790,11 +17997,11 @@ async function epubBoundaries(strategy, metadata, messages, filename) {
             const start = hasUuid ? indices.get(e.STMB_startUuid) : e.STMB_start;
             const end = hasUuid ? indices.get(e.STMB_endUuid) : e.STMB_end;
             if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= messages.length) throw new Error('Invalid memory boundary');
-            return {index:start,title:e.comment || e.title || ''};
+            return { index:start,title:e.comment || e.title || '' };
         });
     } else return [];
     if (!entries.length || entries.some(e => !Number.isInteger(e.index) || e.index < 0 || e.index >= messages.length)) throw new Error('Unavailable chapter boundaries');
-    entries.sort((a,b) => a.index-b.index);
+    entries.sort((a,b) => a.index - b.index);
     const result = [];
     for (const entry of entries) {
         const previous = result.at(-1);
@@ -17815,11 +18022,11 @@ async function exportManageChatsEpub(rowContext, filename) {
     const metadata = payload.chat_metadata || records[0]?.chat_metadata || {};
     const messages = Array.isArray(payload) ? records.slice(1) : records;
     const owner = getManageChatsOwnerDetails(rowContext?.ownerContext);
-    const settings = () => ({...EPUB_DEFAULTS,...power_user.epub});
+    const settings = () => ({ ...EPUB_DEFAULTS,...power_user.epub });
     const baseName = filename.replace(/\.(jsonl|sqlite)$/i,'');
     const resolve = value => String(value).replaceAll('{{chat}}',baseName).replaceAll('{{user}}',name1);
     const persona = [metadata.persona ? getUserAvatar(metadata.persona) : '', [...messages].reverse().find(m => m.is_user && m.force_avatar)?.force_avatar, getUserAvatar(user_avatar)];
-    const character = [owner.avatarUrl && owner.avatarUrl !== 'none' ? '/characters/'+encodeURIComponent(owner.avatarUrl) : '', getManageChatsHtmlDirectCharacterAvatar(rowContext,getManageChatsHtmlFallbackAvatar(rowContext))];
+    const character = [owner.avatarUrl && owner.avatarUrl !== 'none' ? '/characters/' + encodeURIComponent(owner.avatarUrl) : '', getManageChatsHtmlDirectCharacterAvatar(rowContext,getManageChatsHtmlFallbackAvatar(rowContext))];
     const sources = owner.isGroup ? getGroupAvatar(owner.group).find('img').map((_,img) => img.src).get() : [persona,character];
     const defaultCover = await epubCover(sources,!owner.isGroup || sources.length > 1);
     let cover = defaultCover;
@@ -17857,7 +18064,7 @@ async function exportManageChatsEpub(rowContext, filename) {
         button(t`Choose from Gallery`, async () => {
             try {
                 gallery.empty();
-                const response = await fetch('/api/images/folders',{method:'POST',headers:getRequestHeaders(),body:'{}'});
+                const response = await fetch('/api/images/folders',{ method:'POST',headers:getRequestHeaders(),body:'{}' });
                 if (!response.ok) throw new Error();
                 const folders = await response.json();
                 const select = $('<select>').appendTo(gallery);
@@ -17869,11 +18076,11 @@ async function exportManageChatsEpub(rowContext, filename) {
                     pictures.empty();
                     const folder = select.val();
                     if (!folder) return;
-                    const response = await fetch('/api/images/list',{method:'POST',headers:getRequestHeaders(),body:JSON.stringify({folder})});
+                    const response = await fetch('/api/images/list',{ method:'POST',headers:getRequestHeaders(),body:JSON.stringify({ folder }) });
                     if (!response.ok) throw new Error();
                     for (const file of await response.json()) {
-                        const source = '/user/images/'+encodeURIComponent(folder)+'/'+encodeURIComponent(file);
-                        $('<button type="button" class="menu_button menu_button_icon">').attr('aria-label',file).append($('<img class="epub-gallery-thumb">').attr({src:source,alt:file,loading:'lazy'})).appendTo(pictures).on('click',async () => {
+                        const source = '/user/images/' + encodeURIComponent(folder) + '/' + encodeURIComponent(file);
+                        $('<button type="button" class="menu_button menu_button_icon">').attr('aria-label',file).append($('<img class="epub-gallery-thumb">').attr({ src:source,alt:file,loading:'lazy' })).appendTo(pictures).on('click',async () => {
                             const next = await epubCover([source]);
                             if (next) { cover = next; update(); gallery.empty(); } else toastr.error(t`Invalid cover image.`);
                         });
@@ -17885,11 +18092,11 @@ async function exportManageChatsEpub(rowContext, filename) {
         });
         content.append($('<div>').text(t`Language` + ': ' + (settings().language || getCurrentLocale())));
         const strategy = $('<select>').attr('aria-label',t`Chapter creation`).appendTo(content);
-        for (const [value,label] of Object.entries({messages:t`Every X messages`,words:t`Every X words`,bookmarks:t`Named bookmarks`,memory:t`Attached Memory Book`})) strategy.append($('<option>').val(value).text(label));
+        for (const [value,label] of Object.entries({ messages:t`Every X messages`,words:t`Every X words`,bookmarks:t`Named bookmarks`,memory:t`Attached Memory Book` })) strategy.append($('<option>').val(value).text(label));
         strategy.val(settings().strategy);
         strategy.find('[value="bookmarks"]').prop('disabled',!metadata.bookmarks?.length);
         strategy.find('[value="memory"]').prop('disabled',!metadata.world_info || getSecureWorldNames().includes(metadata.world_info));
-        const popup = new Popup(content,POPUP_TYPE.CONFIRM,'',{wide:true,okButton:t`Download ePub`,customButtons:[{text:t`Customize ePub Settings`,result:POPUP_RESULT.CUSTOM1,classes:['menu_button_icon']}],onClosing:(currentPopup) => {
+        const popup = new Popup(content,POPUP_TYPE.CONFIRM,'',{ wide:true,okButton:t`Download ePub`,customButtons:[{ text:t`Customize ePub Settings`,result:POPUP_RESULT.CUSTOM1,classes:['menu_button_icon'] }],onClosing:(currentPopup) => {
             title = xmlText(titleInput.val()).trim();
             author = xmlText(authorInput.val()).trim();
             if (currentPopup.result === POPUP_RESULT.AFFIRMATIVE && !title) {
@@ -17902,7 +18109,7 @@ async function exportManageChatsEpub(rowContext, filename) {
                 return false;
             }
             return true;
-        }});
+        } });
         titleInput.on('input',()=>titleInput[0].setCustomValidity(''));
         popup.dlg.classList.add('epub-export-dialog');
         const result = await popup.show();
@@ -17912,7 +18119,7 @@ async function exportManageChatsEpub(rowContext, filename) {
             if (!$('#Backgrounds').hasClass('openDrawer')) $('#backgrounds-drawer-toggle').trigger('click');
             const drawer = $('#epub-settings');
             if (!drawer.children('.inline-drawer-content').is(':visible')) drawer.children('.inline-drawer-toggle').trigger('click');
-            drawer[0].scrollIntoView({block:'nearest'});
+            drawer[0].scrollIntoView({ block:'nearest' });
             $('#epub-return-export').remove();
             $('<button id="epub-return-export" type="button" class="menu_button menu_button_icon">').text(t`Return to Export`).appendTo(drawer.children('.inline-drawer-content')).one('click',async function () {
                 $(this).remove();
@@ -17925,16 +18132,16 @@ async function exportManageChatsEpub(rowContext, filename) {
         let loader;
         let notice;
         try {
-            const config = {...settings(),strategy:String(strategy.val() || settings().strategy)};
+            const config = { ...settings(),strategy:String(strategy.val() || settings().strategy) };
             if (!title || !Number.isSafeInteger(config.messages) || config.messages < 1 || !Number.isSafeInteger(config.words) || config.words < 1) throw new Error();
             const language = Intl.getCanonicalLocales(config.language || getCurrentLocale())[0];
             const boundaries = await epubBoundaries(config.strategy,metadata,messages,baseName);
             loader = showLoader();
-            notice = toastr.info(t`Generating ePub…`,'',{timeOut:0,extendedTimeOut:0});
-            const blob = await generateEpub({messages,settings:config,title,author,language,cover,boundaries,format:formatManageChatsHtmlText,avatar:m => getManageChatsHtmlMessageAvatarUrl(rowContext,m,getManageChatsHtmlFallbackAvatar(rowContext)),speaker:m => m.name || (m.is_user ? name1 : getManageChatsHtmlOwnerLabel(rowContext)),chapterLabel:n => t`Chapter ${n}`,prologue:t`Prologue`,progress:(done,total) => {
-                notice?.find('.toast-message').text(t`Generating ePub…`+' '+Math.round(100*done/Math.max(1,total))+'%');
-            }});
-            download(blob, title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_')+'.epub','application/epub+zip');
+            notice = toastr.info(t`Generating ePub…`,'',{ timeOut:0,extendedTimeOut:0 });
+            const blob = await generateEpub({ messages,settings:config,title,author,language,cover,boundaries,format:formatManageChatsHtmlText,avatar:m => getManageChatsHtmlMessageAvatarUrl(rowContext,m,getManageChatsHtmlFallbackAvatar(rowContext)),speaker:m => m.name || (m.is_user ? name1 : getManageChatsHtmlOwnerLabel(rowContext)),chapterLabel:n => t`Chapter ${n}`,prologue:t`Prologue`,progress:(done,total) => {
+                notice?.find('.toast-message').text(t`Generating ePub…` + ' ' + Math.round(100 * done / Math.max(1,total)) + '%');
+            } });
+            download(blob, title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_') + '.epub','application/epub+zip');
             toastr.success(t`Chat saved to ePub`);
         } catch { toastr.error(t`Could not export ePub.`); }
         finally {
@@ -21429,7 +21636,7 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         return;
     }
 
-    if (blockMessageEditNavigation()) {
+    if ((deleteCurrentChat || isChatSynchronized()) && blockMessageEditNavigation()) {
         return;
     }
 
@@ -21438,7 +21645,7 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
     chat_file_for_del = getCurrentChatDetails()?.sessionName;
 
     if (selected_group) {
-        const created = await createNewGroupChat(selected_group);
+        const created = await createNewGroupChat(selected_group, { allowRecoveryDiscard: !deleteCurrentChat });
         if (!created) {
             return;
         }
@@ -21447,7 +21654,7 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         }
     }
     else {
-        await clearChat();
+        if (!await clearChatForNavigation({ allowRecoveryDiscard: !deleteCurrentChat })) return;
         const currentChatWasTemporary = isCurrentCharacterChatTemporary();
         discardTemporaryCharacterChat();
         chat.length = 0;
@@ -21482,6 +21689,11 @@ export async function renameGroupOrCharacterChat({ characterId, groupId, oldFile
     const currentChatId = getCurrentChatId();
     const isCurrentGroup = !!groupId && String(groupId) === String(selected_group);
     const isCurrentCharacter = characterId !== undefined && !selected_group && String(characterId) === String(this_chid);
+    if ((isCurrentGroup || isCurrentCharacter) && normalizeTopChatFileName(currentChatId) === normalizeTopChatFileName(oldFileName)
+        && !isChatSynchronized()) {
+        blockMessageEditNavigation();
+        return;
+    }
     const body = {
         is_group: !!groupId,
         avatar_url: characters[characterId]?.avatar,
@@ -21567,14 +21779,14 @@ export async function renameChat(oldFileName, newName) {
  * If a message generation is in progress, it prompts the user to stop it first.
  * @returns {Promise<boolean>} True if the chat was successfully closed, false otherwise.
  */
-export async function closeCurrentChat({ discardPending = false } = {}) {
-    if (blockMessageEditNavigation()) {
+export async function closeCurrentChat({ discardPending = false, allowRecoveryDiscard = true } = {}) {
+    if ((!allowRecoveryDiscard || isChatSynchronized()) && blockMessageEditNavigation()) {
         return false;
     }
 
     if (is_send_press == false) {
         await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
-        await clearChat({ flushPendingSave: !discardPending });
+        if (!await clearChatForNavigation({ flushPendingSave: !discardPending, allowRecoveryDiscard })) return false;
         discardTemporaryCharacterChat();
         chat.length = 0;
         resetSelectedGroup();
@@ -21775,7 +21987,7 @@ export async function deleteCharacter(characterKey, { deleteChats = true, delete
         }
     }
 
-    const closeChatResult = await closeCurrentChat();
+    const closeChatResult = await closeCurrentChat({ allowRecoveryDiscard: false });
     if (!closeChatResult) {
         return;
     }
@@ -21864,12 +22076,8 @@ async function removeCharacterFromUI() {
  * @param {boolean} [params.temporary=false] I need a temporary secretary
  * @returns {Promise<void>} - A promise that resolves when the new assistant chat is created
  */
-export async function newAssistantChat({ temporary = false } = {}) {
-    if (blockMessageEditNavigation()) {
-        return;
-    }
-
-    await clearChat();
+export async function newAssistantChat({ temporary = false, allowRecoveryDiscard = true } = {}) {
+    if (!await clearChatForNavigation({ allowRecoveryDiscard })) return;
     if (!temporary) {
         return openPermanentAssistantChat();
     }
@@ -22287,13 +22495,32 @@ jQuery(async function () {
         await deleteManageChatsOwnerChat(ownerContext, fileName);
     }
 
+    /** Export the current chat only after all of its local edits have been persisted. */
+    async function flushManageChatsExport(rowContext, fileName, ownerContext) {
+        if (rowContext?.rowType === 'orphan-character'
+            || !isSameManageChatsOwner(ownerContext, getCurrentManageChatsOwner())
+            || normalizeTopChatFileName(fileName) !== normalizeTopChatFileName(getCurrentChatId())) return;
+        const key = getActiveChatRevisionKey();
+        const editing = () => hasActiveMessageEditSession() || is_send_press || is_group_generating
+            || hasActiveSwipeOperation() || isPendingStreamingSqliteMutationActive();
+        if (editing() || !isChatSynchronized()
+            || await flushDebouncedChatSave() !== CHAT_SAVE_RESULT.SAVED
+            || key !== getActiveChatRevisionKey() || !isChatSynchronized() || editing()
+            || isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
+            || pendingSqliteAutoEditMessage) {
+            throw new Error(t`Could not export the current chat because pending changes could not be saved. Finish editing or resolve chat recovery first.`);
+        }
+    }
+
     async function exportManageChatsChat(rowContext, fileName, format) {
+        const ownerContext = rowContext?.ownerContext ?? manageChatsOwnerContext ?? getCurrentManageChatsOwner();
+        await flushManageChatsExport(rowContext, fileName, ownerContext);
         if (format === 'epub') {
-            await exportManageChatsEpub(rowContext, fileName);
+            await exportManageChatsEpub({ ...rowContext, ownerContext }, fileName);
             return;
         }
         if (format === 'html') {
-            await exportManageChatsChatAsHtml(rowContext, fileName);
+            await exportManageChatsChatAsHtml({ ...rowContext, ownerContext }, fileName);
             return;
         }
 
@@ -22308,7 +22535,6 @@ jQuery(async function () {
             return;
         }
 
-        const ownerContext = rowContext?.ownerContext ?? manageChatsOwnerContext ?? getCurrentManageChatsOwner();
         await exportManageChatsOwnerChat(ownerContext, fileName, format);
     }
 

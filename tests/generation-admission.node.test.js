@@ -130,6 +130,7 @@ test('non-streaming polling recovers a stalled response body and retains the sam
     context.retryGenerationTransport = retryTransport;
     const entered = deferred();
     const urls = [];
+    const googleRetries = [];
     Object.assign(context, {
         getRequestHeaders: () => ({}), generationRetryDelay: async () => {},
         fetch: async (url, { signal }) => {
@@ -144,11 +145,12 @@ test('non-streaming polling recovers a stalled response body and retains the sam
         },
     });
     vm.runInContext(section(openai, 'async function waitForGenerationResult(', '/**\n * Extracts the reply'), context);
-    const result = context.waitForGenerationResult('job', new AbortController().signal);
+    const result = context.waitForGenerationResult('job', new AbortController().signal, undefined, undefined, value => googleRetries.push(value));
     await entered.promise;
     [...timers.values()][0]();
     assert.equal((await result).status, 200);
     assert.deepEqual(urls, Array(3).fill('/api/backends/chat-completions/generations/job/result'));
+    assert.deepEqual(googleRetries, [undefined]);
     assert.equal(timers.size, 0);
 });
 
