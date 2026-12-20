@@ -314,6 +314,8 @@ A logical response composed from multiple queries must use a read transaction wh
 
 The browser may continue to receive complete swipe data for each returned message. Chunking remains by logical message unless measured evidence justifies a separate swipe-loading design.
 
+Active full-chat saves use the revision acknowledgement queue even before a legacy JSONL chat has converted to SQLite. The client adopts the confirmed revision before the next save. Retries use the original operation ID and base revision.
+
 Legacy JSONL reads still require parsing. JSONL is a migration or import source, not a second indefinitely writable authoritative format.
 
 ## Target Mutation Contract

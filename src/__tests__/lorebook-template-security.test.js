@@ -90,6 +90,11 @@ describe.each(['worlds', 'shared-worlds'])('chapter export with the %s index', d
         expect(readChapters).toThrow('Lorebook catalog is unavailable.');
     });
 
+    it.each(['.json.json', '.JSON.json', '.json.json.json'])('rejects ambiguous chapter names (%s)', suffix => {
+        fs.writeFileSync(indexPath, JSON.stringify({ books: { [templateName]: null } }));
+        expect(() => getLorebookForManagement(user, templateName + suffix, false, 'user', { rejectSecureShadow: true })).toThrow('Lorebook not available.');
+    });
+
     it('rejects a legacy name even if its ownership metadata is invalid', () => {
         fs.writeFileSync(indexPath, JSON.stringify({ books: { [`${templateName}.json`]: null } }));
         expect(readChapters).toThrow('Lorebook not available.');

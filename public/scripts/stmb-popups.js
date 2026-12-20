@@ -767,7 +767,6 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         </div>
     `;
 
-    safePlayMessageSound();
     const popupOptions = {
         okButton: translate('Run'),
         cancelButton: translate('Cancel'),

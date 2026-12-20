@@ -283,7 +283,7 @@ import { getStmbSettings, initStmb, loadStmbSettings } from './scripts/stmb.js';
 import { syncManageChatsBackupsBrowser } from './scripts/chat-backups.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 import { canGenerateHistoricalSwipe, shouldDisplaySwipeCounter, shouldRestoreSwipeButtons } from './scripts/swipe-policy.js';
-import { canCommitComposerSendAttempt, isSameComposerOwner, mergeRejectedSendDraft, shouldQueueAcknowledgedChatSave, shouldSkipUnstartedCharacterChatSave } from './scripts/chat-persistence-policy.js';
+import { canCommitComposerSendAttempt, isSameComposerOwner, mergeRejectedSendDraft, shouldSkipUnstartedCharacterChatSave } from './scripts/chat-persistence-policy.js';
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { initGenerationLocks } from './scripts/generation-locks.js';
 import { initRecommendedChatSetup } from './scripts/recommended-chat-setup.js';
@@ -2066,8 +2066,19 @@ async function syncCurrentChatToServer() {
         return;
     }
 
+    if (!isChatSynchronized()) {
+        toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+        return;
+    }
+    const chatKey = getActiveChatRevisionKey();
     const forceLoadedRange = await chooseForcePushLoadedRange();
     if (!forceLoadedRange) {
+        return;
+    }
+
+    if (chatKey !== getActiveChatRevisionKey()) return;
+    if (!isChatSynchronized()) {
+        toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
         return;
     }
 
@@ -2089,6 +2100,12 @@ async function syncCurrentChatToServer() {
         const didTakeOver = await forceTakeOverActiveSessionForWrite();
         if (!didTakeOver) {
             toastr.error(t`Could not take over the active session.`, t`Chat push blocked`);
+            return;
+        }
+
+        if (chatKey !== getActiveChatRevisionKey()) return;
+        if (!isChatSynchronized()) {
+            toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
             return;
         }
 
@@ -7891,7 +7908,9 @@ async function recoverChat(state, manual = false) {
         }
         if (version !== state.version || metadataSnapshot !== JSON.stringify(chat_metadata) || (!discard && hasRecoveryWork(state))
             || JSON.stringify(drafts) !== JSON.stringify(recoveryDrafts(state))) {
+            state.kept = true;
             showRecoveryWarning(state);
+            toastr.warning(t`The chat changed during refresh. Your changes were kept. Refresh again to continue.`);
             return;
         }
         if (reloadChatMutex.isBusy) {
@@ -7957,6 +7976,10 @@ function resumeChatRecovery() {
 /** Replace browser changes only after explicit confirmation. */
 async function refreshCurrentChatFromServer() {
     if (!hasActiveChatContext()) return;
+    if (!selected_group && this_chid === undefined && name2 === neutralCharacterName) {
+        toastr.info(t`This temporary chat has not been saved yet.`);
+        return;
+    }
     if (!isChatSynchronized()) return recoverChat(recovery, true);
     if (isCurrentCharacterChatTemporary()) {
         toastr.info(t`This temporary chat has not been saved yet.`);
@@ -7976,6 +7999,10 @@ async function refreshCurrentChatFromServer() {
 export async function sendTextareaMessage() {
     if (is_send_press) return;
     if (isExecutingCommandsFromChatInput) return;
+    if (!isChatSynchronized()) {
+        toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+        return;
+    }
 
     is_send_press = true;
     setGenerationPreflightIndicator(true);
@@ -8000,6 +8027,11 @@ export async function sendTextareaMessage() {
             await newAssistantChat({ temporary: false, allowRecoveryDiscard: false });
         }
 
+        if (!isChatSynchronized()) {
+            unblockGeneration();
+            toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+            return;
+        }
         return await Generate(generateType, { consumeComposer: generateType === 'normal' });
     } catch (error) {
         unblockGeneration();
@@ -14533,13 +14565,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
     };
 
     try {
-        const shouldQueueRevision = shouldQueueAcknowledgedChatSave({
-            shouldTrackRevision,
-            isSqlite: currentChatFileNameLooksSqlite(),
-            isTemporaryCharacterSave,
-            isPendingSoloCharacterSave,
-        });
-        const { outcome, response: result, responseData, errorData } = shouldQueueRevision
+        const { outcome, response: result, responseData, errorData } = shouldTrackRevision
             ? await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId }) => ({
                 url: '/api/chats/save',
                 firstSaveFileName: isTemporaryCharacterSave || isPendingSoloCharacterSave ? fileName : null,
@@ -14550,9 +14576,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
                     operation_id: operationId,
                 },
             }))
-            : await fetchChatSaveWithRetry(shouldTrackRevision
-                ? { ...requestBody, base_revision: getChatSaveRevision() }
-                : requestBody);
+            : await fetchChatSaveWithRetry(requestBody);
         if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
         if (outcome && !['saved', 'failed'].includes(outcome)) {
             protectMutation('save', {});
@@ -21011,7 +21035,10 @@ function formatSwipeCounter(current, total) {
  * @param {boolean} [params.persist=true] Whether to persist the selected swipe.
  */
 export async function swipe(event, direction, { source, repeated, message = chat[chat.length - 1], forceMesId, forceSwipeId, forceDuration, persist = true } = {}) {
-    if (!isChatSynchronized()) return;
+    if (!isChatSynchronized()) {
+        toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+        return;
+    }
     if (chat.length === 0) {
         console.warn('Swipe was called on an empty chat.');
         return;
@@ -21363,6 +21390,10 @@ export async function swipe(event, direction, { source, repeated, message = chat
         await eventSource.emit(event_types.MESSAGE_SWIPED, mesId);
 
         if (runGenerate) {
+            if (!isChatSynchronized()) {
+                toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+                return;
+            }
             is_send_press = true;
             generation = Generate('swipe', { swipeTarget });
         }
@@ -23030,6 +23061,10 @@ jQuery(async function () {
         }
 
         else if (id == 'option_regenerate') {
+            if (!isChatSynchronized()) {
+                toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+                return;
+            }
             if (blockIfEditing('regenerating')) {
                 return;
             }
@@ -23040,7 +23075,6 @@ jQuery(async function () {
                     regenerateGroup();
                 }
                 else {
-                    is_send_press = true;
                     Generate('regenerate', buildOrFillAdditionalArgs());
                 }
             }
@@ -23048,7 +23082,10 @@ jQuery(async function () {
 
         else if (id == 'option_impersonate') {
             if (is_send_press == false || fromSlashCommand) {
-                is_send_press = true;
+                if (!isChatSynchronized()) {
+                    toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+                    return;
+                }
                 Generate('impersonate', buildOrFillAdditionalArgs());
             }
         }
@@ -23057,7 +23094,10 @@ jQuery(async function () {
             if (this_edit_mes_id >= 0) return; // don't proceed if editing a message
 
             if (is_send_press == false || fromSlashCommand) {
-                is_send_press = true;
+                if (!isChatSynchronized()) {
+                    toastr.warning(t`Chat out of sync. Retry the pending save or refresh the chat first.`);
+                    return;
+                }
                 Generate('continue', buildOrFillAdditionalArgs());
             }
         }

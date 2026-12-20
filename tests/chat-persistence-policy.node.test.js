@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 
-import { canCommitComposerSendAttempt, isSameComposerContext, isSameComposerOwner, mergeRejectedSendDraft, shouldQueueAcknowledgedChatSave, shouldSkipUnstartedCharacterChatSave } from '../public/scripts/chat-persistence-policy.js';
+import { canCommitComposerSendAttempt, isSameComposerContext, isSameComposerOwner, mergeRejectedSendDraft, shouldSkipUnstartedCharacterChatSave } from '../public/scripts/chat-persistence-policy.js';
 
 test('zero-message temporary character chats always stay client-only', () => {
     assert.equal(shouldSkipUnstartedCharacterChatSave({
@@ -71,31 +72,9 @@ test('the policy does not suppress established character chats', () => {
     }), false);
 });
 
-test('first SQLite character-chat saves wait for and adopt the revision acknowledgement', () => {
-    assert.equal(shouldQueueAcknowledgedChatSave({
-        shouldTrackRevision: true,
-        isSqlite: false,
-        isTemporaryCharacterSave: true,
-        isPendingSoloCharacterSave: false,
-    }), true);
-    assert.equal(shouldQueueAcknowledgedChatSave({
-        shouldTrackRevision: true,
-        isSqlite: false,
-        isTemporaryCharacterSave: false,
-        isPendingSoloCharacterSave: true,
-    }), true);
-    assert.equal(shouldQueueAcknowledgedChatSave({
-        shouldTrackRevision: true,
-        isSqlite: true,
-        isTemporaryCharacterSave: false,
-        isPendingSoloCharacterSave: false,
-    }), true);
-    assert.equal(shouldQueueAcknowledgedChatSave({
-        shouldTrackRevision: false,
-        isSqlite: true,
-        isTemporaryCharacterSave: true,
-        isPendingSoloCharacterSave: true,
-    }), false);
+test('all active full chat saves use revision acknowledgements, including legacy JSONL', () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    assert.match(source, /const \{ outcome, response: result, responseData, errorData \} = shouldTrackRevision\s*\? await queueAcknowledgedChatRevisionRequest/);
 });
 
 test('a rejected cross-chat hydration cannot mark the active chat temporary', () => {
@@ -246,4 +225,63 @@ test('server-prepared Continue preserves the existing message as its merge base'
     assert.match(scriptSource, /let cyclePrompt = serverPreparedContinueBase;/);
     assert.match(scriptSource, /this\.continueMessage \+ text/);
     assert.match(scriptSource, /getMessage = continue_mag \+ getMessage/);
+});
+
+test('blocked send and force push do not claim busy state or take over a session', async () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const context = vm.createContext({
+        is_send_press: false, isExecutingCommandsFromChatInput: false,
+        isChatSynchronized: () => false, hasActiveChatContext: () => true,
+        getSyncCurrentChatCooldownSeconds: () => 0,
+        toastr: { warning() {} }, t: strings => strings[0],
+        setGenerationPreflightIndicator: () => assert.fail('claimed generation'),
+        chooseForcePushLoadedRange: () => assert.fail('opened force push picker'),
+        forceTakeOverActiveSessionForWrite: () => assert.fail('took over another session'),
+    });
+    vm.runInContext(source.slice(source.indexOf('async function syncCurrentChatToServer()'), source.indexOf('function hasActiveChatContext()')), context);
+    vm.runInContext(source.slice(source.indexOf('export async function sendTextareaMessage()'), source.indexOf(' * Formats the message text into an HTML string')).replace('export ', '').replace(/\/\*\*\s*$/, ''), context);
+    await context.sendTextareaMessage();
+    await context.syncCurrentChatToServer();
+    assert.equal(context.is_send_press, false);
+});
+
+test('refresh keeps browser-only Assistant chats local', async () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    let notices = 0;
+    const context = vm.createContext({
+        hasActiveChatContext: () => true, selected_group: null, this_chid: undefined,
+        name2: 'Assistant', neutralCharacterName: 'Assistant',
+        toastr: { info() { notices++; } }, t: strings => strings[0],
+        isChatSynchronized: () => assert.fail('entered server recovery'),
+    });
+    vm.runInContext(source.slice(source.indexOf('async function refreshCurrentChatFromServer()'), source.indexOf('/**', source.indexOf('async function refreshCurrentChatFromServer()'))), context);
+    await context.refreshCurrentChatFromServer();
+    assert.equal(notices, 1);
+});
+
+test('a local change during the server read prevents replacement and asks for another refresh', async () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const state = { key: 'chat', version: 0, reason: 'manual' };
+    const metadata = {};
+    let warnings = 0;
+    const context = vm.createContext({
+        recovery: state, getActiveChatRevisionKey: () => 'chat',
+        chatRevisionOperationQueue: Promise.resolve(), showRecoveryWarning() {},
+        recoveryDrafts: () => [], chat_metadata: metadata, hasRecoveryWork: () => false,
+        Popup: { show: { confirm: async () => true } }, POPUP_RESULT: { AFFIRMATIVE: true },
+        is_send_press: false, isPendingStreamingSqliteMutationActive: () => false,
+        hasActiveSwipeOperation: () => false, messageEditSaveInFlight: false,
+        getChatSaveRevision: () => 1, getInitialChatDisplayCount: () => 10,
+        fetchChunkedChat: async () => { state.version++; return { revisionChatKey: 'chat' }; },
+        chunkedPayloadIncludesLatestTail: () => true,
+        validateChunkedChatPayload: () => ({ header: { chat_revision: 1 }, messages: [] }),
+        toastr: { warning() { warnings++; }, error() { assert.fail('unexpected refresh error'); } },
+        t: strings => strings[0],
+        reloadChatMutex: { update: () => assert.fail('replaced newer local changes') },
+    });
+    vm.runInContext(source.slice(source.indexOf('async function recoverChat('), source.indexOf('/**', source.indexOf('async function recoverChat('))), context);
+    await context.recoverChat(state, true);
+    assert.equal(state.kept, true);
+    assert.equal(state.busy, false);
+    assert.equal(warnings, 1);
 });

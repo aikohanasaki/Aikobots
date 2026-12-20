@@ -2456,6 +2456,9 @@ export function resolveLorebookWithMetadata(user, name, {
 } = {}) {
     const canonicalName = assertCanonicalName(name);
     if (rejectSecureShadow) {
+        if (getCanonicalLorebookName(canonicalName) !== canonicalName) {
+            throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+        }
         // Check names before normalization can discard malformed ownership metadata.
         for (const indexPath of [getSecureIndexPath(), getSharedSecureIndexPath()]) {
             const books = readSecureIndexBooksStrict(indexPath);
@@ -2466,6 +2469,9 @@ export function resolveLorebookWithMetadata(user, name, {
     }
     const dummyData = allowDummy ? { entries: {} } : null;
     const userRecord = getUserLorebookRecord(user.profile.handle, canonicalName);
+    if (rejectSecureShadow && userRecord && getCanonicalLorebookName(userRecord.name) !== canonicalName) {
+        throw new LorebookRepositoryError('LorebookNotFound', 'Lorebook not available.', 404);
+    }
     const secureRecord = rejectSecureShadow ? null : getSecureIndexEntry(canonicalName);
     const sharedSecureRecord = rejectSecureShadow ? null : getSharedSecureIndexEntry(canonicalName);
     const preferredStorage = storage === 'secure' ? 'secure' : (storage === 'user' ? 'user' : null);

@@ -638,6 +638,9 @@ async function testChatRevisionRecovery(page, dataRoot) {
     assert.equal(await page.evaluate(() => SillyTavern.getContext().chatId), 'Revision-renamed');
     assert.equal(await page.evaluate(() => SillyTavern.getContext().chat[0].mes), 'Synthetic protected draft');
     assert.equal(await banner.count(), 1);
+    await page.locator('#send_textarea').fill('Synthetic unsent composer');
+    await page.locator('#send_textarea').press('Enter');
+    assert.equal(await page.locator('#send_textarea').inputValue(), 'Synthetic unsent composer');
     await page.unroute(listRoute);
     await page.unroute(saveRoute);
     await banner.getByText('Refresh Chat From Server', { exact: true }).click();
@@ -675,6 +678,20 @@ async function testChatRevisionRecovery(page, dataRoot) {
     await page.locator('#load_full_chat_for_editing').evaluate(element => element.click());
     await page.waitForFunction(() => SillyTavern.getContext().chat.filter(Boolean).length === 2400);
     await refresh();
+    await fs.writeFile(path.join(folder, 'legacy-save.jsonl'), [
+        { chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' },
+        { mes: 'Synthetic legacy greeting', name: 'Revision Smoke', is_user: false },
+        { mes: 'Synthetic legacy reply', name: 'User', is_user: true },
+    ].map(record => JSON.stringify(record)).join('\n'));
+    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('legacy-save', { flushPendingSave: false }));
+    for (const value of ['first', 'second']) {
+        assert.equal(await page.evaluate(async value => {
+            const ctx = SillyTavern.getContext();
+            ctx.chatMetadata.regressionProbe = value;
+            return ctx.saveChat({ immediate: true });
+        }, value), 'saved');
+        assert.equal(await banner.count(), 0);
+    }
 
     // Return to a persisted chat before testing a new group against its prior revision.
     await page.evaluate(() => SillyTavern.getContext().openCharacterChat('Revision-renamed', { flushPendingSave: false }));
@@ -1746,6 +1763,7 @@ try {
         await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
     } else if (process.argv.includes('--chat-revision')) {
+        if (process.argv.includes('--zai-before-chat-revision')) await testZaiModelDiscovery(page);
         await testChatRevisionRecovery(page, dataRoot);
         assert.deepEqual(pageErrors, [], 'Chat recovery produced browser errors.');
     } else if (process.argv.includes('--google-retry')) {
