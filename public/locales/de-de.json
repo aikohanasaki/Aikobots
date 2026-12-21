@@ -1,4 +1,5 @@
 {
+    "This chat must be migrated to SQLite before editing.": "Dieser Chat muss vor der Bearbeitung zu SQLite migriert werden.",
     "OpenAI prompt caching": "OpenAI-Prompt-Caching",
     "OpenAI default": "OpenAI-Standard",
     "Disable prompt caching": "Prompt-Caching deaktivieren",

@@ -621,6 +621,25 @@ async function testChatRevisionRecovery(page, dataRoot) {
     assert.equal(attempts, 3);
     await page.unroute(saveRoute);
 
+    // Cloning closes the editor before the server can reject the new message.
+    const cloneRoute = '**/api/chats/message/clone';
+    await page.route(cloneRoute, route => route.fulfill({ status: 409, json: { error: 'stale_revision' } }));
+    const original = await page.evaluate(() => SillyTavern.getContext().chat);
+    const draft = '  Synthetic clone draft\nsecond line  ';
+    await page.locator('#chat .mes .mes_edit').last().evaluate(element => element.click());
+    await page.locator('#curEditTextarea').fill(draft);
+    await page.locator('#chat .mes .mes_edit_clone').last().evaluate(element => element.click());
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    assert.deepEqual(await page.evaluate(() => SillyTavern.getContext().chat), original);
+    await page.evaluate(() => { navigator.clipboard.writeText = async text => { window.copiedDraft = text; }; });
+    await banner.getByText('Copy draft 1', { exact: true }).click();
+    assert.equal(await page.evaluate(() => window.copiedDraft), draft);
+    await page.evaluate(() => { delete navigator.clipboard.writeText; });
+    await page.unroute(cloneRoute);
+    await banner.getByText('Refresh Chat From Server', { exact: true }).click();
+    await confirm();
+    await banner.waitFor({ state: 'detached' });
+
     // A protected draft survives a stored destination disappearing while consent is open.
     await page.route(saveRoute, route => route.fulfill({ status: 409, json: { error: 'stale_revision' } }));
     await page.evaluate(async () => {
@@ -669,29 +688,106 @@ async function testChatRevisionRecovery(page, dataRoot) {
 
     const folder = path.join(dataRoot, 'default-user', 'chats', path.basename(avatar, '.png'));
     await fs.mkdir(folder, { recursive: true });
-    await fs.writeFile(path.join(folder, 'legacy.jsonl'), [
-        { chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' },
-        ...Array.from({ length: 2400 }, (_, index) => ({ mes: 'Synthetic ' + index, name: 'Revision Smoke', is_user: false })),
-    ].map(record => JSON.stringify(record)).join('\n'));
-    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('legacy'));
+    // JSONL-only histories require migration before editing, even when addressed without an extension.
+    const legacyRecords = [{ chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' }, { mes: 'Synthetic legacy message', is_user: true }];
+    const legacyFile = path.join(folder, 'unmigrated.jsonl');
+    const legacyContent = legacyRecords.map(record => JSON.stringify(record)).join('\n');
+    await fs.writeFile(legacyFile, legacyContent);
+    const groupFolder = path.join(dataRoot, 'default-user', 'group chats');
+    await fs.mkdir(groupFolder, { recursive: true });
+    const legacyGroupFile = path.join(groupFolder, 'unmigrated-group.jsonl');
+    const legacyGroupContent = JSON.stringify(legacyRecords[1]);
+    await fs.writeFile(legacyGroupFile, legacyGroupContent);
+    const migrationChecks = await page.evaluate(async ({ avatar, legacyRecords }) => {
+        const ctx = SillyTavern.getContext();
+        const post = async (url, body) => {
+            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
+            return { status: response.status, error: (await response.json()).error };
+        };
+        return Promise.all([
+            post('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true, for_editing: true }),
+            post('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, for_editing: true, with_metadata: true }),
+            post('/api/chats/save', { avatar_url: avatar, file_name: 'unmigrated', chat: legacyRecords, full_chat: true, saved_message_count: 1, base_revision: 0 }),
+            post('/api/chats/group/save', { id: 'unmigrated-group', chat: legacyRecords.slice(1), full_chat: true, saved_message_count: 1, base_revision: 0 }),
+        ]);
+    }, { avatar, legacyRecords });
+    for (const result of migrationChecks) assert.deepEqual(result, { status: 409, error: 'chat_migration_required' });
+    assert.equal(await fs.readFile(legacyFile, 'utf8'), legacyContent);
+    assert.equal(await fs.readFile(legacyGroupFile, 'utf8'), legacyGroupContent);
+    const legacyReads = await page.evaluate(async avatar => {
+        const ctx = SillyTavern.getContext();
+        const read = async (url, body) => {
+            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
+            if (!response.ok) return false;
+            const payload = await response.json();
+            return payload.messages?.some(message => message.mes === 'Synthetic legacy message') ?? false;
+        };
+        return Promise.all([
+            read('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true }),
+            read('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, with_metadata: true }),
+        ]);
+    }, avatar);
+    assert.deepEqual(legacyReads, [true, true]);
+    await assert.rejects(fs.access(path.join(folder, 'unmigrated.sqlite')), { code: 'ENOENT' });
+    await assert.rejects(fs.access(path.join(groupFolder, 'unmigrated-group.sqlite')), { code: 'ENOENT' });
+
+    // Native SQLite history with zero, one and multiple stored swipes.
+    await page.evaluate(async avatar => {
+        const ctx = SillyTavern.getContext();
+        const messages = Array.from({ length: 2800 }, (_, index) => ({
+            mes: 'Synthetic ' + index, name: 'Revision Smoke', is_user: false,
+            ...(index === 21 && { swipes: ['Synthetic 21'], swipe_id: 0, swipe_info: [{ extra: {} }] }),
+            ...(index === 22 && { swipes: ['Synthetic 22', 'Alternative'], swipe_id: 0, swipe_info: [{ extra: {} }, { extra: {} }] }),
+        }));
+        const response = await fetch('/api/chats/save', {
+            method: 'POST', headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: avatar, file_name: 'native-history', chat: [{ chat_metadata: { tainted: true } }, ...messages], full_chat: true, saved_message_count: messages.length, base_revision: 0, operation_id: crypto.randomUUID(), save_session_id: crypto.randomUUID() }),
+        });
+        if (!response.ok || (await response.json()).storage_mode !== 'sqlite') throw new Error('Synthetic SQLite chat creation failed');
+    }, avatar);
+    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('native-history'));
     await page.evaluate(() => SillyTavern.getContext().SlashCommandParser.commands['chat-jump'].callback({}, '20'));
-    await page.locator('#load_full_chat_for_editing').evaluate(element => element.click());
-    await page.waitForFunction(() => SillyTavern.getContext().chat.filter(Boolean).length === 2400);
-    await refresh();
-    await fs.writeFile(path.join(folder, 'legacy-save.jsonl'), [
-        { chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' },
-        { mes: 'Synthetic legacy greeting', name: 'Revision Smoke', is_user: false },
-        { mes: 'Synthetic legacy reply', name: 'User', is_user: true },
-    ].map(record => JSON.stringify(record)).join('\n'));
-    await page.evaluate(() => SillyTavern.getContext().openCharacterChat('legacy-save', { flushPendingSave: false }));
-    for (const value of ['first', 'second']) {
-        assert.equal(await page.evaluate(async value => {
+    for (const index of [20, 21, 22]) {
+        const before = await page.evaluate(index => { const message = SillyTavern.getContext().chat[index]; return { uuid: message.aikobots_message_uuid, count: message.swipes?.length || 0, sibling: message.swipes?.[1] }; }, index);
+        assert.equal(before.count, index - 20);
+        const historical = page.locator('#chat .mes[mesid="' + index + '"]');
+        await historical.locator('.mes_edit').evaluate(element => element.click());
+        await page.locator('#curEditTextarea').fill('Edited historical message ' + index);
+        const update = page.waitForResponse(response => response.url().endsWith('/api/chats/message/update'));
+        await historical.locator('.mes_edit_done').evaluate(element => element.click());
+        const updated = await update;
+        assert.equal(updated.request().postDataJSON().message_uuid, before.uuid);
+        assert.equal(updated.status(), 200);
+        await page.locator('#curEditTextarea').waitFor({ state: 'detached' });
+        const persisted = await page.evaluate(async ({ avatar, index }) => {
             const ctx = SillyTavern.getContext();
-            ctx.chatMetadata.regressionProbe = value;
-            return ctx.saveChat({ immediate: true });
-        }, value), 'saved');
-        assert.equal(await banner.count(), 0);
+            const response = await fetch('/api/chats/get', { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify({ avatar_url: avatar, file_name: 'native-history', chunked: true, range_start: index, count: 1 }) });
+            const { messages: [message] } = await response.json();
+            return { uuid: message.aikobots_message_uuid, count: message.swipes?.length || 0, sibling: message.swipes?.[1], text: message.mes };
+        }, { avatar, index });
+        assert.deepEqual(persisted, { ...before, text: 'Edited historical message ' + index });
     }
+    await page.locator('#load_full_chat_for_editing').evaluate(element => element.click());
+    await page.waitForFunction(() => SillyTavern.getContext().chat.filter(Boolean).length === 2800);
+
+    // A pre-existing timer must not invalidate consent to discard during a slow refresh.
+    const getRoute = '**/api/chats/get';
+    await page.route(getRoute, async route => {
+        await new Promise(resolve => setTimeout(resolve, 1300));
+        await route.continue();
+    });
+    let reviews = 0;
+    const countReview = request => {
+        if (request.url().endsWith('/api/stmb/operations') && request.postDataJSON()?.action === '') reviews++;
+    };
+    page.on('request', countReview);
+    await page.evaluate(() => SillyTavern.getContext().saveMetadataDebounced());
+    await refresh();
+    await page.waitForFunction(() => !document.querySelector('#form_sheld [role="status"]'));
+    await page.unroute(getRoute);
+    await page.waitForTimeout(300);
+    assert.equal(reviews, 1);
+    page.off('request', countReview);
 
     // Return to a persisted chat before testing a new group against its prior revision.
     await page.evaluate(() => SillyTavern.getContext().openCharacterChat('Revision-renamed', { flushPendingSave: false }));
@@ -715,6 +811,34 @@ async function testChatRevisionRecovery(page, dataRoot) {
     ]);
     assert.equal(appended.status(), 200);
     assert.equal(await banner.count(), 0);
+    let groupDeletes = 0;
+    await page.route('**/api/groups/delete', route => {
+        groupDeletes++;
+        return route.fulfill({ status: 409, json: { error: 'synthetic' } });
+    });
+    await page.route('**/api/chats/group/save', route => route.fulfill({ status: 409, json: { error: 'stale_revision' } }));
+    await page.evaluate(() => {
+        const ctx = SillyTavern.getContext();
+        ctx.chatMetadata.regressionProbe = 'protected';
+        return ctx.saveChat({ immediate: true });
+    });
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    await banner.waitFor();
+    await page.locator('#rm_group_delete').evaluate(element => element.click());
+    await confirm();
+    await page.getByText('Chat out of sync. Retry the pending save or refresh the chat first.', { exact: true }).last().waitFor();
+    assert.equal(groupDeletes, 0);
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chatMetadata.regressionProbe), 'protected');
+    await page.unroute('**/api/groups/delete');
+    await page.unroute('**/api/chats/group/save');
+    await banner.getByText('Refresh Chat From Server', { exact: true }).click();
+    await confirm();
+    await banner.waitFor({ state: 'detached' });
+    const deleted = page.waitForResponse(response => response.url().endsWith('/api/groups/delete'));
+    await page.locator('#rm_group_delete').evaluate(element => element.click());
+    await confirm();
+    assert.equal((await deleted).status(), 200);
+    await page.waitForFunction(() => !SillyTavern.getContext().groupId);
 }
 
 /** Verifies a direct streaming chat updates one toast and never renders retry progress as a reply. */

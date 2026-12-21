@@ -314,7 +314,9 @@ A logical response composed from multiple queries must use a read transaction wh
 
 The browser may continue to receive complete swipe data for each returned message. Chunking remains by logical message unless measured evidence justifies a separate swipe-loading design.
 
-Active full-chat saves use the revision acknowledgement queue even before a legacy JSONL chat has converted to SQLite. The client adopts the confirmed revision before the next save. Retries use the original operation ID and base revision.
+Active chat saves use the revision acknowledgement queue. The client adopts the confirmed revision before the next save. Retries use the original operation ID and base revision. Direct and group chunked reads with `for_editing: true` require SQLite when a stored chat exists. Those reads and ordinary save requests against JSONL-only histories return HTTP 409 with `chat_migration_required` under the logical-chat lock, including force push. Run the explicit migration tool before editing these files.
+
+Swipe displays and picker eligibility do not create swipe data. An ordinary text edit of a stored message without swipes preserves the absence of swipe fields. A real swipe operation can initialize the structure through the existing mutation path.
 
 Legacy JSONL reads still require parsing. JSONL is a migration or import source, not a second indefinitely writable authoritative format.
 
@@ -886,7 +888,7 @@ Recovery runs outside the revision queue. It waits for already-dispatched bounde
 
 Keep my changes pauses writes and generation placement. Draft text stays in browser memory and can be copied. Confirmed refresh discards local edits and pending metadata. Explicit chat navigation can also discard protected local work after separate confirmation that a pending save may still commit. The originating recovery and local draft state must still match the confirmation, and the destination must be available. Discarding locally does not cancel server writes or acknowledge detached generation recovery. Automatic reloads and destructive operations remain guarded. The browser resumes generation recovery against the refreshed chat. Unresolved completed jobs remain subject to the existing seven-day retention period. A committed placement requires synchronization before another placement can run.
 
-Group greeting saves initialize the revision from the initial read and adopt the first save acknowledgement through the revision queue. Legacy JSONL range reads may preserve locally assigned identities for rows lacking persisted UUIDs at the same revision and message count. SQLite reads require matching persisted identities. Protected navigation stages stored destinations after confirmation. First-save reconciliation uses the captured destination filename, including temporary chat renames.
+Group greeting saves initialize the revision from the initial read and adopt the first save acknowledgement through the revision queue. Both storage companions are checked before treating a group chat as absent. SQLite takes precedence when both exist. JSONL-only histories remain migration or import inputs. SQLite reads require matching persisted identities. Protected navigation stages stored destinations after confirmation. First-save reconciliation uses the captured destination filename, including temporary chat renames. Debounced chat and metadata saves remain paused during recovery. Automatic STMB operation review resumes after successful authoritative replacement.
 
 Manage Chats exports flush pending changes only for the active owner and chat. An unfinished edit, failed flush, deferred mutation, changed active identity, or unresolved recovery blocks that chat's export. Exports of other stored chats read their server versions independently.
 

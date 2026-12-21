@@ -724,7 +724,7 @@ test('recovery keeps drafts on dismissal, failed reads, and edits during replace
             },
             validateChunkedChatPayload: payload => payload, isViewingLiveTail: () => true,
             reloadChatMutex: { update: async () => { replacements++; return true; } },
-            resumePendingGenerationForCurrentChat() {}, chat: [],
+            reviewStmbOperations() {}, resumePendingGenerationForCurrentChat() {}, chat: [],
         });
         vm.runInContext(declaration(script, 'async function recoverChat('), context);
         await context.recoverChat(state);
@@ -958,7 +958,7 @@ test('recovery waits for dispatched acknowledgements before fetching a replaceme
             assert.equal(replacement.chat_revision, 6);
             return true;
         } },
-        resumePendingGenerationForCurrentChat() {}, chat: [],
+        reviewStmbOperations() {}, resumePendingGenerationForCurrentChat() {}, chat: [],
     });
     vm.runInContext(declaration(script, 'async function recoverChat('), context);
     const refresh = context.recoverChat(state);
@@ -1009,7 +1009,7 @@ test('first-save recovery completion stays with the saved chat after navigation'
             },
             $: () => ({ val: value => updates.push(value) }),
             eventSource: { emit: async event => events.push(event) }, event_types: { CHAT_CREATED: 'created' },
-            resumePendingGenerationForCurrentChat: () => resumed++,
+            reviewStmbOperations() {}, resumePendingGenerationForCurrentChat: () => resumed++,
         });
         vm.runInContext([
             'async function recoverChat(', 'async function finalizeFirstCharacterChatSave(', 'export async function updateRemoteChatName(',

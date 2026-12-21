@@ -319,6 +319,24 @@ test('in-flight metadata and newly scheduled metadata both finish, while failure
     assert.equal(await context.flushDebouncedMetadataSave(), 'saved');
 });
 
+test('a metadata timer firing during chat recovery retains work until it can be saved or discarded', async () => {
+    const { context, timers } = makeContext();
+    let synchronized = true;
+    let writes = 0;
+    context.isChatSynchronized = () => synchronized;
+    context.getContext = () => ({ chatId: 'chat', saveMetadata: () => { writes++; return 'saved'; } });
+    context.saveMetadataDebounced();
+    synchronized = false;
+    [...timers.values()][0]();
+    assert.equal(await context.flushDebouncedMetadataSave(), 'failed');
+    assert.equal(writes, 0);
+    assert.equal(context.hasPendingMetadataSave(), true);
+    synchronized = true;
+    assert.equal(await context.flushDebouncedMetadataSave(), 'saved');
+    assert.equal(writes, 1);
+    assert.equal(context.hasPendingMetadataSave(), false);
+});
+
 test('failed saves, changed anchors, cancellation and admission errors never strand the queue', async () => {
     for (const mode of ['save', 'anchor', 'cancel', 'admission', 'chat']) {
         const { context, source } = makeContext();

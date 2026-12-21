@@ -1,4 +1,5 @@
 {
+    "This chat must be migrated to SQLite before editing.": "このチャットを編集するには、事前にSQLiteへ移行する必要があります。",
     "OpenAI prompt caching": "OpenAI のプロンプトキャッシュ",
     "OpenAI default": "OpenAI の既定値",
     "Disable prompt caching": "プロンプトキャッシュを無効にする",

@@ -279,7 +279,7 @@ import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { waitForCurrentConnectionProfileTransition } from './scripts/connection-profile-transition.js';
 import { AudioPlayer } from './scripts/audio-player.js';
-import { getStmbSettings, initStmb, loadStmbSettings } from './scripts/stmb.js';
+import { getStmbSettings, initStmb, loadStmbSettings, reviewStmbOperations } from './scripts/stmb.js';
 import { syncManageChatsBackupsBrowser } from './scripts/chat-backups.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 import { canGenerateHistoricalSwipe, shouldDisplaySwipeCounter, shouldRestoreSwipeButtons } from './scripts/swipe-policy.js';
@@ -6706,6 +6706,13 @@ export async function prefetchCurrentChatTailBuffer(chatId) {
 
 
 
+/** Reports an explicit migration requirement without interpreting it as an empty chat. */
+export async function checkChatMigrationResponse(response) {
+    if (response.status === 409 && (await response.clone().json().catch(() => null))?.error === 'chat_migration_required') {
+        toastr.warning(t`This chat must be migrated to SQLite before editing.`);
+    }
+}
+
 async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull = false, fileName = null } = {}) {
     const normalizedCount = Number(count);
     const requestedCount = count !== null
@@ -6725,6 +6732,7 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
                 id: getCurrentChatId(),
                 with_metadata: true,
                 chunked: true,
+                for_editing: true,
                 range_start: rangeStart,
                 count: requestedCount,
                 display_count: getConfiguredLongChatDisplayCount(),
@@ -6733,6 +6741,7 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
         });
 
         if (!response.ok) {
+            await checkChatMigrationResponse(response);
             throw new Error('Chunked group chat could not be loaded');
         }
 
@@ -6758,6 +6767,7 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
             file_name: fileName ?? character.chat,
             avatar_url: character.avatar,
             chunked: true,
+            for_editing: true,
             range_start: rangeStart,
             count: requestedCount,
             display_count: getConfiguredLongChatDisplayCount(),
@@ -6766,6 +6776,7 @@ async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull =
     });
 
     if (!response.ok) {
+        await checkChatMigrationResponse(response);
         throw new Error('Chunked chat could not be loaded');
     }
 
@@ -7793,12 +7804,12 @@ export async function reloadCurrentChatUnsafe({ flushPendingSave = true, discard
 }
 
 /** Keep rejected text available even after the edit/stream timers settle. */
-function protectMutation(operation, fields) {
+function protectMutation(operation, draft) {
     if (isChatSynchronized() || recovery.replacement) return;
     if (['delete', 'truncate', 'regeneratePrepare'].includes(operation) && recovery.reason === 'rejected') return;
     recovery.version++;
     recovery.dirty = true;
-    if (fields.message?.mes) recovery.drafts.add(fields.message.mes);
+    if (draft) recovery.drafts.add(draft);
     if (recovery.banner) showRecoveryWarning(recovery);
 }
 
@@ -7945,6 +7956,7 @@ async function recoverChat(state, manual = false) {
         if (state.reason === 'rejected') toastr.info(t`Chat refreshed. The last action was rejected. Please retry it.`);
         else if (state.reason === 'uncertain') toastr.warning(t`Chat refreshed. Check whether your change was saved before retrying.`);
         else toastr.success(t`Chat refreshed from server`);
+        void reviewStmbOperations({ auto: true });
         void resumePendingGenerationForCurrentChat({ retry: true, refreshed: true });
     } catch {
         if (state === recovery && (state.replacement || current())) {
@@ -14378,6 +14390,7 @@ export function saveChatDebounced() {
     cancelDebouncedChatSave();
 
     chatSaveTimeout = setTimeout(async () => {
+        if (!isChatSynchronized()) return;
         chatSaveTimeout = null;
 
         if (selectedGroup !== selected_group) {
@@ -14579,7 +14592,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
             : await fetchChatSaveWithRetry(requestBody);
         if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
         if (outcome && !['saved', 'failed'].includes(outcome)) {
-            protectMutation('save', {});
+            protectMutation('save');
             return CHAT_SAVE_RESULT.FAILED;
         }
         if (result.ok) {
@@ -15466,8 +15479,8 @@ function updateMessage(div) {
         mes.extra.bias = null;
     }
 
-    const ordinaryTextEdit = target.session.fieldType === 'swipe_text' && target.swipeIndex !== null;
-    if (ordinaryTextEdit) {
+    const ordinaryTextEdit = true;
+    if (target.session.fieldType === 'swipe_text' && target.swipeIndex !== null) {
         const selectedSwipeInfo = mes.swipe_info[target.swipeIndex];
         const selectedSwipeUuid = selectedSwipeInfo[AIKOBOTS_SWIPE_UUID_KEY];
         mes.swipes[target.swipeIndex] = text;
@@ -15875,6 +15888,7 @@ async function messageEditMove(sourceId, targetId) {
 }
 
 async function cloneEditedMessage() {
+    if (!isChatSynchronized()) return;
     if (is_delete_mode || isGenerating()) {
         toastr.warning(t`Wait for the current operation to finish before cloning messages.`);
         return;
@@ -16017,7 +16031,11 @@ async function cloneEditedMessage() {
             },
         }));
 
-        if (outcome === 'rejected') await rollbackClone(insertAt);
+        if (outcome === 'rejected') {
+            // Recovery blocks reopening the editor, so keep its unnormalized text before rollback.
+            protectMutation('clone', editText);
+            await rollbackClone(insertAt);
+        }
         if (outcome !== 'saved' && outcome !== 'failed') return;
         if (!response.ok) {
             if (errorData?.error === 'stale_revision') {
@@ -16188,7 +16206,7 @@ async function saveSqliteChatMutation(operation, fields, defaultErrorMessage = t
         }));
         if (outcome === 'saved_requires_sync') return CHAT_SAVE_RESULT.SAVED;
         if (outcome !== 'saved' && outcome !== 'failed') {
-            protectMutation(operation, fields);
+            protectMutation(operation, fields.message?.mes);
             return CHAT_SAVE_RESULT.FAILED;
         }
     } catch (error) {
@@ -17295,10 +17313,14 @@ export async function stageRecoveryChatDestination(ownerContext, fileName) {
             method: 'POST', headers: getRequestHeaders(), cache: 'no-cache',
             body: JSON.stringify({
                 ...(owner.isGroup ? { id: fileName, with_metadata: true } : { avatar_url: owner.avatarUrl, file_name: fileName }),
-                chunked: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount(),
+                chunked: true, for_editing: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount(),
             }),
         });
-        if (!response.ok || key !== getActiveChatRevisionKey()) return null;
+        if (!response.ok) {
+            await checkChatMigrationResponse(response);
+            return null;
+        }
+        if (key !== getActiveChatRevisionKey()) return null;
         const payload = await response.json();
         const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
         const revision = header?.chat_revision ?? payload.chat_revision;
@@ -19738,14 +19760,10 @@ export async function updateSwipeCounter(mesId, { message = undefined, messageEl
         return;
     }
 
-    if (ensureSwipes(message)) {
-        syncMesToSwipe(mesId);
-    }
-
-    const counterSwipeId = Number.isInteger(displaySwipeId) ? displaySwipeId : message?.swipe_id;
+    const counterSwipeId = Number.isInteger(displaySwipeId) ? displaySwipeId : (message?.swipe_id ?? 0);
     const counterSwipeCount = Number.isInteger(displaySwipeId)
-        ? Math.max(message?.swipes?.length ?? 0, displaySwipeId + 1)
-        : message?.swipes?.length;
+        ? Math.max(message?.swipes?.length ?? 1, displaySwipeId + 1)
+        : (message?.swipes?.length || 1);
     const swipeCounterText = formatSwipeCounter((counterSwipeId + 1), counterSwipeCount);
     const swipeCounter = messageElement.find('.swipes-counter');
     const swipePickerButton = messageElement.find('.mes_swipe_picker');
@@ -19781,10 +19799,6 @@ export function isSwipingAllowed() {
  */
 export function isMessageSwipeable(messageId, message = undefined) {
     message ??= chat[messageId];
-
-    if (ensureSwipes(message)) {
-        syncMesToSwipe(messageId);
-    }
 
     return Boolean(
         ((messageId > (this_edit_mes_id ?? -1)) && (swipeState !== SWIPE_STATE.EDITING)) &&
@@ -21072,7 +21086,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
     }
 
     const currentSwipeId = Number(message?.swipe_id ?? 0);
-    const existingSwipeCount = Array.isArray(message?.swipes) ? message.swipes.length : 0;
+    const existingSwipeCount = Array.isArray(message?.swipes) ? message.swipes.length : 1;
     let requestedSwipeId = Number(forceSwipeId ?? (direction === SWIPE_DIRECTION.LEFT ? currentSwipeId - 1 : currentSwipeId + 1));
     if (direction === SWIPE_DIRECTION.LEFT && requestedSwipeId < 0) {
         requestedSwipeId = Math.max(0, existingSwipeCount - 1);

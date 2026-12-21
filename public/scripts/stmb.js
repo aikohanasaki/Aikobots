@@ -15,6 +15,7 @@ import {
     getActiveChatIdentity,
     getFirstDisplayedMessageId,
     hasActiveMessageEditSession,
+    isChatSynchronized,
     jumpToMessageWindow,
     name1,
     name2,
@@ -2258,6 +2259,7 @@ async function finishStmbSavedProgress(sceneContext, operationId, savedResult = 
 
 /** Shows durable pending work without reading entry content into the recovery UI. */
 export async function reviewStmbOperations({ auto = false } = {}) {
+    if (auto && !isChatSynchronized()) return;
     const origin = buildStmbSceneContext();
     if (!origin.chatRef) return;
     if (hasActiveStmbTasks() || hasActiveStmbJobs(getStmbChatKey(origin))) {

@@ -1850,8 +1850,7 @@ function resolveLegacyGroupChatMetadata(user, chatId) {
 }
 
 async function getGroupChatPayload(filePath) {
-    const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
-    if (fs.existsSync(sqlitePath) || fs.existsSync(filePath)) {
+    if (hasPrimaryChatStorageFile(filePath)) {
         const records = await getLogicalChatData(filePath);
         if (!records.length) {
             return { header: null, messages: [], hasHeader: false };
@@ -1873,6 +1872,12 @@ async function getGroupChatPayload(filePath) {
     }
 
     return { header: null, messages: [], hasHeader: false };
+}
+
+/** A JSONL-only history must be explicitly migrated before ordinary editing. */
+function requiresChatMigration(filePath) {
+    const { sqlitePath, jsonlPath } = getChatStorageCompanionPaths(filePath);
+    return !fs.existsSync(sqlitePath) && fs.existsSync(jsonlPath);
 }
 
 async function writeGroupChat(filePath, messages, chatMetadata = {}, existingHeader = null, { activityTimestamp = null } = {}) {
@@ -2099,13 +2104,17 @@ export async function updateGroupChatMessageRow({ filePath, requestBody, saveSes
     }
 }
 
-async function ensureGroupChatHeader(user, chatId, filePath) {
+async function ensureGroupChatHeader(user, chatId, filePath, { preserveLegacyJsonl = false } = {}) {
     const payload = await getGroupChatPayload(filePath);
     if (payload.hasHeader || payload.messages.length === 0) {
         return payload;
     }
 
     const chatMetadata = resolveLegacyGroupChatMetadata(user, chatId);
+    // Reading an unmigrated group history for export or recovery must not create a database.
+    if (preserveLegacyJsonl && requiresChatMigration(filePath)) {
+        return { header: buildGroupChatHeader(chatMetadata), messages: payload.messages, hasHeader: true };
+    }
     const writeResult = await writeGroupChat(filePath, payload.messages, chatMetadata);
     return {
         header: buildGroupChatHeader(chatMetadata),
@@ -2148,7 +2157,11 @@ async function buildChunkedGroupChatPayload(user, chatId, filePath, {
         }
     }
 
-    const payload = await ensureGroupChatHeader(user, chatId, filePath);
+    const payload = await ensureGroupChatHeader(user, chatId, filePath, { preserveLegacyJsonl: true });
+    if (payload.writeResult) {
+        const chunk = await buildChunkedChatPayload(filePath, { rangeStart, count, hydrateFull, displayCount });
+        return { ...chunk, chat_metadata: _.cloneDeep(chunk.header?.chat_metadata || {}), chat_revision: getChatRevision(chunk.header) };
+    }
     const chatData = payload.header ? [payload.header, ...payload.messages] : [];
     const chunk = buildChunkedChatPayloadFromLogicalChatData(chatData, {
         rangeStart,
@@ -5463,6 +5476,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
         }
 
         return await withChatSaveLock(filePath, async () => {
+            if (requiresChatMigration(filePath)) return response.status(409).send({ error: 'chat_migration_required' });
             if (checkIntegrity && !request.body.force) {
                 const integritySlug = chatData?.[0]?.chat_metadata?.integrity;
                 const isIntact = await checkChatIntegrity(filePath, integritySlug);
@@ -5667,6 +5681,9 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
                 console.error('Failed to update user last activity for direct chat read:', error);
             }
             return await withChatSaveLock(filePath, async () => {
+                if (request.body.for_editing === true && requiresChatMigration(filePath)) {
+                    return response.status(409).send({ error: 'chat_migration_required' });
+                }
                 return response.send(await buildChunkedChatPayload(filePath, {
                     rangeStart,
                     count,
@@ -6636,8 +6653,11 @@ router.post('/group/get', async (request, response) => {
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         const withMetadata = request.body.with_metadata === true;
 
-        if (fs.existsSync(pathToFile) || fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+        if (hasPrimaryChatStorageFile(pathToFile)) {
             return await withChatSaveLock(pathToFile, async () => {
+                if (request.body.for_editing === true && requiresChatMigration(pathToFile)) {
+                    return response.status(409).send({ error: 'chat_migration_required' });
+                }
                 if (request.body.chunked) {
                     const requestedStart = request.body.range_start === undefined ? null : Number(request.body.range_start);
                     const requestedCount = request.body.count === undefined ? null : Number(request.body.count);
@@ -6678,7 +6698,7 @@ router.post('/group/get', async (request, response) => {
                     });
                 }
 
-                const payload = await ensureGroupChatHeader(request.user, id, pathToFile);
+                const payload = await ensureGroupChatHeader(request.user, id, pathToFile, { preserveLegacyJsonl: true });
                 const jsonData = payload.messages;
                 const chatMetadata = _.cloneDeep(payload.header?.chat_metadata || {});
                 try {
@@ -7381,6 +7401,7 @@ router.post('/group/save', async (request, response) => {
 
         return await withChatSaveLock(pathToFile, async () => {
             const chat_data = request.body.chat;
+            if (requiresChatMigration(pathToFile)) return response.status(409).send({ error: 'chat_migration_required' });
             const groupSqliteExists = fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'));
             const existingPayload = groupSqliteExists
                 ? null

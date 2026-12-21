@@ -36,7 +36,7 @@ import {
     characters,
     default_avatar,
     addOneMessage,
-    clearChat,
+    checkChatMigrationResponse,
     discardTemporaryCharacterChat,
     Generate,
     select_rm_info,
@@ -47,7 +47,6 @@ import {
     is_send_press,
     name1,
     name2,
-    resetChatState,
     setSendButtonState,
     getCharacters,
     system_message_types,
@@ -437,7 +436,7 @@ async function loadGroupChat(chatId, { withMetadata = false, chunked = false } =
         body: JSON.stringify({
             id: chatId,
             ...(withMetadata ? { with_metadata: true } : {}),
-            ...(chunked ? { chunked: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount() } : {}),
+            ...(chunked ? { chunked: true, for_editing: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount() } : {}),
         }),
     });
 
@@ -467,6 +466,7 @@ async function loadGroupChat(chatId, { withMetadata = false, chunked = false } =
     }
 
     if (withMetadata) {
+        await checkChatMigrationResponse(response);
         throw new Error(`Failed to load group chat "${chatId}". Status: ${response.status}`);
     }
 
@@ -1750,6 +1750,9 @@ function activateNaturalOrder(members, input, lastMessage, allowSelfResponses, i
 
 async function deleteGroup(id) {
     const group = groups.find((x) => x.id === id);
+    if (!group || is_send_press || is_group_generating || blockMessageEditNavigation()) return;
+    if (String(selected_group) === String(id) && !await closeCurrentChat({ allowRecoveryDiscard: false })) return;
+    if (!groups.includes(group) || !isChatSynchronized()) return;
 
     const response = await fetch('/api/groups/delete', {
         method: 'POST',
@@ -1758,22 +1761,16 @@ async function deleteGroup(id) {
     });
 
     if (response.ok) {
-        if (group && Array.isArray(group.chats)) {
+        if (Array.isArray(group.chats)) {
             for (const chatId of group.chats) {
                 removeChatWorkspaceTabByIdentity({ ownerType: 'group', ownerId: id, chatId });
                 await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatId);
             }
         }
-        await clearChat({ flushPendingSave: false });
-        selected_group = null;
         delete tag_map[id];
-        resetChatState();
-        await printMessages();
         await getCharacters();
 
         select_rm_info('group_delete', id);
-
-        $('#rm_button_selected_ch').children('h2').text('');
     }
 }
 
@@ -2104,9 +2101,10 @@ async function onDeleteGroupClick() {
         return;
     }
 
+    const id = openGroupId;
     const confirm = await Popup.show.confirm(t`Delete the group?`, '<p>' + t`This will also delete all your chats with that group. If you want to delete a single conversation, select a "View past chats" option in the lower left menu.` + '</p>');
-    if (confirm) {
-        deleteGroup(openGroupId);
+    if (confirm && openGroupId === id) {
+        await deleteGroup(id);
     }
 }
 

@@ -1,6 +1,6 @@
 import { DOMPurify, Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, CLIENT_VERSION, CHAT_SAVE_RESULT } from '../script.js';
+import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, CLIENT_VERSION, CHAT_SAVE_RESULT, isChatSynchronized } from '../script.js';
 import { getBuiltinExtensionManifests, getBuiltinExtensions, loadBuiltinExtension, loadBuiltinExtensionResources } from './builtin-extension-registry.js';
 import { showLoader } from './loader.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
@@ -119,6 +119,7 @@ function runPendingMetadataSave() {
 /** Flushes deferred and already running metadata writes before a chat boundary. */
 export async function flushDebouncedMetadataSave() {
     while (pendingMetadataSave || metadataSaveInFlight) {
+        if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
         const result = await runPendingMetadataSave();
         if (result !== CHAT_SAVE_RESULT.SAVED) return result;
     }
@@ -156,7 +157,9 @@ export function saveMetadataDebounced() {
         console.debug('Saved metadata...');
         return result;
     };
-    saveMetadataTimeout = setTimeout(() => { void flushDebouncedMetadataSave(); }, debounce_timeout.relaxed);
+    saveMetadataTimeout = setTimeout(() => {
+        if (isChatSynchronized()) void flushDebouncedMetadataSave();
+    }, debounce_timeout.relaxed);
 }
 
 /**
