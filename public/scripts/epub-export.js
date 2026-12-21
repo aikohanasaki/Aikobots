@@ -211,9 +211,13 @@ function copyBody(parent, source) {
 }
 
 /** Generate a self-contained EPUB from an already authorized chat snapshot. */
-export async function generateEpub({ messages, settings, title, author, language, cover, boundaries = [], format, avatar, speaker = message => message.name || '', chapterLabel, prologue = 'Prologue', progress = () => {} }) {
+export async function generateEpub({ messages, settings, title, author, language, cover, boundaries = [], format, avatar, speaker = message => message.name || '', chapterLabel, prologue = 'Prologue', onStage = () => {}, progress = () => {} }) {
+    onStage('css');
+    const stylesheet = validateEpubCss(settings.css);
+    onStage('library');
     if (!window.JSZip) await import(/* webpackIgnore: true */ '../lib/jszip.min.js');
     const zip = new window.JSZip();
+    onStage('format');
     zip.file('mimetype', 'application/epub+zip', { compression:'STORE' });
     const manifest = [];
     const spine = [];
@@ -250,7 +254,7 @@ export async function generateEpub({ messages, settings, title, author, language
         cache.set(src, resource);
         return resource;
     }
-    add('styles.css', 'body{line-height:1.5} img{max-width:100%;height:auto} .message{margin:1em 0} .message-metadata{margin-bottom:.5em} .message-avatar{width:3em;vertical-align:middle} .message-border{border:1px solid;padding:.6em} .epub-cover{text-align:center} pre{white-space:pre-wrap} table{max-width:100%}\n' + validateEpubCss(settings.css), 'text/css');
+    add('styles.css', 'body{line-height:1.5} img{max-width:100%;height:auto} .message{margin:1em 0} .message-metadata{margin-bottom:.5em} .message-avatar{width:3em;vertical-align:middle} .message-border{border:1px solid;padding:.6em} .epub-cover{text-align:center} pre{white-space:pre-wrap} table{max-width:100%}\n' + stylesheet, 'text/css');
     if (cover) {
         add('images/cover.png', await cover.arrayBuffer(), 'image/png', 'cover-image');
         const p = page(title, language, 'styles.css');
@@ -340,6 +344,7 @@ export async function generateEpub({ messages, settings, title, author, language
         if (!ordinal) element(element(list,'li'),'a',title,{ href:'title.xhtml' });
         flush();
     } finally { frame.remove(); }
+    onStage('package');
     add('nav.xhtml',serialize(nav.doc),'application/xhtml+xml','nav');
     const packageDoc = xmlDocument(OPF,'package');
     const root = packageDoc.documentElement;

@@ -128,6 +128,64 @@ test('EPUB serializes chapters, Unicode, nesting, visibility and metadata', asyn
     } finally { await browser.close(); }
 });
 
+test('EPUB retries an interrupted chat read once and reports failed steps without exception details', async () => {
+    const browser = await chromium.launch({ executablePath: resolveSystemChromiumPath() || undefined });
+    try {
+        const page = await browser.newPage();
+        await page.route('http://epub.test/', route => route.fulfill({contentType:'text/html',body:'<body></body>'}));
+        await page.goto('http://epub.test/');
+        let reads = 0;
+        await page.route('http://epub.test/api/chats/get', route => {
+            reads++;
+            if (reads <= 3) return route.abort('connectionreset');
+            if (reads === 4) return route.fulfill({json:[{chat_metadata:{world_info:'Synthetic'}},{mes:'Test'}]});
+            return route.fulfill({status:403});
+        });
+        for (const path of ['public/lib/jquery-3.5.1.min.js','node_modules/@adobe/css-tools/dist/umd/adobe-css-tools.js','public/lib/jszip.min.js']) await page.addScriptTag({path});
+        const source = await fs.readFile(new URL('../public/scripts/epub-export.js',import.meta.url),'utf8');
+        const app = await fs.readFile(new URL('../public/script.js',import.meta.url),'utf8');
+        const start = app.indexOf('async function exportManageChatsEpub(');
+        await page.addScriptTag({content:app.slice(app.indexOf('async function fetchManageChatsHtmlExportMessages('),app.indexOf('async function buildManageChatsHtmlExport('))});
+        await page.addScriptTag({content:'const css = cssTools;\n'+source.replace(/^import .*;\r?\n/m,'').replace(/^export /gm,'')});
+        await page.addScriptTag({content:app.slice(start,app.indexOf('async function exportManageChatsChatAsHtml(',start))});
+        const errors = await page.evaluate(async () => {
+            const errors = [];
+            const fail = () => { throw new TypeError('Failed to fetch synthetic detail'); };
+            const empty = () => '';
+            Object.assign(window, {
+                t: strings => strings[0], name1:'User', user_avatar:'', getUserAvatar:empty,
+                getManageChatsOwnerDetails:() => ({ownerContext:{}}), getManageChatsHtmlDirectCharacterAvatar:empty,
+                getRequestHeaders:() => ({}), delay:async () => {},
+                getManageChatsHtmlFallbackAvatar:empty, epubCover:empty, getCurrentLocale:() => 'en',
+                power_user:{epub:{strategy:'memory'}}, getSecureWorldNames:() => [],
+                POPUP_TYPE:{CONFIRM:1}, POPUP_RESULT:{AFFIRMATIVE:1,CUSTOM1:2},
+                Popup:class { dlg = document.createElement('dialog'); show() { return 1; } },
+                toastr:{info:() => null,error:message => errors.push(message)}, showLoader:empty,
+                formatManageChatsHtmlText:fail,
+            });
+            const run = () => exportManageChatsEpub({},'test.sqlite');
+            try { await run(); } catch (error) { errors.push(error.message); }
+            window.epubBoundaries = fail;
+            await run();
+            try { await run(); } catch (error) { errors.push(error.message); }
+            window.fetchManageChatsHtmlExportMessages = () => [{chat_metadata:{world_info:'Synthetic'}},{mes:'Test'}];
+            window.epubBoundaries = () => [{index:0,title:'Test'}];
+            await run();
+            window.JSZip = class { constructor() { fail(); } };
+            await run();
+            return errors;
+        });
+        assert.equal(reads,5);
+        assert.deepEqual(errors, [
+            'Could not load the chat for ePub export. Check your connection and try again.',
+            'Could not create ePub chapters from the attached Memory Book. Try splitting by message count.',
+            'Could not load the chat for ePub export. Check your connection and try again.',
+            'Could not format the chat as ePub chapters.',
+            'Could not load the ZIP library for ePub export. Reload the page and try again.',
+        ]);
+    } finally { await browser.close(); }
+});
+
 test('EPUB popup buttons retain readable labels at desktop and phone widths', async () => {
     const browser = await chromium.launch({ executablePath: resolveSystemChromiumPath() || undefined });
     try {

@@ -18092,9 +18092,21 @@ async function epubBoundaries(strategy, metadata, messages, filename) {
 /** Open the per-export draft and generate an EPUB from the selected chat. */
 async function exportManageChatsEpub(rowContext, filename) {
     $('#epub-return-export').remove();
-    const payload = await fetchManageChatsHtmlExportMessages(rowContext, filename, true);
+    let payload;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            payload = await fetchManageChatsHtmlExportMessages(rowContext, filename, true);
+            if (!Array.isArray(payload) && !Array.isArray(payload?.messages)) throw new Error();
+            break;
+        } catch (error) {
+            // Fetch rejects interrupted transfers with TypeError. Retry only the read, never the save.
+            if (attempt || !(error instanceof TypeError)) {
+                throw new Error(t`Could not load the chat for ePub export. Check your connection and try again.`);
+            }
+            await delay(250);
+        }
+    }
     const records = Array.isArray(payload) ? payload : payload.messages;
-    if (!Array.isArray(records)) throw new Error(t`Could not export ePub.`);
     const metadata = payload.chat_metadata || records[0]?.chat_metadata || {};
     const messages = Array.isArray(payload) ? records.slice(1) : records;
     const owner = getManageChatsOwnerDetails(rowContext?.ownerContext);
@@ -18207,20 +18219,35 @@ async function exportManageChatsEpub(rowContext, filename) {
         if (result !== POPUP_RESULT.AFFIRMATIVE) return;
         let loader;
         let notice;
+        let stage = 'settings';
         try {
             const config = { ...settings(),strategy:String(strategy.val() || settings().strategy) };
             if (!title || !Number.isSafeInteger(config.messages) || config.messages < 1 || !Number.isSafeInteger(config.words) || config.words < 1) throw new Error();
             const language = Intl.getCanonicalLocales(config.language || getCurrentLocale())[0];
+            stage = config.strategy;
             const boundaries = await epubBoundaries(config.strategy,metadata,messages,baseName);
+            stage = 'format';
             loader = showLoader();
             notice = toastr.info(t`Generating ePub…`,'',{ timeOut:0,extendedTimeOut:0 });
-            const blob = await generateEpub({ messages,settings:config,title,author,language,cover,boundaries,format:formatManageChatsHtmlText,avatar:m => getManageChatsHtmlMessageAvatarUrl(rowContext,m,getManageChatsHtmlFallbackAvatar(rowContext)),speaker:m => m.name || (m.is_user ? name1 : getManageChatsHtmlOwnerLabel(rowContext)),chapterLabel:n => t`Chapter ${n}`,prologue:t`Prologue`,progress:(done,total) => {
+            const blob = await generateEpub({ messages,settings:config,title,author,language,cover,boundaries,format:formatManageChatsHtmlText,avatar:m => getManageChatsHtmlMessageAvatarUrl(rowContext,m,getManageChatsHtmlFallbackAvatar(rowContext)),speaker:m => m.name || (m.is_user ? name1 : getManageChatsHtmlOwnerLabel(rowContext)),chapterLabel:n => t`Chapter ${n}`,prologue:t`Prologue`,onStage: next => { stage = next; },progress:(done,total) => {
                 notice?.find('.toast-message').text(t`Generating ePub…` + ' ' + Math.round(100 * done / Math.max(1,total)) + '%');
             } });
+            stage = 'download';
             download(blob, title.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_') + '.epub','application/epub+zip');
             toastr.success(t`Chat saved to ePub`);
-        } catch { toastr.error(t`Could not export ePub.`); }
-        finally {
+        } catch {
+            const errors = {
+                settings: t`Check the language and chapter sizes in ePub settings.`,
+                memory: t`Could not create ePub chapters from the attached Memory Book. Try splitting by message count.`,
+                bookmarks: t`Could not create ePub chapters from bookmarks. Try splitting by message count.`,
+                library: t`Could not load the ZIP library for ePub export. Reload the page and try again.`,
+                css: t`Invalid ePub CSS.`,
+                format: t`Could not format the chat as ePub chapters.`,
+                package: t`Could not package the ePub file. Try exporting without avatars or a cover.`,
+                download: t`Could not start the ePub download. Check your browser’s download settings.`,
+            };
+            toastr.error(errors[stage] || t`Could not export ePub.`);
+        } finally {
             if (notice) toastr.clear(notice);
             if (loader) await hideLoader(loader);
         }
