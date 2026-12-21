@@ -1,5 +1,9 @@
 # Native SQLite Chat Architecture
 
+### EPUB Memory Book corrections
+
+Ranges are zero-based and inclusive. After explicit confirmation, the server takes the lorebook management transaction and then the selected chat's save lock. It verifies the ordinary book snapshot, attachment, chat revision and ordered SQLite message UUIDs before saving all corrections together. The book stores both logical positions and UUIDs. Missing or ambiguous anchors, stale snapshots and remaining overlaps block the save. The chat is unchanged.
+
 Google AI Studio retries run inside the generation's existing owner and slot. Streaming jobs record retry counters in their existing event sequence. For non-streaming jobs the generation-job migration adds a nullable `google_retry_json` column. The owner atomically updates the attempt and limit on the running job, and authenticated result polling on any worker can read them. Older jobs have no retry progress. Reconnecting reads the same job and never issues a provider request.
 
 STMB connection snapshots contain preset cache mode/lifetime in `providerOptions` and connection-owned Google service tier/API mode in `requestOverrides`. Older queued snapshots retain their captured Google options in `providerOptions`; absent options resolve to caching off, a five-minute lifetime, no explicit Gemini tier, and `latest` Google mode. The profile's `skipCaching` defaults to true when absent, including in older queued jobs; an explicit false preserves the selected connection's cache mode. No database migration or job rewrite is needed.

@@ -6,6 +6,16 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { resolveSystemChromiumPath } from '../scripts/browser-path.mjs';
+import { conflictingEpubRanges, epubMemoryRanges } from '../public/scripts/epub-memory.js';
+
+test('EPUB checks inclusive overlaps, nested ranges, duplicate starts and unresolved anchors', () => {
+    const entries = [[0, 8], [1, 2], [3, 5], [8, 9], [10, 11], [12, 13], [12, 13]].map(([STMB_start, STMB_end], i) =>
+        ({ stmemorybooks:true, STMB_memoryNumber:i + 1, STMB_start, STMB_end }));
+    entries.push({ ...entries[4], STMB_memoryNumber:8, STMB_startUuid:'missing', STMB_endUuid:'missing' });
+    const ranges = epubMemoryRanges(entries, [], 'test');
+    const conflicts = conflictingEpubRanges(ranges, 14);
+    assert.deepEqual([...conflicts].map(range => range.number).sort(), [1, 2, 3, 4, 6, 7, 8]);
+});
 
 test('EPUB serializes chapters, Unicode, nesting, visibility and metadata', async () => {
     const browser = await chromium.launch({ executablePath: resolveSystemChromiumPath() || undefined });

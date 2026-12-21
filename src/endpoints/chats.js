@@ -3973,6 +3973,7 @@ function createSparseLogicalMessages(totalMessages, rangeStart, rangeMessages) {
  * @param {string|null} [options.rangeStartUuid] Stable identity of the first message to load.
  * @param {string|null} [options.rangeEndUuid] Stable identity of the last message to load.
  * @param {boolean} [options.includeMessages] Whether to populate the requested range in a sparse message array.
+ * @param {boolean} [options.includeMessageUuids] Read ordered message identities without loading message bodies.
  * @returns {Promise<object>} SQLite-backed logical chat state.
  */
 export async function resolveSqliteLogicalChatReference(directories, chatRef, options = {}) {
@@ -4047,6 +4048,9 @@ export async function resolveSqliteLogicalChatReference(directories, chatRef, op
                 sqlitePath,
                 header: stripChatStorage(header),
                 messages: shouldLoadRange ? createSparseLogicalMessages(totalMessages, rangeStart, rangeMessages) : [],
+                ...(options.includeMessageUuids && {
+                    messageUuids: db.exec('SELECT message_uuid FROM messages WHERE order_index > 0 ORDER BY order_index')[0]?.values.flat() ?? [],
+                }),
                 totalMessages,
                 lastAvailableMessageId,
                 missingRanges,

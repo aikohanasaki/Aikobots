@@ -47,9 +47,19 @@ export async function testManageChatsSorting(page) {
         const firstUuid = '73466f19-9c3b-4c16-b855-50ea72ac5658';
         const secondUuid = 'e47da640-d075-434b-988d-c1ed5d0e1450';
         await page.evaluate(async ({memoryName,firstUuid,secondUuid}) => {
-            const headers=globalThis.SillyTavern.getContext().getRequestHeaders();
+            const ctx = globalThis.SillyTavern.getContext();
+            const headers = ctx.getRequestHeaders();
+            const avatar_url = ctx.characters[ctx.characterId].avatar;
+            const chat = [{chat_metadata:{world_info:memoryName}},
+                {name:'Synthetic speaker',mes:'First message.',aikobots_message_uuid:firstUuid},
+                {name:'Reader',is_user:true,mes:'Second message.',aikobots_message_uuid:secondUuid}];
+            const saved = await fetch('/api/chats/save', {method:'POST', headers, body:JSON.stringify({
+                avatar_url, file_name:'beta', chat, full_chat:true, saved_message_count:2, base_revision:0,
+                operation_id:crypto.randomUUID(), save_session_id:crypto.randomUUID(),
+            })});
+            if (!saved.ok) throw new Error('Could not create synthetic EPUB chat');
             const entries={
-                0:{uid:0,stmemorybooks:true,comment:'[001] - Beginning',content:'SYNTHETIC_PRIVATE_MEMORY_BODY',STMB_startUuid:firstUuid,STMB_endUuid:firstUuid},
+                0:{uid:0,stmemorybooks:true,comment:'[001] - Beginning',content:'SYNTHETIC_PRIVATE_MEMORY_BODY',STMB_startUuid:firstUuid,STMB_endUuid:secondUuid},
                 1:{uid:1,stmemorybooks:true,comment:'[002] - Ending',content:'SYNTHETIC_PRIVATE_MEMORY_BODY',STMB_startUuid:secondUuid,STMB_endUuid:secondUuid},
             };
             const response=await fetch('/api/worldinfo/edit',{method:'POST',headers,body:JSON.stringify({name:memoryName,data:{entries}})});
@@ -57,15 +67,17 @@ export async function testManageChatsSorting(page) {
             const projected=await fetch('/api/worldinfo/get',{method:'POST',headers,body:JSON.stringify({name:memoryName,epub_chapters:true})});
             if (!projected.ok || (await projected.text()).includes('SYNTHETIC_PRIVATE_MEMORY_BODY')) throw new Error('Unexpected chapter projection');
         },{memoryName,firstUuid,secondUuid});
-        const epubChat = async route => {
-            const body = route.request().postDataJSON();
-            if (body.file_name !== 'beta.sqlite') return route.continue();
-            return route.fulfill({json:[{chat_metadata:{world_info:memoryName}},{name:'Synthetic speaker',mes:'First message.',aikobots_message_uuid:firstUuid},{name:'Reader',is_user:true,mes:'Second message.',aikobots_message_uuid:secondUuid}]});
-        };
-        await page.route('**/api/chats/get',epubChat);
-        try {
-            await page.locator('#select_chat_div [data-format="epub"]').first().click();
+        {
+            const exportButton = page.locator('#select_chat_div [data-format="epub"]').first();
             const popup=page.locator('.epub-export-dialog');
+            const issues = page.locator('dialog[open]').filter({hasText:'Review memory ranges'});
+            await exportButton.click();
+            await popup.locator('select').last().selectOption('memory');
+            await popup.locator('.popup-button-ok').click();
+            await issues.locator('input').nth(1).fill('0');
+            await issues.locator('.popup-button-cancel').click();
+            if (!await exportButton.isVisible()) await open();
+            await exportButton.click();
             await popup.waitFor();
             await popup.locator('input.text_pole').first().fill('Synthetic ePub');
             await popup.getByText('Customize ePub Settings',{exact:true}).click();
@@ -75,6 +87,16 @@ export async function testManageChatsSorting(page) {
             await popup.locator('select').last().selectOption('memory');
             const downloaded=page.waitForEvent('download');
             await popup.locator('.popup-button-ok').click();
+            await issues.waitFor();
+            assert.equal(await issues.locator('input').nth(1).inputValue(),'1');
+            assert.deepEqual(await issues.locator('legend').allTextContents(), ['Memory #1','Memory #2']);
+            assert.doesNotMatch(await issues.innerText(), /Beginning|Ending/);
+            await issues.locator('.popup-button-ok').click();
+            await issues.locator('input').nth(1).fill('0');
+            const saving = page.waitForResponse(response => response.url().endsWith('/api/worldinfo/epub-ranges'));
+            await issues.locator('.popup-button-ok').click();
+            const result = await saving;
+            assert.equal(result.status(), 204);
             const download=await downloaded;
             assert.equal(download.suggestedFilename(),'Synthetic ePub.epub');
             const bytes=Array.from(await fs.readFile(await download.path()));
@@ -84,8 +106,21 @@ export async function testManageChatsSorting(page) {
             },bytes);
             assert.match(nav,/\[001\] - Beginning/);
             assert.match(nav,/\[002\] - Ending/);
-        } finally {
-            await page.unroute('**/api/chats/get',epubChat);
+
+            await page.evaluate(async ({request, firstUuid, secondUuid}) => {
+                const headers = SillyTavern.getContext().getRequestHeaders();
+                const save = () => fetch('/api/worldinfo/epub-ranges',{method:'POST',headers,body:JSON.stringify(request)});
+                if ((await save()).status !== 409) throw new Error('Stale correction accepted');
+                const response = await fetch('/api/worldinfo/get',{method:'POST',headers,body:JSON.stringify({name:request.name,epub_chapters:true})});
+                const {data, metadata} = await response.json();
+                const entry = data.entries[0];
+                if (entry.STMB_start !== 0 || entry.STMB_end !== 0 || entry.STMB_startUuid !== firstUuid || entry.STMB_endUuid !== firstUuid) throw new Error('Incorrect saved anchors');
+                request.version = metadata.version;
+                request.changes[0].endUuid = secondUuid;
+                if ((await save()).status !== 409) throw new Error('Mismatched anchor accepted');
+                request.changes[0].end = 1;
+                if ((await save()).status !== 409) throw new Error('Overlapping range accepted');
+            }, {request:result.request().postDataJSON(), firstUuid, secondUuid});
         }
         await open();
         const searched = page.waitForResponse(response => response.url().endsWith('/api/chats/search') && response.request().postDataJSON().query === 'needle');

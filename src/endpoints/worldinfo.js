@@ -3,6 +3,11 @@ import path from 'node:path';
 
 import express from 'express';
 import sanitize from 'sanitize-filename';
+import { resolveSqliteLogicalChatReference, withChatReferenceLock } from './chats.js';
+import { validateStmbChatRef } from '../chat-paths.js';
+import { hashStmbRollbackState } from '../stmb-rollback.js';
+import { isValidAikobotsUuid } from '../../public/scripts/chat-identities.js';
+import { conflictingEpubRanges, epubMemoryRanges } from '../../public/scripts/epub-memory.js';
 import { createMacroState, evaluatePromptMacros } from '../prompting/macro-evaluator.js';
 import { getRegexedString, regex_placement } from '../prompting/regex-runtime.js';
 import { getHiddenLorebooksForCharacter } from '../hidden-lorebook-bindings.js';
@@ -751,6 +756,49 @@ router.post('/universe-directory', async (request, response) => {
     }
 });
 
+/** Keep projection positions stable only for the exact ordinary book snapshot being edited. */
+function epubMemories(data) {
+    return Object.values(data.entries || {}).filter(entry => entry.stmemorybooks === true && !Object.hasOwn(entry, 'STMB_sidePromptRegeneration'));
+}
+
+router.post('/epub-ranges', async (request, response) => {
+    const { name, chatRef, revision, version, changes } = request.body ?? {};
+    if (typeof name !== 'string' || !name || !Number.isSafeInteger(revision) || revision < 0
+        || typeof version !== 'string' || !Array.isArray(changes) || !changes.length
+        || !['character', 'group'].includes(chatRef?.type)) return response.sendStatus(400);
+    try {
+        const ref = validateStmbChatRef(chatRef);
+        const filename = ref.type === 'group' ? ref.chatId : ref.fileName.replace(/\.(jsonl|sqlite)$/i, '');
+        const dirs = request.user.directories;
+        const saved = await withLorebookManagementTransaction(transaction => withChatReferenceLock(dirs, chatRef, async () => {
+            const chat = await resolveSqliteLogicalChatReference(dirs, chatRef, { includeMessageUuids: true });
+            if (!chat.storageHealthy || chat.header?.chat_metadata?.world_info !== name
+                || (chat.header.chat_revision ?? 0) !== revision) return false;
+            const { data } = getLorebookForManagement(request.user, name, false, 'user', { rejectSecureShadow: true });
+            if (version !== hashStmbRollbackState(data)) return false;
+            const entries = epubMemories(data);
+            const uuids = chat.messageUuids;
+            const ranges = epubMemoryRanges(entries, uuids, filename);
+            const targets = new Map(ranges.map(range => [range.id, range]));
+            for (const { id, index, end, startUuid, endUuid } of changes) {
+                const range = targets.get(id);
+                if (!range || !Number.isInteger(index) || !Number.isInteger(end)
+                    || !isValidAikobotsUuid(startUuid) || !isValidAikobotsUuid(endUuid)
+                    || uuids[index] !== startUuid || uuids[end] !== endUuid) return false;
+                targets.delete(id);
+                Object.assign(entries[id], { STMB_start:index, STMB_end:end, STMB_startUuid:startUuid, STMB_endUuid:endUuid });
+            }
+            // Resolve the saved anchors again so duplicate UUIDs cannot pass as valid positions.
+            if (conflictingEpubRanges(epubMemoryRanges(entries, uuids, filename), uuids.length).size) return false;
+            await transaction.save(request.user, name, data, 'user');
+            return true;
+        }));
+        return response.sendStatus(saved ? 204 : 409);
+    } catch {
+        return response.sendStatus(409);
+    }
+});
+
 router.post('/get', async (request, response) => {
     if (!request.body?.name) {
         return response.sendStatus(400);
@@ -759,14 +807,15 @@ router.post('/get', async (request, response) => {
     const exportChapters = request.body.epub_chapters === true;
     try {
         if (exportChapters) {
-            const entries = await withLorebookManagementTransaction(() => {
+            const { entries, version } = await withLorebookManagementTransaction(() => {
                 const { data } = getLorebookForManagement(request.user, request.body.name, false, 'user', { rejectSecureShadow: true });
                 // Only ordinary memory chapter metadata is needed by the exporter.
                 const keys = ['stmemorybooks', 'stmbSummary', 'stmbSummaryTier', 'stmbArc', 'type', 'STMB_canonical', 'STMB_canonicalMemoryNumber', 'STMB_memoryNumber', 'STMB_chatId', 'STMB_start', 'STMB_end', 'STMB_startUuid', 'STMB_endUuid', 'comment', 'title', 'STMB_sidePromptRegeneration'];
-                return Object.values(data.entries || {}).filter(entry => entry.stmemorybooks === true && !Object.hasOwn(entry, 'STMB_sidePromptRegeneration'))
+                const entries = epubMemories(data)
                     .map(entry => Object.fromEntries(keys.filter(key => Object.hasOwn(entry, key)).map(key => [key, entry[key]])));
+                return { entries, version: hashStmbRollbackState(data) };
             });
-            return response.send({ data: { entries }, metadata: { storage: 'user' } });
+            return response.send({ data: { entries }, metadata: { storage: 'user', version } });
         }
         const { data, metadata } = await getLorebookForManagement(request.user, request.body.name, true, request.body.storage || null);
         return response.send({ data, metadata });

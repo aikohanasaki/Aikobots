@@ -25,6 +25,8 @@ import {
     wi_anchor_position,
     selected_world_info,
     getSecureWorldNames,
+    worldInfoCache,
+    reloadEditor,
     world_info_depth,
     world_info_min_activations,
     world_info_min_activations_depth_max,
@@ -227,8 +229,7 @@ import { initLogprobs, saveLogprobsForActiveMessage } from './scripts/logprobs.j
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
 import { EPUB_DEFAULTS, generateEpub, validateEpubCss, xmlText } from './scripts/epub-export.js';
-import { getRegenerationSequenceNumber } from './scripts/stmb-regeneration.js';
-import { getEntrySummaryTier } from './scripts/stmb-summary.js';
+import { conflictingEpubRanges, epubMemoryRanges } from './scripts/epub-memory.js';
 import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, getTokenizerModel, initTokenizers, saveTokenCache } from './scripts/tokenizers.js';
 import {
     user_avatar,
@@ -18051,8 +18052,70 @@ async function epubCover(sources, split = false) {
     return new Promise(resolve => canvas.toBlob(resolve,'image/png'));
 }
 
+/** Edit only problem ranges, checking the draft against the entire book before confirmation. */
+async function correctEpubRanges(ranges, conflicts, uuids, snapshot) {
+    const content = $('<div>').append($('<h3>').text(t`Review memory ranges`),
+        $('<p>').text(t`Correct overlapping or invalid memory ranges. Each message can belong to only one memory.`));
+    const rows = new Map();
+    function showIssues(issues) {
+        for (const range of issues) {
+            if (rows.has(range)) continue;
+            const row = $('<fieldset class="flex-container">').appendTo(content);
+            $('<legend>').text(t`Memory #${range.number}`).appendTo(row);
+            const inputs = ['index', 'end'].map(key => {
+                const label = $('<label class="flex1">').text(key === 'index' ? t`Start: Message #` : t`End: Message #`).appendTo(row);
+                const input = $('<input class="text_pole" type="number" required min="0" step="1">').attr('max', uuids.length - 1).appendTo(label);
+                if (Number.isInteger(range[key]) && range[key] >= 0) input.val(range[key]);
+                return input[0];
+            });
+            rows.set(range, { inputs, index:range.index, end:range.end });
+        }
+    }
+    showIssues(conflicts);
+    const popup = new Popup(content, POPUP_TYPE.CONFIRM, '', {
+        wide:true, okButton:t`Save ranges to the attached Memory Book and export ePub`,
+        onClosing(current) {
+            if (current.result !== POPUP_RESULT.AFFIRMATIVE) return true;
+            for (const [range, { inputs }] of rows) {
+                if (!inputs.every(input => input.reportValidity())) return false;
+                [range.index, range.end] = inputs.map(input => input.valueAsNumber);
+            }
+            const issues = conflictingEpubRanges(ranges, uuids.length);
+            if (!issues.size) return true;
+            showIssues(issues);
+            const numbers = [...issues].map(range => range.number).join(', ');
+            toastr.warning(t`Review memory ranges` + ' (' + numbers + ')');
+            rows.get(issues.values().next().value).inputs[0].focus();
+            return false;
+        },
+    });
+    if (await popup.show() !== POPUP_RESULT.AFFIRMATIVE) return false;
+    const changes = [];
+    for (const [{ id, index, end }, original] of rows) {
+        if (index === original.index && end === original.end) continue;
+        const startUuid = uuids[index], endUuid = uuids[end];
+        if (!isValidAikobotsUuid(startUuid) || !isValidAikobotsUuid(endUuid)) {
+            toastr.error(t`Open this chat to finish migration before correcting memory ranges.`);
+            return false;
+        }
+        changes.push({ id, index, end, startUuid, endUuid });
+    }
+    try {
+        const response = await fetch('/api/worldinfo/epub-ranges', {
+            method:'POST', headers:getRequestHeaders(), body:JSON.stringify({ ...snapshot, changes }),
+        });
+        if (response.status !== 204) throw new Error();
+    } catch {
+        toastr.error(t`The save could not be confirmed. Reload and review the Memory Book before trying again.`);
+        return false;
+    }
+    worldInfoCache.delete(snapshot.name);
+    reloadEditor(snapshot.name);
+    return true;
+}
+
 /** Resolve chapter boundaries using original logical message positions. */
-async function epubBoundaries(strategy, metadata, messages, filename) {
+async function epubBoundaries(strategy, metadata, messages, filename, chatRef, revision) {
     let entries;
     if (strategy === 'bookmarks') {
         entries = (metadata.bookmarks || []).map(b => ({ index:Number(b.messageNum),title:String(b.title ?? '') }));
@@ -18063,18 +18126,17 @@ async function epubBoundaries(strategy, metadata, messages, filename) {
         if (!response.ok) throw new Error('Unavailable memory book');
         const result = await response.json();
         if (result.metadata?.storage !== 'user' || result.metadata?.shadowingSecure) throw new Error('Unavailable memory book');
-        const indices = new Map();
-        messages.forEach((m,i) => {
-            const uuid = m.aikobots_message_uuid;
-            if (uuid) indices.set(uuid,indices.has(uuid) ? -1 : i);
-        });
-        entries = Object.values(result.data?.entries || {}).filter(e => e.stmemorybooks === true && getEntrySummaryTier(e) === 0 && getRegenerationSequenceNumber(e) !== null && e.STMB_canonical !== false && (!e.STMB_chatId || String(e.STMB_chatId) === filename)).map(e => {
-            const hasUuid = e.STMB_startUuid || e.STMB_endUuid;
-            const start = hasUuid ? indices.get(e.STMB_startUuid) : e.STMB_start;
-            const end = hasUuid ? indices.get(e.STMB_endUuid) : e.STMB_end;
-            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end >= messages.length) throw new Error('Invalid memory boundary');
-            return { index:start,title:e.comment || e.title || '' };
-        });
+        const uuids = messages.map(message => message[AIKOBOTS_MESSAGE_UUID_KEY]);
+        entries = epubMemoryRanges(result.data.entries, uuids, filename);
+        const conflicts = conflictingEpubRanges(entries, messages.length);
+        if (conflicts.size && !await correctEpubRanges(entries, conflicts, uuids, {
+            name, chatRef, revision, version:result.metadata.version,
+        })) return null;
+        if (!entries.length) {
+            toastr.error(t`No numbered base memories were found for this chat. Choose another chapter option.`);
+            return null;
+        }
+        return entries.sort((a,b) => a.index - b.index);
     } else return [];
     if (!entries.length || entries.some(e => !Number.isInteger(e.index) || e.index < 0 || e.index >= messages.length)) throw new Error('Unavailable chapter boundaries');
     entries.sort((a,b) => a.index - b.index);
@@ -18082,7 +18144,6 @@ async function epubBoundaries(strategy, metadata, messages, filename) {
     for (const entry of entries) {
         const previous = result.at(-1);
         if (previous?.index === entry.index) {
-            if (strategy === 'memory') throw new Error('Conflicting memory boundaries');
             if (previous.title !== entry.title) (previous.aliases ??= []).push(entry.title);
         } else result.push(entry);
     }
@@ -18225,7 +18286,13 @@ async function exportManageChatsEpub(rowContext, filename) {
             if (!title || !Number.isSafeInteger(config.messages) || config.messages < 1 || !Number.isSafeInteger(config.words) || config.words < 1) throw new Error();
             const language = Intl.getCanonicalLocales(config.language || getCurrentLocale())[0];
             stage = config.strategy;
-            const boundaries = await epubBoundaries(config.strategy,metadata,messages,baseName);
+            const chatRef = owner.isGroup ? { type:'group', chatId:filename } : {
+                type:'character', fileName:filename,
+                avatarUrl:rowContext?.rowType === 'orphan-character' ? makeOrphanAvatarUrl(rowContext.orphanKey) : owner.avatarUrl,
+            };
+            const revision = (Array.isArray(payload) ? records[0] : payload)?.chat_revision ?? 0;
+            const boundaries = await epubBoundaries(config.strategy,metadata,messages,baseName,chatRef,revision);
+            if (boundaries === null) return;
             stage = 'format';
             loader = showLoader();
             notice = toastr.info(t`Generating ePub…`,'',{ timeOut:0,extendedTimeOut:0 });
