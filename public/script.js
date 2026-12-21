@@ -3023,7 +3023,8 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
     if (is_send_press) {
         const generationId = await waitForGenerationReadiness({
             isActive: () => is_send_press,
-            getGenerationId: () => foregroundGenerationId || streamingProcessor?.generator?.generationId || '',
+            // Impersonation streams into the composer and has no chat recovery route.
+            getGenerationId: () => streamingProcessor?.type === 'impersonate' ? '' : foregroundGenerationId || streamingProcessor?.generator?.generationId || '',
             signal: foregroundGenerationReadiness,
             timeout: deadline - Date.now(),
         });
@@ -3034,15 +3035,19 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
         }
 
         if (generationId) {
+            // Parking skips the normal save flush. Leave unrelated pending changes intact.
+            if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
+                || pendingSqliteAutoEditMessage || messageEditSaveInFlight) {
+                toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
+                return { ok: false, parked: false };
+            }
+            const controller = streamingProcessor?.abortController ?? abortController;
+            if (!controller || controller.signal.aborted) return { ok: false, parked: false };
             const parkedError = new Error('Generation delivery parked.');
             parkedError.generationRecoveryAvailable = true;
             parkedError.generationParked = true;
             parkedError.discardEphemeralMessage = discardEphemeralMessage;
-            if (streamingProcessor) {
-                streamingProcessor.abortController.abort(parkedError);
-            } else {
-                abortController?.abort(parkedError);
-            }
+            controller.abort(parkedError);
             parked = true;
         }
     }
@@ -3416,7 +3421,7 @@ function rememberCurrentChatWorkspaceTab() {
 async function toggleChatWorkspaceTabs(show = undefined) {
     if (!isPatron()) {
         await callGenericPopup(
-            translate('Chat tabs and background generations require patron access.'),
+            translate('Chat tabs require patron access'),
             POPUP_TYPE.TEXT,
         );
         return;
@@ -4841,7 +4846,7 @@ export function resultCheckStatus() {
 /**
  * Switches the currently selected character to the one with the given ID. (character index, not the character key!)
  *
- * If the character ID doesn't exist, if the chat is being saved, or if a group is being generated, this function does nothing.
+ * Switching waits for a recoverable generation to park and stops if the current chat cannot be left safely.
  * If the character is different from the currently selected one, it will clear the chat and reset any selected character or group.
  * @param {number} id The ID of the character to switch to.
  * @param {object} [options] Options for the switch.
@@ -4860,62 +4865,55 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
         return;
     }
 
-    if (selected_group && is_group_generating) {
-        return;
-    }
-
     if (selected_group || String(this_chid) !== String(id)) {
         const key = getActiveChatRevisionKey();
         let character = characters[id];
         const fileName = character.chat;
         const avatar = character.avatar;
-        //if clicked on a different character from what was currently selected
-        if (!is_send_press) {
-            if (isChatSynchronized() && blockMessageEditNavigation()) {
-                return;
-            }
+        if (isChatSynchronized() && blockMessageEditNavigation()) {
+            return;
+        }
 
-            if (!await confirmCharacterEditorNavigation()) {
-                return;
-            }
+        if (!await confirmCharacterEditorNavigation()) {
+            return;
+        }
 
-            const deferredLoader = deferLoader();
-            try {
-                let replacement;
-                if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
-                    if (characters[id] !== character || character.avatar !== avatar || (loadChat && character.chat !== fileName) || getActiveChatRevisionKey() !== key) return false;
-                    if (!stage || !loadChat) return validateDestination(stage);
-                    return (async () => {
-                        try {
-                            if (!await validateDestination(stage)) return false;
-                            await unshallowCharacter(id);
-                            const hydrated = characters[id];
-                            if (!hydrated || hydrated.shallow || hydrated.avatar !== avatar || hydrated.chat !== fileName || getActiveChatRevisionKey() !== key) return false;
-                            character = hydrated;
-                            replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName);
-                            return Boolean(replacement);
-                        } catch {
-                            return false;
-                        }
-                    })();
-                } })) return;
-                discardTemporaryCharacterChat();
-                cancelTtsPlay();
-                resetSelectedGroup();
-                this_edit_mes_id = undefined;
-                selected_button = 'character_edit';
-                setCharacterId(id);
-                chat.length = 0;
-                chat_metadata = {};
-                if (loadChat) {
-                    if (replacement) {
-                        replacement.revisionChatKey = getActiveChatRevisionKey();
-                        await loadCharacterChat(replacement);
-                    } else await getChat();
-                }
-            } finally {
-                await deferredLoader.clear();
+        const deferredLoader = deferLoader();
+        try {
+            let replacement;
+            if (!await clearChatForNavigation({ flushPendingSave, parkGeneration: true, validateDestination: stage => {
+                if (characters[id] !== character || character.avatar !== avatar || (loadChat && character.chat !== fileName) || getActiveChatRevisionKey() !== key) return false;
+                if (!stage || !loadChat) return validateDestination(stage);
+                return (async () => {
+                    try {
+                        if (!await validateDestination(stage)) return false;
+                        await unshallowCharacter(id);
+                        const hydrated = characters[id];
+                        if (!hydrated || hydrated.shallow || hydrated.avatar !== avatar || hydrated.chat !== fileName || getActiveChatRevisionKey() !== key) return false;
+                        character = hydrated;
+                        replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName);
+                        return Boolean(replacement);
+                    } catch {
+                        return false;
+                    }
+                })();
+            } })) return;
+            discardTemporaryCharacterChat();
+            cancelTtsPlay();
+            resetSelectedGroup();
+            this_edit_mes_id = undefined;
+            selected_button = 'character_edit';
+            setCharacterId(id);
+            chat.length = 0;
+            chat_metadata = {};
+            if (loadChat) {
+                if (replacement) {
+                    replacement.revisionChatKey = getActiveChatRevisionKey();
+                    await loadCharacterChat(replacement);
+                } else await getChat();
             }
+        } finally {
+            await deferredLoader.clear();
         }
     } else {
         //if clicked on character that was already selected
@@ -7445,13 +7443,19 @@ export async function clearChat({ flushPendingSave = true, authorization } = {})
 }
 
 /** Clear at an explicit navigation boundary, with separate consent for protected recovery work. */
-export async function clearChatForNavigation({ flushPendingSave = true, allowRecoveryDiscard = true, validateDestination = () => true } = {}) {
+export async function clearChatForNavigation({ flushPendingSave = true, allowRecoveryDiscard = true, parkGeneration = false, validateDestination = () => true } = {}) {
     if (!validateDestination()) {
         toastr.warning(t`The destination chat is unavailable. Your current chat was kept.`);
         return false;
     }
     if (isChatSynchronized()) {
         if (blockMessageEditNavigation()) return false;
+        if (parkGeneration && isGenerating()) {
+            const result = await parkForegroundGeneration({ discardEphemeralMessage: true });
+            if (!result.ok || isGenerating() || !validateDestination()) return false;
+            // As with a tab switch, never flush a parked stream's placeholder into the chat.
+            if (result.parked) flushPendingSave = false;
+        }
         try {
             await clearChat({ flushPendingSave });
             return true;
@@ -10473,6 +10477,8 @@ class StreamingProcessor {
                 let next;
                 try {
                     next = await iterator.next();
+                    // A buffered token can win the race with the stream's abort error.
+                    this.abortController.signal.throwIfAborted();
                 } catch (error) {
                     streamFailed = true;
                     throw error;
@@ -10484,7 +10490,7 @@ class StreamingProcessor {
                 if (!this.timeToFirstToken) {
                     this.timeToFirstToken = now - this.createdAt.getTime();
                 }
-                if (this.isStopped || this.abortController.signal.aborted) {
+                if (this.isStopped) {
                     return this.result;
                 }
 
@@ -10513,7 +10519,7 @@ class StreamingProcessor {
         catch (err) {
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
-                console.error(err);
+                if (!err?.generationParked) console.error(err);
                 if (streamFailed && this.retainInterruptedResponse(err)) {
                     return this.result;
                 }
@@ -15123,11 +15129,7 @@ export async function openCharacterChat(file_name, { skipClear = false, flushPen
         setTemporaryCharacterChatPreviousFileName(previousChatFileName);
         $('#selected_chat_pole').val(file_name);
         if (!isCurrentCharacterChatTemporary()) {
-            if (canEditCharacterMetadata(this_chid)) {
-                await createOrEditCharacter(new CustomEvent('newChat'));
-            } else {
-                await updateRemoteChatName(this_chid, file_name);
-            }
+            await updateRemoteChatName(this_chid, file_name);
         }
     } finally {
         await deferredLoader.clear();
@@ -20924,7 +20926,6 @@ async function saveRelaxedCharacterMetadata() {
  */
 export async function createOrEditCharacter(e, options = {}) {
     $('#rm_info_avatar').html('');
-    const isNewChat = e instanceof CustomEvent && e.type === 'newChat';
     if ($('#form_create').attr('actiontype') === 'editcharacter' && !canEditCharacterMetadata(this_chid)) {
         if (e instanceof Event && e.type === 'submit' && canEditRelaxedCharacterMetadata(this_chid)) {
             return saveRelaxedCharacterMetadata();
@@ -21088,11 +21089,7 @@ export async function createOrEditCharacter(e, options = {}) {
             }
 
             await getOneCharacter(formData.get('avatar_url'));
-            if (isNewChat) {
-                favsToHotswap();
-            } else {
-                await printCharacters(false);
-            }
+            await printCharacters(false);
 
             $('#add_avatar_button').replaceWith(
                 $('#add_avatar_button').val('').clone(true),
@@ -21103,9 +21100,7 @@ export async function createOrEditCharacter(e, options = {}) {
             await eventSource.emit(event_types.CHARACTER_EDITED, { detail: { id: this_chid, character: characters[this_chid] } });
 
             // Recreate the chat if it hasn't been used at least once (i.e. with continue).
-            if (!isNewChat) {
-                await refreshPristineFirstMessage();
-            }
+            await refreshPristineFirstMessage();
 
             return true;
         } catch (error) {

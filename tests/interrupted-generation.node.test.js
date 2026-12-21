@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { waitForGenerationReadiness, waitForGenerationSettlement } from '../public/scripts/generation-readiness.js';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -827,6 +828,63 @@ test('navigation requires confirmation for protected work and rechecks its desti
         assert.equal(cancellations, clears);
         assert.equal(context.recovery, outcome === 'leave' ? null : state);
         assert.equal(state.pendingRequest.operationId, 'original');
+    }
+});
+
+test('portrait switches park an admitted reply before loading the next chat without requiring patron access', async () => {
+    for (const [sourceGroup, destination, streaming] of [
+        [null, 'character', true],
+        ['source-group', 'character', false],
+        [null, 'group', true],
+    ]) {
+        const { context, processor, calls } = setup();
+        const controller = processor.abortController;
+        Object.assign(context, {
+            characters: [{}, { avatar: 'target.png', chat: 'last' }], groups: [{ id: 'group', chat_id: 'last' }],
+            this_chid: 0, selected_group: sourceGroup, is_group_generating: Boolean(sourceGroup),
+            is_send_press: true, isChatSaving: false, isPatron: () => false,
+            chatSaveDirty: true, hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false,
+            pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false,
+            foregroundGenerationId: 'job', foregroundGenerationReadiness: {}, waitForGenerationReadiness, waitForGenerationSettlement,
+            streamingProcessor: streaming ? processor : null, abortController: controller,
+            getActiveChatRevisionKey: () => 'source', blockMessageEditNavigation: () => false,
+            confirmCharacterEditorNavigation: async () => true, deferLoader: () => ({ clear: async () => {} }),
+            clearChat: async ({ flushPendingSave }) => {
+                assert.equal(flushPendingSave, false);
+                assert.equal(context.is_send_press || context.is_group_generating, false);
+                calls.push('clear chat');
+            },
+            discardTemporaryCharacterChat() {}, cancelTtsPlay() {}, resetSelectedGroup() {}, setCharacterId() {},
+            select_group_chats() {}, clearManualSpeakerQueue() {}, setCharacterName() {}, setEditedMessageId() {}, updateChatMetadata() {},
+            getChat: () => calls.push('character'), getGroupChat: () => calls.push('group'),
+        });
+        const stopped = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+        processor.generator = async function* () {
+            await stopped;
+            // Delivery can already have another token buffered when navigation parks the stream.
+            yield { text: 'buffered' };
+        };
+        processor.generator.generationId = 'job';
+        context.unblockGeneration = () => { context.is_send_press = false; };
+        context.foregroundGenerationPromise = (streaming ? processor.generate() : stopped.then(context.unblockGeneration))
+            .then(() => { context.is_group_generating = false; calls.push('settled'); });
+        vm.runInContext([
+            declaration(script, 'async function parkForegroundGeneration('),
+            declaration(script, 'export function isGenerating('),
+            declaration(script, 'export async function clearChatForNavigation('),
+            declaration(script, 'export async function selectCharacterById('),
+            declaration(groupChats, 'export async function openGroupById('),
+        ].join('\n'), context);
+        const switchChat = () => destination === 'character' ? context.selectCharacterById(1) : context.openGroupById('group');
+        await switchChat();
+        assert.equal(controller.signal.aborted, false);
+        assert.deepEqual(calls.splice(0), ['pending-notice']);
+        context.chatSaveDirty = false;
+        await switchChat();
+        assert.equal(controller.signal.reason?.generationParked, true);
+        assert.equal(controller.signal.reason.discardEphemeralMessage, true);
+        if (streaming) assert.equal(processor.detachedRecoveryParked, true);
+        assert.deepEqual(calls, ['settled', 'clear chat', destination]);
     }
 });
 

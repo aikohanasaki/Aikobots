@@ -2376,38 +2376,36 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
         return false;
     }
 
-    if (!is_send_press && !is_group_generating) {
-        if (selected_group !== groupId) {
-            const fileName = group.chat_id;
-            let replacement;
-            if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
-                if (!groups.includes(group) || (loadChat && group.chat_id !== fileName)) return false;
-                if (!stage || !loadChat) return validateDestination(stage);
-                return Promise.resolve(validateDestination(stage)).then(async valid => {
-                    if (!valid) return false;
-                    replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName);
-                    return Boolean(replacement);
-                });
-            } })) return false;
-            select_group_chats(groupId);
-            clearManualSpeakerQueue({ forceDisplayReset: true });
-            discardTemporaryCharacterChat();
-            cancelTtsPlay();
-            selected_group = groupId;
-            setCharacterId(undefined);
-            setCharacterName('');
-            setEditedMessageId(undefined);
-            updateChatMetadata({}, true);
-            chat.length = 0;
-            if (loadChat) {
-                await getGroupChat(groupId, false, replacement, true);
-            }
-            return true;
-        }
-        select_group_chats(groupId);
+    if (selected_group === groupId) {
+        if (!is_send_press && !is_group_generating) select_group_chats(groupId);
+        return false;
     }
 
-    return false;
+    const fileName = group.chat_id;
+    let replacement;
+    if (!await clearChatForNavigation({ flushPendingSave, parkGeneration: true, validateDestination: stage => {
+        if (!groups.includes(group) || (loadChat && group.chat_id !== fileName)) return false;
+        if (!stage || !loadChat) return validateDestination(stage);
+        return Promise.resolve(validateDestination(stage)).then(async valid => {
+            if (!valid) return false;
+            replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName);
+            return Boolean(replacement);
+        });
+    } })) return false;
+    select_group_chats(groupId);
+    clearManualSpeakerQueue({ forceDisplayReset: true });
+    discardTemporaryCharacterChat();
+    cancelTtsPlay();
+    selected_group = groupId;
+    setCharacterId(undefined);
+    setCharacterName('');
+    setEditedMessageId(undefined);
+    updateChatMetadata({}, true);
+    chat.length = 0;
+    if (loadChat) {
+        await getGroupChat(groupId, false, replacement, true);
+    }
+    return true;
 }
 
 async function openCharacterDefinition(characterSelect) {

@@ -745,7 +745,20 @@ async function testChatRevisionRecovery(page, dataRoot) {
         });
         if (!response.ok || (await response.json()).storage_mode !== 'sqlite') throw new Error('Synthetic SQLite chat creation failed');
     }, avatar);
+    // Even an editable character should only save the selected chat when switching.
+    const characterWrites = [];
+    const recordCharacterWrite = response => {
+        const endpoint = new URL(response.url()).pathname;
+        if (endpoint === '/api/characters/edit' || endpoint === '/api/characters/merge-attributes') {
+            characterWrites.push(response);
+        }
+    };
+    page.on('response', recordCharacterWrite);
     await page.evaluate(() => SillyTavern.getContext().openCharacterChat('native-history'));
+    page.off('response', recordCharacterWrite);
+    assert.deepEqual(characterWrites.map(response => new URL(response.url()).pathname), ['/api/characters/merge-attributes']);
+    assert.equal(characterWrites[0].status(), 200);
+    assert.deepEqual(characterWrites[0].request().postDataJSON(), { avatar, chat: 'native-history' });
     await page.evaluate(() => SillyTavern.getContext().SlashCommandParser.commands['chat-jump'].callback({}, '20'));
     for (const index of [20, 21, 22]) {
         const before = await page.evaluate(index => { const message = SillyTavern.getContext().chat[index]; return { uuid: message.aikobots_message_uuid, count: message.swipes?.length || 0, sibling: message.swipes?.[1] }; }, index);
