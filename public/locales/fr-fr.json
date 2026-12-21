@@ -7112,5 +7112,8 @@
     "Chat refreshed. Check whether your change was saved before retrying.": "Discussion actualisée. Vérifiez si la modification a été enregistrée avant de réessayer.",
     "Chat refresh failed. Please retry.": "Échec de l’actualisation de la discussion. Réessayez.",
     "The chat changed during refresh. Your changes were kept. Refresh again to continue.": "Le chat a chang? pendant l?actualisation. Vos modifications ont ?t? conserv?es. Actualisez ? nouveau pour continuer.",
-    "This temporary chat has not been saved yet.": "Cette conversation temporaire n’a pas encore été enregistrée."
+    "This temporary chat has not been saved yet.": "Cette conversation temporaire n’a pas encore été enregistrée.",
+    "Saved chat lock": "Verrou de chat enregistré",
+    "Saved group lock": "Verrou de groupe enregistré",
+    "Saved character lock": "Verrou de personnage enregistré"
 }

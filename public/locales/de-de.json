@@ -7051,5 +7051,8 @@
     "Chat refreshed. Check whether your change was saved before retrying.": "Chat aktualisiert. Prüfe vor dem erneuten Versuch, ob die Änderung gespeichert wurde.",
     "Chat refresh failed. Please retry.": "Chat konnte nicht aktualisiert werden. Bitte erneut versuchen.",
     "The chat changed during refresh. Your changes were kept. Refresh again to continue.": "Der Chat hat sich w?hrend der Aktualisierung ge?ndert. Deine ?nderungen wurden beibehalten. Aktualisiere erneut, um fortzufahren.",
-    "This temporary chat has not been saved yet.": "Dieser temporäre Chat wurde noch nicht gespeichert."
+    "This temporary chat has not been saved yet.": "Dieser temporäre Chat wurde noch nicht gespeichert.",
+    "Saved chat lock": "Gespeicherte Chat-Sperre",
+    "Saved group lock": "Gespeicherte Gruppen-Sperre",
+    "Saved character lock": "Gespeicherte Charakter-Sperre"
 }

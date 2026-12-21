@@ -7054,5 +7054,8 @@
     "Chat refreshed. Check whether your change was saved before retrying.": "チャットを更新しました。再試行する前に変更が保存されたか確認してください。",
     "Chat refresh failed. Please retry.": "チャットの更新に失敗しました。もう一度お試しください。",
     "The chat changed during refresh. Your changes were kept. Refresh again to continue.": "????????????????????????????????????????????????",
-    "This temporary chat has not been saved yet.": "この一時チャットはまだ保存されていません。"
+    "This temporary chat has not been saved yet.": "この一時チャットはまだ保存されていません。",
+    "Saved chat lock": "保存済みチャットロック",
+    "Saved group lock": "保存済みグループロック",
+    "Saved character lock": "保存済みキャラクターロック"
 }

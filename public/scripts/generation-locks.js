@@ -11,7 +11,7 @@ import {
     this_chid,
 } from '../script.js';
 import { extension_settings } from './extensions.js';
-import { groups, selected_group } from './group-chats.js';
+import { groups, is_group_generating, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
 import { chat_completion_sources, checkOpenAIStatus, oai_settings, waitForCurrentOpenAIConnection } from './openai.js';
 import { Popup } from './popup.js';
@@ -158,9 +158,10 @@ function firstCandidate(candidates) {
     return candidates.find(Boolean) || null;
 }
 
+/** Resolves the saved lock for generation or an explicit Apply Now action. */
 export function resolveGenerationLock(options = {}) {
     const settings = getGenerationLocksSettings();
-    if (!settings.enabled) {
+    if (!settings.enabled && !options.force) {
         return null;
     }
 
@@ -265,7 +266,7 @@ function renderGroupMemberGenerationLocks() {
 
     container.empty();
 
-    if (!getGenerationLocksSettings().enabled || !selected_group) {
+    if (!selected_group) {
         container.hide();
         return;
     }
@@ -426,7 +427,7 @@ export async function applyResolvedGenerationLock(resolved, options = {}) {
     }
 
     const defaultMode = getGenerationLocksSettings().defaultApplyMode;
-    if (defaultMode === 'off') {
+    if (defaultMode === 'off' && !options.force) {
         return false;
     }
 
@@ -443,7 +444,6 @@ export async function applyResolvedGenerationLock(resolved, options = {}) {
         && (shouldApplyProfile || shouldApplyPreset || !await isModelActive(resolved.lock.modelId));
     const shouldApplyOverrides = !areOverridesActive(resolved.lock.overrides);
     if (!options.force && !shouldApplyProfile && !shouldApplyPreset && !shouldApplyModel && !shouldApplyOverrides) {
-        updateGenerationLocksStatus(resolved);
         return false;
     }
 
@@ -458,7 +458,7 @@ export async function applyResolvedGenerationLock(resolved, options = {}) {
         if (shouldApplyModel || options.force) {
             await applyModel(resolved.lock.modelId);
         }
-        if (shouldApplyOverrides || options.force) {
+        if (shouldApplyOverrides || shouldApplyProfile || shouldApplyPreset || options.force) {
             applyOverrides(resolved.lock.overrides);
         }
         const needsPostProfileConnectionWait = shouldApplyPreset
@@ -470,7 +470,6 @@ export async function applyResolvedGenerationLock(resolved, options = {}) {
                 await checkOpenAIStatus();
             }
         }
-        updateGenerationLocksStatus(resolved);
         return true;
     } finally {
         isApplyingGenerationLock = false;
@@ -479,7 +478,6 @@ export async function applyResolvedGenerationLock(resolved, options = {}) {
 
 export async function applyGenerationLockForCurrentContext(options = {}) {
     const resolved = resolveGenerationLock(options);
-    updateGenerationLocksStatus(resolved);
     return await applyResolvedGenerationLock(resolved, options);
 }
 
@@ -550,7 +548,7 @@ async function saveCurrentGenerationLock(type) {
         saveSettingsDebounced();
     }
 
-    updateGenerationLocksStatus(resolveGenerationLock());
+    renderSavedGenerationLocks();
     toastr.success(t`Generation Lock saved.`);
 }
 
@@ -572,7 +570,7 @@ async function clearCurrentGenerationLock(type) {
         }
     }
 
-    updateGenerationLocksStatus(resolveGenerationLock());
+    renderSavedGenerationLocks();
     toastr.success(t`Generation Lock cleared.`);
 }
 
@@ -599,44 +597,28 @@ function saveGenerationLocksSettingsFromControls() {
     settings.useCharacterLocks = $('#generation_locks_use_character_locks').prop('checked');
     settings.useGroupLocks = $('#generation_locks_use_group_locks').prop('checked');
     saveSettingsDebounced();
-    updateGenerationLocksStatus(resolveGenerationLock());
+    renderSavedGenerationLocks();
 }
 
-function updateGenerationLocksStatus(resolved = resolveGenerationLock()) {
+/** Displays saved records without resolving priority or checking live settings. */
+function renderSavedGenerationLocks() {
     renderGroupMemberGenerationLocks();
 
     const status = $('#generation_locks_status');
-    if (!status.length) {
-        return;
+    status.empty();
+
+    const rows = [[t`Saved chat lock`, getChatLock()]];
+    if (selected_group) {
+        rows.push([t`Saved group lock`, getGroupLock()]);
+    } else if (getCharacterAvatar(this_chid)) {
+        rows.push([t`Saved character lock`, getCharacterLock(this_chid)]);
     }
 
-    if (!getGenerationLocksSettings().enabled) {
-        status.text(t`Disabled`);
-        return;
+    for (const [label, lock] of rows) {
+        const row = document.createElement('small');
+        row.textContent = `${label}: ${describeGenerationLock(lock)}`;
+        status.append(row);
     }
-
-    if (!resolved) {
-        status.text(t`No effective Generation Lock`);
-        return;
-    }
-
-    const parts = [resolved.source];
-    if (resolved.lock.connectionProfileId) {
-        const profileName = getProfileById(resolved.lock.connectionProfileId)?.name || resolved.lock.connectionProfileId;
-        parts.push(profileName);
-    }
-    if (resolved.lock.modelId) {
-        parts.push(resolved.lock.modelId);
-    }
-    if (resolved.lock.presetName) {
-        parts.push(resolved.lock.presetName);
-    }
-    const overridesText = formatGenerationLockOverrides(resolved.lock.overrides);
-    if (overridesText) {
-        parts.push(overridesText);
-    }
-
-    status.text(parts.join(' - '));
 }
 
 function bindGenerationLocksControls() {
@@ -663,21 +645,17 @@ export function initGenerationLocks() {
     ensureCustomsDocument();
     syncGenerationLocksControls();
     bindGenerationLocksControls();
-    updateGenerationLocksStatus();
+    renderSavedGenerationLocks();
 
-    eventSource.on(event_types.CHAT_CHANGED, async () => {
-        await applyGenerationLockForCurrentContext();
-    });
-    eventSource.on(event_types.GENERATION_STARTED, async () => {
-        if (!selected_group) {
-            await applyGenerationLockForCurrentContext();
+    eventSource.on(event_types.CHAT_CHANGED, renderSavedGenerationLocks);
+    eventSource.on(event_types.GROUP_UPDATED, renderSavedGenerationLocks);
+    eventSource.on(event_types.GENERATION_AFTER_COMMANDS, async (_type, options, dryRun) => {
+        if (dryRun || options?.isGenerationRecovery || (selected_group && !is_group_generating)) {
+            return;
         }
+        await applyGenerationLockForCurrentContext({ speakerCharacterId: selected_group ? this_chid : undefined });
     });
-    eventSource.on(event_types.GROUP_MEMBER_DRAFTED, async (chId) => {
-        await applyGenerationLockForCurrentContext({ speakerCharacterId: chId });
-    });
-    eventSource.on(event_types.CONNECTION_PROFILE_CREATED, () => updateGenerationLocksStatus());
-    eventSource.on(event_types.CONNECTION_PROFILE_UPDATED, () => updateGenerationLocksStatus());
-    eventSource.on(event_types.CONNECTION_PROFILE_DELETED, () => updateGenerationLocksStatus());
-    eventSource.on(event_types.PRESET_CHANGED, () => updateGenerationLocksStatus());
+    eventSource.on(event_types.CONNECTION_PROFILE_CREATED, renderSavedGenerationLocks);
+    eventSource.on(event_types.CONNECTION_PROFILE_UPDATED, renderSavedGenerationLocks);
+    eventSource.on(event_types.CONNECTION_PROFILE_DELETED, renderSavedGenerationLocks);
 }

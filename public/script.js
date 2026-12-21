@@ -11193,7 +11193,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
     }
 
     // Occurs only if the generation is not aborted due to slash commands execution
-    await eventSource.emit(event_types.GENERATION_AFTER_COMMANDS, type, { automatic_trigger, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage }, dryRun);
+    await eventSource.emit(event_types.GENERATION_AFTER_COMMANDS, type, { automatic_trigger, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, isGenerationRecovery: Boolean(generationRecovery) }, dryRun);
     signal?.throwIfAborted();
 
     const dirtyingForegroundGeneration = isDirtyingForegroundGeneration(type, generationRecovery, dryRun);

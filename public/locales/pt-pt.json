@@ -2509,5 +2509,11 @@
     "Chat refreshed. Check whether your change was saved before retrying.": "Conversa atualizada. Verifique se a alteração foi guardada antes de tentar novamente.",
     "Chat refresh failed. Please retry.": "Falha ao atualizar a conversa. Tente novamente.",
     "The chat changed during refresh. Your changes were kept. Refresh again to continue.": "A conversa foi alterada durante a atualiza??o. As suas altera??es foram mantidas. Atualize novamente para continuar.",
-    "This temporary chat has not been saved yet.": "Esta conversa temporária ainda não foi guardada."
+    "This temporary chat has not been saved yet.": "Esta conversa temporária ainda não foi guardada.",
+    "Saved chat lock": "Bloqueio de chat guardado",
+    "Saved group lock": "Bloqueio de grupo guardado",
+    "Saved character lock": "Bloqueio de personagem guardado",
+    "No Generation Lock": "Sem bloqueio de geração",
+    "No target": "Sem alvo",
+    "Group member character locks:": "Bloqueios de personagens do grupo:"
 }
