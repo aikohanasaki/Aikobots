@@ -1177,6 +1177,60 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
     return null;
 }
 
+// https://aistudio.google.com/docs/thinking#thinking-levels
+// Each row maps Minimum, Low, Medium, High and Maximum to supported levels.
+const GOOGLE_THINKING_LEVELS = [
+    { models: ['gemini-helium'], levels: ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'] },
+    { models: ['gemini-4-neon', 'gemini-4-hydrogen'], levels: ['LOW', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH'] },
+    { models: ['gemini-4-carbon', 'gemini-3.7-flash', 'gemini-3.8-flash', 'gemini-3.1-pro'], levels: ['LOW', 'LOW', 'MEDIUM', 'HIGH', 'HIGH'] },
+    { models: ['gemini-3-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-robotics-er-2'], levels: ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'HIGH'] },
+    { models: ['gemini-3-pro'], levels: ['LOW', 'LOW', 'LOW', 'HIGH', 'HIGH'] },
+    { models: ['gemini-nano-banana-3', 'gemini-nano-banana-2.1'], levels: ['MINIMAL', 'MINIMAL', 'MEDIUM', 'HIGH', 'HIGH'] },
+    { models: ['gemini-3.1-flash-image', 'gemini-3.1-flash-lite-image'], levels: ['MINIMAL', 'MINIMAL', 'HIGH', 'HIGH', 'HIGH'] },
+];
+
+/**
+ * Builds Google thinking options for GenerateContent and, where different, Interactions.
+ * @param {object} options Request options
+ * @param {string} options.model Model name
+ * @param {string} options.reasoningEffort Selected reasoning effort
+ * @param {number} options.maxTokens Maximum output tokens
+ * @param {boolean} options.includeThoughts Request thought summaries
+ * @param {boolean} options.useVertexAi Whether the connection uses Vertex AI
+ * @param {boolean} options.directAiStudio Whether the connection uses the native AI Studio endpoint
+ * @returns {{thinkingConfig?: object, interactionThinkingConfig?: object}} Thinking configurations
+ */
+export function getGoogleThinkingConfig({ model, reasoningEffort, maxTokens, includeThoughts, useVertexAi, directAiStudio }) {
+    // The retired stable 2.5 model IDs now route to these replacements on AI Studio.
+    if (directAiStudio) {
+        if (model === 'gemini-2.5-pro') model = 'gemini-3.8-flash';
+        if (model === 'gemini-2.5-flash') model = 'gemini-3.5-flash-lite';
+    }
+
+    const modelFamily = model.replace(/-preview(?:-\d{2}-\d{2,4}|-customtools)?$|-\d{3}$/, '');
+    const effortIndex = [REASONING_EFFORT.min, REASONING_EFFORT.low, REASONING_EFFORT.medium, REASONING_EFFORT.high, REASONING_EFFORT.max].indexOf(reasoningEffort);
+    const supported = GOOGLE_THINKING_LEVELS.find(entry => entry.models.includes(modelFamily));
+    if (supported || modelFamily === 'gemini-3-pro-image') {
+        return { thinkingConfig: { includeThoughts, thinkingLevel: supported?.levels[effortIndex] } };
+    }
+
+    if (!['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.5-pro'].includes(modelFamily)) {
+        return {};
+    }
+
+    const thinkingBudget = reasoningEffort === REASONING_EFFORT.auto ? undefined : calculateGoogleBudgetTokens(maxTokens, reasoningEffort, modelFamily);
+    const thinkingConfig = { includeThoughts: includeThoughts && !(useVertexAi && thinkingBudget === 0), thinkingBudget };
+
+    // AI Studio's Interactions API supports levels on 2.5 Flash-Lite, while
+    // GenerateContent still requires its original token budget.
+    if (directAiStudio && modelFamily === 'gemini-2.5-flash-lite') {
+        const thinkingLevel = ['LOW', 'LOW', 'MEDIUM', 'HIGH', 'HIGH'][effortIndex];
+        return { thinkingConfig, interactionThinkingConfig: { includeThoughts, thinkingLevel } };
+    }
+
+    return { thinkingConfig };
+}
+
 /**
  * Embed media content in OpenRouter messages.
  * @param {object[]} messages Array of messages

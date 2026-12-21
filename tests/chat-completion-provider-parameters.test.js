@@ -164,11 +164,117 @@ it('does not pass the AI Studio service tier to Vertex AI', async () => {
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty('service_tier');
 });
 
+it.each([
+    ['gemini-helium', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    ['gemini-4-neon', 'low', 'low', 'medium', 'high', 'xhigh'],
+    ['gemini-4-hydrogen', 'low', 'low', 'medium', 'high', 'xhigh'],
+    ['gemini-4-carbon', 'low', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.7-flash', 'low', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.8-flash', 'low', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.6-flash', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.5-flash-lite', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.1-pro-preview', 'low', 'low', 'medium', 'high', 'high'],
+    ['gemini-3.1-flash-lite', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-3-pro-preview', 'low', 'low', 'low', 'high', 'high'],
+    ['gemini-3-flash-preview', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-robotics-er-2-preview', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-nano-banana-3', 'minimal', 'minimal', 'medium', 'high', 'high'],
+    ['gemini-nano-banana-2.1', 'minimal', 'minimal', 'medium', 'high', 'high'],
+    ['gemini-3.1-flash-image', 'minimal', 'minimal', 'high', 'high', 'high'],
+    ['gemini-3.1-flash-lite-image', 'minimal', 'minimal', 'high', 'high', 'high'],
+    ['gemini-2.5-flash', 'minimal', 'low', 'medium', 'high', 'high'],
+    ['gemini-2.5-pro', 'low', 'low', 'medium', 'high', 'high'],
+    ['gemini-2.5-flash-lite', 'low', 'low', 'medium', 'high', 'high'],
+])('maps all thinking efforts for %s to supported Interactions levels', async (model, ...levels) => {
+    const efforts = ['min', 'low', 'medium', 'high', 'max', 'auto', undefined];
+    for (const [index, reasoning_effort] of efforts.entries()) {
+        fetchMock.mockImplementation(async url => googleSuccess(url, false));
+        const response = await run('makersuite', false, { model, reasoning_effort, max_tokens: 4096 });
+        expect(response.statusCode).toBe(200);
+        const [url, options] = fetchMock.mock.calls.at(-1);
+        expect(url).toMatch(/\/interactions$/);
+        const body = JSON.parse(options.body);
+        expect(body.model).toBe(model);
+        expect(body.generation_config.thinking_level).toBe(levels[index]);
+        expect(body.generation_config).not.toHaveProperty('thinking_budget');
+        expect(body.generation_config).not.toHaveProperty('thinking_summaries');
+    }
+});
+
+it.each([false, true])('sends the selected thinking independently of summaries on both Google APIs (stream=%s)', async stream => {
+    fetchMock.mockImplementation(async url => googleSuccess(url, stream));
+    await run('vertexai', stream, { model: 'gemini-3.1-pro-preview', reasoning_effort: 'low', include_reasoning: true });
+    expect(fetchMock.mock.calls.at(-1)[0]).toMatch(/\/interactions$/);
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).generation_config).toMatchObject({ thinking_level: 'low', thinking_summaries: 'auto' });
+
+    await run('makersuite', stream, { model: 'gemini-helium', reasoning_effort: 'max', include_reasoning: false, google_api_mode: 'preserve_compatibility', reverse_proxy: 'https://proxy.invalid' });
+    expect(fetchMock.mock.calls.at(-1)[0]).toContain(stream ? ':streamGenerateContent' : ':generateContent');
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'XHIGH', includeThoughts: false });
+});
+
+it.each([
+    ['gemini-2.5-flash', 'min', 0, false],
+    ['gemini-2.5-flash-lite', 'low', 512, true],
+    ['gemini-2.5-pro', 'min', 128, true],
+])('preserves legacy %s thinking budgets on Vertex AI', async (model, reasoning_effort, thinkingBudget, includeThoughts) => {
+    fetchMock.mockImplementation(async url => googleSuccess(url, false));
+    const response = await run('vertexai', false, { model, reasoning_effort, include_reasoning: true });
+    expect(response.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, options] = fetchMock.mock.calls[0];
+    expect(url).toContain(':generateContent');
+    expect(JSON.parse(options.body).generationConfig.thinkingConfig).toEqual({ thinkingBudget, includeThoughts });
+});
+
+it('preserves an explicit Flash-Lite budget when AI Studio falls back to GenerateContent', async () => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ error: { message: 'Interactions unsupported for this model' } }), { status: 400 }))
+        .mockImplementationOnce(async url => googleSuccess(url, false));
+    const response = await run('makersuite', false, { model: 'gemini-2.5-flash-lite', reasoning_effort: 'medium', max_tokens: 4096 });
+    expect(response.statusCode).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).generation_config.thinking_level).toBe('medium');
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 1024, includeThoughts: false });
+});
+
+it('keeps genuine legacy 2.5 proxy budgets and omits unsupported thinking configurations', async () => {
+    fetchMock.mockImplementation(async url => googleSuccess(url, false));
+    const connection = { google_api_mode: 'preserve_compatibility', reverse_proxy: 'https://proxy.invalid' };
+    await run('makersuite', false, { ...connection, model: 'gemini-2.5-flash-preview-09-2025', reasoning_effort: 'low', max_tokens: 4000 });
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).generationConfig.thinkingConfig).toEqual({ thinkingBudget: 400, includeThoughts: false });
+    for (const model of ['gemini-2.0-flash', 'gemini-2.5-flash-image', 'gemini-3.1-flash-lite-preview-tts', 'gemini-new-model']) {
+        await run('makersuite', false, { ...connection, model, reasoning_effort: 'high', include_reasoning: true });
+        expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).generationConfig).not.toHaveProperty('thinkingConfig');
+    }
+    await run('makersuite', false, { ...connection, model: 'gemini-2.5-flash-lite', reasoning_effort: 'auto' });
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body).generationConfig.thinkingConfig).toEqual({ includeThoughts: false });
+});
+
+it('rejects malformed Google reasoning effort without echoing it or contacting Google', async () => {
+    const response = await run('makersuite', false, { model: 'gemini-helium', reasoning_effort: { value: 'synthetic-invalid-effort' } });
+    expect(response.statusCode).toBe(400);
+    expect(response.body.error.message).toBe('Invalid Google reasoning effort.');
+    expect(JSON.stringify(response.body)).not.toContain('synthetic-invalid-effort');
+    expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('keeps legacy Google response metadata out of logs and client responses', async () => {
+    fetchMock.mockResolvedValue(new nodeFetch.Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'OK' }] } }],
+        providerMetadata: 'SYNTHETIC_SECURE_ENTRY',
+    })));
+    const response = await run('vertexai', false, { model: 'gemini-2.5-pro', reasoning_effort: 'low' });
+    expect(response.body.choices[0].message.content).toBe('OK');
+    for (const method of ['debug', 'info', 'warn', 'error']) {
+        expect(JSON.stringify(console[method].mock.calls)).not.toContain('SYNTHETIC_SECURE_ENTRY');
+    }
+    expect(JSON.stringify(response.body)).not.toContain('SYNTHETIC_SECURE_ENTRY');
+});
+
 it.each([false, true])('disables Gemini 4 cache writes across Interactions and GenerateContent fallback (stream=%s)', async stream => {
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ error: { message: 'Interactions unsupported for this model' } }), { status: 400 }))
         .mockImplementationOnce(async url => googleSuccess(url, stream));
     const response = await run('makersuite', stream, {
-        model: 'gemini-4-neon', gemini_cache_write_mode: 'off',
+        model: 'gemini-4-neon', gemini_cache_write_mode: 'off', reasoning_effort: 'max', include_reasoning: true,
         custom_include_body: 'cache_control: { mode: auto }\ncacheControl: { mode: AUTO }',
         custom_exclude_body: '- cache_control\n- cacheControl',
     });
@@ -180,8 +286,10 @@ it.each([false, true])('disables Gemini 4 cache writes across Interactions and G
     const interactionBody = JSON.parse(interactionOptions.body);
     const generateBody = JSON.parse(generateOptions.body);
     expect(interactionBody.cache_control).toEqual({ mode: 'off' });
+    expect(interactionBody.generation_config).toMatchObject({ thinking_level: 'xhigh', thinking_summaries: 'auto' });
     expect(interactionBody).not.toHaveProperty('cacheControl');
     expect(generateBody.cacheControl).toEqual({ mode: 'OFF' });
+    expect(generateBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'XHIGH', includeThoughts: true });
     expect(generateBody).not.toHaveProperty('cache_control');
 });
 
@@ -253,16 +361,18 @@ it.each([false, true])('continues opted-in Google conversations and rebuilds mis
         const parameters = {
             model: 'gemini-4-neon',
             google_api_mode: 'stateful',
+            reasoning_effort: 'low',
             prompt_context: { promptInspection: { chatScope: 'dummy-chat', mesId: 1, swipeId: 0 } },
             messages: [{ role: 'user', content: 'SYNTHETIC_SECURE_ENTRY' }],
             custom_include_body: 'previous_interaction_id: untrusted\nstore: false',
         };
         await run('makersuite', stream, parameters);
-        expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body)).toMatchObject({ store: true });
-        const next = { ...parameters, gemini_cache_write_mode: 'off', messages: [...parameters.messages, { role: 'assistant', content: 'OK' }, { role: 'user', content: 'Next' }] };
+        expect(JSON.parse(fetchMock.mock.calls.at(-1)[1].body)).toMatchObject({ store: true, generation_config: { thinking_level: 'low' } });
+        const next = { ...parameters, gemini_cache_write_mode: 'off', reasoning_effort: 'max', messages: [...parameters.messages, { role: 'assistant', content: 'OK' }, { role: 'user', content: 'Next' }] };
         const response = await run('makersuite', stream, next);
         const sent = JSON.parse(fetchMock.mock.calls.at(-1)[1].body);
         expect(sent.previous_interaction_id).toBe('dummy-id');
+        expect(sent.generation_config.thinking_level).toBe('xhigh');
         expect(sent.cache_control).toEqual({ mode: 'off' });
         expect(sent.input).toEqual([{ type: 'user_input', content: [{ type: 'text', text: 'Next' }] }]);
         expect(JSON.stringify(response.body ?? response.chunks)).not.toContain('SYNTHETIC_SECURE_ENTRY');
@@ -272,6 +382,7 @@ it.each([false, true])('continues opted-in Google conversations and rebuilds mis
         await run('makersuite', stream, next);
         const rebuilt = JSON.parse(fetchMock.mock.calls.at(-1)[1].body);
         expect(rebuilt.previous_interaction_id).toBeUndefined();
+        expect(rebuilt.generation_config.thinking_level).toBe('xhigh');
         expect(rebuilt.input).toHaveLength(3);
         expect(rebuilt.cache_control).toEqual({ mode: 'off' });
     } finally {

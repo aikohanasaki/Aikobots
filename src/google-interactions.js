@@ -7,7 +7,7 @@ export function requiresLegacyGoogleApi(model) {
 }
 
 /** Convert the existing Gemini prompt without changing its source messages. */
-export function toGoogleInteraction(body, model, stream, originalMessages = []) {
+export function toGoogleInteraction(body, model, stream, originalMessages = [], thinkingConfig = body.generationConfig.thinkingConfig) {
     let callNumber = 0;
     const lastCalls = new Map();
     const originalCalls = originalMessages.flatMap(message => Array.isArray(message.tool_calls) ? message.tool_calls.map(call => call.id) : []);
@@ -41,8 +41,9 @@ export function toGoogleInteraction(body, model, stream, originalMessages = []) 
         stop_sequences: config.stopSequences,
     };
     if (config.temperature !== undefined && config.temperature !== 1 || config.topP !== undefined && config.topP !== 1 || config.topK !== undefined) throw new Error('Custom Google sampling settings require the legacy API.');
-    if (config.thinkingConfig?.includeThoughts) generation_config.thinking_summaries = 'auto';
-    if (config.thinkingConfig?.thinkingBudget !== undefined && config.thinkingConfig.thinkingBudget !== -1) throw new Error('Thinking token budgets require the legacy Google API.');
+    if (thinkingConfig?.includeThoughts) generation_config.thinking_summaries = 'auto';
+    if (thinkingConfig?.thinkingLevel) generation_config.thinking_level = thinkingConfig.thinkingLevel.toLowerCase();
+    if (thinkingConfig?.thinkingBudget !== undefined && thinkingConfig.thinkingBudget !== -1) throw new Error('Thinking token budgets require the legacy Google API.');
     const interaction = {
         model, input, stream, store: false, generation_config,
         safety_settings: body.safetySettings

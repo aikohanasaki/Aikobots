@@ -2,7 +2,6 @@ import path from 'node:path';
 import { promises as fsPromises } from 'node:fs';
 import { createHash } from 'node:crypto';
 import process from 'node:process';
-import util from 'node:util';
 import express from 'express';
 import fetch from 'node-fetch';
 import urlJoin from 'url-join';
@@ -43,7 +42,7 @@ import {
     cachingAtDepthForClaude,
     getPromptNames,
     calculateClaudeBudgetTokens,
-    calculateGoogleBudgetTokens,
+    getGoogleThinkingConfig,
     postProcessPrompt,
     PROMPT_PROCESSING_TYPE,
     addAssistantPrefix,
@@ -1288,6 +1287,10 @@ async function sendMakerSuiteRequest(request, onRetry) {
     if (!useVertexAi && (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 5)) {
         return createProviderJsonResult({ error: { message: 'Invalid Google AI Studio retry limit.' } }, { status: 400, ok: false });
     }
+    const reasoningEffort = request.body.reasoning_effort ?? 'auto';
+    if (!['auto', 'min', 'low', 'medium', 'high', 'max', ''].includes(reasoningEffort)) {
+        return createProviderJsonResult({ error: { message: 'Invalid Google reasoning effort.' } }, { status: 400, ok: false });
+    }
     let apiUrl;
     let apiKey;
 
@@ -1324,13 +1327,24 @@ async function sendMakerSuiteRequest(request, onRetry) {
     const stream = Boolean(request.body.stream);
     const enableWebSearch = Boolean(request.body.enable_web_search);
     const requestImages = Boolean(request.body.request_images);
-    const reasoningEffort = String(request.body.reasoning_effort);
     const includeReasoning = Boolean(request.body.include_reasoning);
     const isGemma = model.includes('gemma');
     const isLearnLM = model.includes('learnlm');
 
     const responseMimeType = request.body.responseMimeType ?? (request.body.json_schema ? 'application/json' : undefined);
     const responseSchema = request.body.responseSchema ?? (request.body.json_schema ? request.body.json_schema.value : undefined);
+
+    const { thinkingConfig, interactionThinkingConfig } = getGoogleThinkingConfig({
+        model,
+        reasoningEffort: reasoningEffort || 'auto',
+        maxTokens: request.body.max_tokens,
+        includeThoughts: includeReasoning,
+        useVertexAi,
+        directAiStudio: !useVertexAi && !request.body.reverse_proxy,
+    });
+    if (thinkingConfig?.thinkingBudget !== undefined && (!Number.isInteger(thinkingConfig.thinkingBudget) || thinkingConfig.thinkingBudget < 0)) {
+        return createProviderJsonResult({ error: { message: 'Invalid Google thinking budget.' } }, { status: 400, ok: false });
+    }
 
     const generationConfig = {
         stopSequences: request.body.stop,
@@ -1342,6 +1356,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
         responseMimeType: responseMimeType,
         responseSchema: responseSchema,
         seed: request.body.seed,
+        thinkingConfig,
     };
 
     function getGeminiBody() {
@@ -1354,8 +1369,6 @@ async function sendMakerSuiteRequest(request, onRetry) {
             'gemini-2.5-flash-image',
             'gemini-3-pro-image-preview',
         ];
-
-        const isThinkingConfigModel = m => (/^gemini-2.5-(flash|pro)/.test(m) && !/-image(-preview)?$/.test(m)) || (/^gemini-3-pro/.test(m));
 
         const noSearchModels = [
             'gemini-2.0-flash-lite',
@@ -1400,23 +1413,6 @@ async function sendMakerSuiteRequest(request, onRetry) {
             tools.push({ function_declarations: functionDeclarations });
         }
 
-        if (isThinkingConfigModel(model)) {
-            const thinkingConfig = { includeThoughts: includeReasoning };
-
-            const thinkingBudget = calculateGoogleBudgetTokens(generationConfig.maxOutputTokens, reasoningEffort, model);
-            if (Number.isInteger(thinkingBudget)) {
-                thinkingConfig.thinkingBudget = thinkingBudget;
-            }
-
-            // Vertex doesn't allow mixing disabled thinking with includeThoughts
-            if (useVertexAi && thinkingBudget === 0 && thinkingConfig.includeThoughts) {
-                console.info('Thinking budget is 0, but includeThoughts is true. Thoughts will not be included in the response.');
-                thinkingConfig.includeThoughts = false;
-            }
-
-            generationConfig.thinkingConfig = thinkingConfig;
-        }
-
         let body = {
             contents: prompt.contents,
             safetySettings: safetySettings,
@@ -1445,11 +1441,12 @@ async function sendMakerSuiteRequest(request, onRetry) {
         delete body.generationConfig.topP;
         delete body.generationConfig.topK;
     }
-    const legacyModel = requiresLegacyGoogleApi(model) || (compatible && (Boolean(request.body.reverse_proxy) || useVertexAi && request.body.vertexai_region && request.body.vertexai_region !== 'global'));
+    const requiresThinkingBudget = thinkingConfig?.thinkingBudget !== undefined && !interactionThinkingConfig;
+    const legacyModel = requiresLegacyGoogleApi(model) || requiresThinkingBudget || (compatible && (Boolean(request.body.reverse_proxy) || useVertexAi && request.body.vertexai_region && request.body.vertexai_region !== 'global'));
     let interactionBody;
     if (!legacyModel) {
         try {
-            interactionBody = toGoogleInteraction(body, model, stream, request.body.messages);
+            interactionBody = toGoogleInteraction(body, model, stream, request.body.messages, interactionThinkingConfig);
         } catch (error) {
             if (!compatible) return createProviderJsonResult({ error: { message: error.message } }, { status: 400, ok: false });
         }
@@ -1621,7 +1618,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
             const candidates = generateResponseJson?.candidates;
             if (!candidates || candidates.length === 0) {
                 let message = `${apiName} API returned no candidate`;
-                console.warn(message, generateResponseJson);
+                console.warn(message);
                 if (generateResponseJson?.promptFeedback?.blockReason) {
                     message += `\nPrompt was blocked due to : ${generateResponseJson.promptFeedback.blockReason}`;
                 }
@@ -1631,12 +1628,12 @@ async function sendMakerSuiteRequest(request, onRetry) {
             const responseContent = candidates[0].content ?? candidates[0].output;
             const functionCall = (candidates?.[0]?.content?.parts ?? []).some(part => part.functionCall);
             const inlineData = (candidates?.[0]?.content?.parts ?? []).some(part => part.inlineData);
-            console.debug(`${apiName} response:`, util.inspect(generateResponseJson, { depth: 5, colors: true }));
+            console.debug(`${apiName} response:`, { candidatesCount: candidates.length });
 
             const responseText = typeof responseContent === 'string' ? responseContent : responseContent?.parts?.filter(part => !part.thought)?.map(part => part.text)?.join('\n\n');
             if (!responseText && !functionCall && !inlineData) {
                 let message = `${apiName} Candidate text empty`;
-                console.warn(message, generateResponseJson);
+                console.warn(message);
                 return createProviderJsonResult({ error: { message } }, { ok: false });
             }
 
