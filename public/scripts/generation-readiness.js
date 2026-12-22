@@ -37,8 +37,8 @@ export async function waitForGenerationReadiness({ isActive, getGenerationId, si
     return getGenerationId();
 }
 
-/** Waits for foreground completion and group cleanup under one deadline. */
-export async function waitForGenerationSettlement({ foregroundPromise, isGroupActive, timeout, interval = 25 }) {
+/** Waits for foreground completion and owning group or swipe cleanup under one deadline. */
+export async function waitForGenerationSettlement({ foregroundPromise, isCleanupActive, timeout, interval = 25 }) {
     const deadline = Date.now() + Math.max(0, timeout);
     if (foregroundPromise) {
         const remaining = deadline - Date.now();
@@ -47,7 +47,7 @@ export async function waitForGenerationSettlement({ foregroundPromise, isGroupAc
         }
     }
 
-    while (isGroupActive()) {
+    while (isCleanupActive()) {
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
             return false;

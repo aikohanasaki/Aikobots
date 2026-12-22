@@ -55,7 +55,7 @@ describe('generation readiness', () => {
         const foregroundPromise = new Promise((_, reject) => { finishForeground = reject; });
         const waiting = waitForGenerationSettlement({
             foregroundPromise,
-            isGroupActive: () => groupActive,
+            isCleanupActive: () => groupActive,
             timeout: 100,
             interval: 1,
         });
@@ -69,7 +69,7 @@ describe('generation readiness', () => {
     it('times out while group cleanup remains active', async () => {
         const waiting = waitForGenerationSettlement({
             foregroundPromise: Promise.resolve(),
-            isGroupActive: () => true,
+            isCleanupActive: () => true,
             timeout: 10,
             interval: 1,
         });

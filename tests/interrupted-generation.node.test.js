@@ -28,7 +28,7 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
         power_user: { streaming_fps: 30, trim_sentences: true, auto_swipe: true, strip_ai_thinking_from_response: strip,
             allow_name1_display: true, allow_name2_display: true,
             reasoning: { auto_parse: true, prefix: '<think>', suffix: '</think>' } },
-        chat: [structuredClone(original)], selected_group: null, scrollLock: true,
+        chat: [structuredClone(original)], chatLoadState: {}, selected_group: null, scrollLock: true,
         getActiveChatIdentity: () => ({ groupId: '', characterId: '0', chatId: 'synthetic-chat' }),
         name1: 'User', name2: 'Assistant', t: strings => strings.join(''),
         getStoppingStrings: () => [], getRegexedString: text => text, regex_placement: {},
@@ -265,7 +265,7 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
                 isChatSynchronized: () => true,
                 console: { warn: (...args) => warnings.push(args) },
                 streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
-                chat: structuredClone(committedChat), // Optimistic local markers do not prove persistence.
+                chatLoadState: {}, chat: structuredClone(committedChat), // Optimistic local markers do not prove persistence.
                 AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', AIKOBOTS_SWIPE_UUID_KEY: 'uuid', GENERATION_RECOVERY_MARKER_KEY: 'generation',
                 t: strings => strings.join(''), toastr: { warning() {} },
                 findGenerationRecoveryForCurrentChat: async () => pending,
@@ -582,7 +582,7 @@ test('unsafe recovery targets open conflict resolution without cancellation or e
         const pending = { generationId: 'job', chatIdentity: {}, anchorMessageUuid: reason === 'RECOVERY_ANCHOR_CHANGED' ? 'stale' : 'anchor',
             swipeTarget: reason === 'RECOVERY_SWIPE_CHANGED' ? { messageId: 0 } : null };
         const context = vm.createContext({
-            chat, AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
+            chat, chatLoadState: {}, AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false,
             pendingGenerationRecoveryPromise: null, pausedGenerationRecoveries: new Map(),
             findGenerationRecoveryForCurrentChat: async () => pending,
             isSameGenerationRecoveryChatIdentity: () => true, getGenerationRecoveryChatIdentity: () => ({}),
@@ -598,22 +598,67 @@ test('unsafe recovery targets open conflict resolution without cancellation or e
     }
 });
 
-test('session locking and programmatic stops preserve their cause on both abort signals', () => {
-    for (const reason of ['SESSION_LOCKED', 'SCRIPT_STOP', 'USER_STOP', 'APPLICATION_ABORT']) {
-        const env = setup();
-        const controller = new AbortController();
-        const context = env.context;
+test('session takeover parks streaming and polling without cancelling or clearing recovery', async () => {
+    for (const streaming of [true, false]) {
+        const { context, processor, calls } = setup();
         Object.assign(context, {
-            streamingProcessor: env.processor, abortController: controller, hideStopButton() {},
-            document: { body: { classList: { toggle() {} } } }, ensureActiveSessionLockModal: () => ({}),
+            streamingProcessor: streaming ? processor : null, abortController: new AbortController(),
+            ensureActiveSessionLockModal: () => ({}), chatSaveDirty: true, getActiveChatRevisionKey: () => 'source',
             updateActiveSessionReadOnlyControls() {}, activeSessionVerifyTimer: null, recoveryPopup: null,
             stopActiveSessionHeartbeat() {}, is_send_press: true, isActiveSessionLocked: false,
             ACTIVE_SESSION_LOCK_MESSAGE: 'Read-only', translate: value => value,
+            usesDetachedGeneration: true, generationId: 'job', getRequestHeaders: () => ({}),
+            cancelGenerationWithConfirmation: () => calls.push('cancel'),
         });
-        vm.runInContext(declaration(script, 'export function stopGeneration(') + '\n'
-            + declaration(script, 'function setActiveSessionLocked('), context);
-        if (reason === 'SESSION_LOCKED') context.setActiveSessionLocked(true);
-        else if (reason === 'APPLICATION_ABORT') context.stopGeneration();
+        const listener = openai.slice(openai.indexOf('const cancelGeneration = () =>'), openai.indexOf('const googleRetry = createGoogleRetryNotice()'));
+        assert.ok(listener.includes("signal.addEventListener('abort'"));
+        vm.runInContext([
+            declaration(script, 'function parkGenerationDelivery('),
+            declaration(script, 'function setActiveSessionLocked('),
+            `function watchDelivery(signal) { ${listener} }`,
+        ].join('\n'), context);
+        if (streaming) {
+            context.watchDelivery(AbortSignal.any([context.abortController.signal, processor.abortController.signal]));
+            processor.generator = async function* () {
+                yield { text: 'Partial' };
+                context.setActiveSessionLocked(true);
+                yield { text: 'Buffered' };
+            };
+            processor.generator.generationId = 'job';
+            await processor.generate();
+            assert.equal(processor.detachedRecoveryParked, true);
+            assert.equal(processor.interrupted, false);
+        } else {
+            Object.assign(context, {
+                foregroundGenerationPromise: null, foregroundGenerationId: '', foregroundGenerationReadiness: { notify() {} },
+                takeDeferredTemporaryGenerationAttempt() {}, createTemporaryGenerationAttempt() {},
+                finalizeTemporaryGenerationAttempt() {}, deferTemporaryGenerationAttempt() {},
+                setGenerationPreflightIndicator() {}, beginMobileBackgroundAudioGeneration: () => () => {},
+                generateInternal: async (_type, { signal }) => {
+                    context.watchDelivery(signal);
+                    context.foregroundGenerationId = 'job';
+                    context.setActiveSessionLocked(true);
+                    // Polling attaches the job ID to errors raised during a result fetch.
+                    throw Object.assign(signal.reason, { generationId: 'job' });
+                },
+            });
+            vm.runInContext(declaration(script, 'export async function Generate('), context);
+            assert.equal((await context.Generate('normal')).generationParked, true);
+        }
+        assert.equal(context.isActiveSessionLocked, true);
+        assert.equal(context.pausedGenerationRecoveries.has('job'), false);
+        assert.deepEqual(calls.filter(call => ['cancel', 'clear', 'ack', 'append', 'reload'].includes(call)), []);
+    }
+});
+
+test('programmatic stops preserve their cause on both abort signals', () => {
+    for (const reason of ['SCRIPT_STOP', 'USER_STOP', 'APPLICATION_ABORT']) {
+        const env = setup();
+        const controller = new AbortController();
+        const context = env.context;
+        Object.assign(context, { streamingProcessor: env.processor, abortController: controller, hideStopButton() {} });
+        vm.runInContext(declaration(script, 'export function stopGeneration('), context);
+        if (reason === 'APPLICATION_ABORT') context.stopGeneration();
         else context.stopGeneration(reason);
         assert.equal(controller.signal.reason.generationCancellationCode, reason);
         assert.equal(env.processor.abortController.signal.reason.generationCancellationCode, reason);
@@ -831,11 +876,76 @@ test('navigation requires confirmation for protected work and rechecks its desti
     }
 });
 
-test('portrait switches park an admitted reply before loading the next chat without requiring patron access', async () => {
-    for (const [sourceGroup, destination, streaming] of [
+/** Pause navigation between stream cancellation and swipe cleanup. */
+async function startSwipeNavigation() {
+    const { context, processor, calls } = setup({ type: 'swipe' });
+    const controller = processor.abortController;
+    context.chat[0].swipe_id = 1;
+    context.chat[0].mes = context.chat[0].swipes[1] = 'partial';
+    context.document.body = { dataset: {} };
+    Object.assign(context, {
+        is_send_press: true, is_group_generating: false, foregroundGenerationId: 'job',
+        foregroundGenerationReadiness: {}, waitForGenerationReadiness, waitForGenerationSettlement,
+        streamingProcessor: processor, isChatSaving: false, chatSaveDirty: false,
+        hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false,
+        pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false,
+        isChatSynchronized: () => true, blockMessageEditNavigation: () => false,
+        swipeState: 1, SWIPE_STATE: { SWIPING: 1, NONE: 0 }, willGenerateSwipe: true,
+        showSwipeButtons: () => calls.push('released'), resumeChatRecovery() {}, setTimeout,
+        resumeChatSaveAfterSwipeGeneration: () => calls.push('save'),
+        clearChat: ({ flushPendingSave }) => calls.push(flushPendingSave ? 'flush' : 'clear'),
+    });
+    context.generation = context.foregroundGenerationPromise = new Promise(resolve => {
+        controller.signal.addEventListener('abort', () => {
+            context.is_send_press = false;
+            context.chatLoadState.parkedStreamKey = 'source';
+            resolve(controller.signal.reason);
+        });
+    });
+    vm.runInContext([
+        declaration(script, 'function hasActiveSwipeOperation('),
+        declaration(script, 'function parkGenerationDelivery('),
+        declaration(script, 'function blockParkingForPendingWrites('),
+        declaration(script, 'async function parkForegroundGeneration('),
+        declaration(script, 'export function isGenerating('),
+        declaration(script, 'export async function clearChatForNavigation('),
+        'function recoverParkedStream() {}',
+        script.slice(script.indexOf('    async function endSwipe('), script.indexOf('    async function standardSwipe(')),
+    ].join('\n'), context);
+    const navigation = context.clearChatForNavigation({ parkGeneration: true });
+    await context.generation;
+    // The swipe animation can finish after foreground delivery has stopped.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, []);
+    return { context, calls, navigation };
+}
+
+test('parking waits for swipe cleanup without saving a materialized partial slot', async () => {
+    const { context, calls, navigation } = await startSwipeNavigation();
+    await context.endSwipe();
+    assert.equal(await navigation, true);
+    assert.equal(context.document.body.dataset.swiping, undefined);
+    assert.deepEqual(calls, ['released', 'clear']);
+});
+
+test('navigation keeps edits and saves started during swipe cleanup', async () => {
+    for (const change of ['draft', 'save']) {
+        const { context, calls, navigation } = await startSwipeNavigation();
+        if (change === 'draft') context.blockMessageEditNavigation = () => true;
+        else context.chatSaveDirty = true;
+        await context.endSwipe();
+        assert.equal(await navigation, false, change);
+        assert.deepEqual(calls, change === 'draft' ? ['released'] : ['released', 'pending-notice']);
+    }
+});
+
+test('portrait switches park without patron access and restore the source if the destination changes', async () => {
+    for (const [sourceGroup, destination, streaming, replaceDestination] of [
         [null, 'character', true],
         ['source-group', 'character', false],
         [null, 'group', true],
+        [null, 'character', true, true],
+        ['source-group', 'group', true, true],
     ]) {
         const { context, processor, calls } = setup();
         const controller = processor.abortController;
@@ -852,6 +962,7 @@ test('portrait switches park an admitted reply before loading the next chat with
             clearChat: async ({ flushPendingSave }) => {
                 assert.equal(flushPendingSave, false);
                 assert.equal(context.is_send_press || context.is_group_generating, false);
+                context.chatLoadState = {};
                 calls.push('clear chat');
             },
             discardTemporaryCharacterChat() {}, cancelTtsPlay() {}, resetSelectedGroup() {}, setCharacterId() {},
@@ -861,14 +972,55 @@ test('portrait switches park an admitted reply before loading the next chat with
         const stopped = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
         processor.generator = async function* () {
             await stopped;
+            if (replaceDestination) {
+                context.characters[1] = { ...context.characters[1] };
+                context.groups[0] = { ...context.groups[0] };
+            }
             // Delivery can already have another token buffered when navigation parks the stream.
             yield { text: 'buffered' };
         };
         processor.generator.generationId = 'job';
         context.unblockGeneration = () => { context.is_send_press = false; };
         context.foregroundGenerationPromise = (streaming ? processor.generate() : stopped.then(context.unblockGeneration))
-            .then(() => { context.is_group_generating = false; calls.push('settled'); });
+            .then(async () => {
+                context.streamingProcessor = null;
+                // Discovery can finish before the group wrapper settles and navigation revalidates.
+                if (sourceGroup && replaceDestination) await context.resumePendingGenerationForCurrentChat();
+                context.is_group_generating = false;
+                calls.push('settled');
+            });
+        const pending = { generationId: 'job', type: 'normal', anchorMessageUuid: 'anchor', outputMessageUuid: 'message' };
+        let refresh;
+        Object.assign(context, {
+            AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', isActiveSessionLocked: false, recovery: null,
+            pendingGenerationRecoveryPromise: null, findGenerationRecoveryForCurrentChat: async () => pending,
+            getGenerationRecoveryChatIdentity: () => ({}), isSameGenerationRecoveryChatIdentity: () => true,
+            setTimeout: callback => { refresh = callback; },
+            showRecoveryWarning() {}, chatRevisionOperationQueue: Promise.resolve(), chat_metadata: {},
+            recoveryDrafts: () => [], hasRecoveryWork: () => false, hasActiveSwipeOperation: () => false,
+            clearPendingStreamingSqliteMutation: () => { context.isPendingStreamingSqliteMutationActive = () => false; },
+            getChatSaveRevision: () => 1, getInitialChatDisplayCount: () => 10, isViewingLiveTail: () => true,
+            fetchChunkedChat: async () => ({ revisionChatKey: 'source', chat_revision: 1, messages: [{ uuid: 'anchor' }] }),
+            chunkedPayloadIncludesLatestTail: () => true, validateChunkedChatPayload: payload => payload,
+            reloadChatMutex: new SimpleMutex(async ({ replacement }) => {
+                calls.push('reload');
+                context.chat = replacement.messages;
+                context.chatLoadState = {};
+                return true;
+            }),
+            reviewStmbOperations() {}, Generate: async () => calls.push('replay'),
+        });
+        context.toastr.success = () => {};
+        context.toastr.error = () => calls.push('refresh failed');
         vm.runInContext([
+            declaration(script, 'export function isChatSynchronized('),
+            declaration(script, 'function requireChatRecovery('),
+            declaration(script, 'async function recoverChat('),
+            declaration(script, 'function isGenerationRecoveryApplied('),
+            declaration(script, 'async function resumePendingGenerationForCurrentChat('),
+            declaration(script, 'function recoverParkedStream('),
+            declaration(script, 'function parkGenerationDelivery('),
+            declaration(script, 'function blockParkingForPendingWrites('),
             declaration(script, 'async function parkForegroundGeneration('),
             declaration(script, 'export function isGenerating('),
             declaration(script, 'export async function clearChatForNavigation('),
@@ -884,6 +1036,26 @@ test('portrait switches park an admitted reply before loading the next chat with
         assert.equal(controller.signal.reason?.generationParked, true);
         assert.equal(controller.signal.reason.discardEphemeralMessage, true);
         if (streaming) assert.equal(processor.detachedRecoveryParked, true);
+        if (replaceDestination) {
+            assert.equal(context.isChatSynchronized(), false);
+            await context.resumePendingGenerationForCurrentChat();
+            assert.deepEqual(calls, ['settled'], 'the local output UUID must never acknowledge a parked job');
+            const recover = context.recoverChat;
+            let recoveryTask;
+            context.recoverChat = state => { recoveryTask = recover(state); };
+            const fetchTail = context.fetchChunkedChat;
+            context.fetchChunkedChat = async () => { throw new Error('offline'); };
+            refresh();
+            await recoveryTask;
+            await context.resumePendingGenerationForCurrentChat();
+            assert.deepEqual(calls, ['settled', 'refresh failed']);
+            context.fetchChunkedChat = fetchTail;
+            await recover(context.recovery);
+            await context.pendingGenerationRecoveryPromise;
+            assert.deepEqual(calls, ['settled', 'refresh failed', 'reload', 'replay']);
+            continue;
+        }
+        assert.equal(refresh, undefined);
         assert.deepEqual(calls, ['settled', 'clear chat', destination]);
     }
 });

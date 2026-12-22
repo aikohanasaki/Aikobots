@@ -1130,6 +1130,7 @@ function getDefaultChatLoadState() {
         isHydrated: true,
         storageMode: 'unknown',
         hasLocalPristineGreeting: false,
+        parkedStreamKey: null,
     };
 }
 
@@ -3012,10 +3013,38 @@ function isCurrentWorkspaceTab(tab) {
         && current.chatId === tab.chatId);
 }
 
+/** Stop local delivery without sending a cancellation or clearing the recovery route. */
+function parkGenerationDelivery({ discardEphemeralMessage }) {
+    const controller = streamingProcessor?.abortController ?? abortController;
+    if (!controller || controller.signal.aborted) return false;
+    const parkedError = new Error('Generation delivery parked.');
+    parkedError.generationParked = true;
+    parkedError.discardEphemeralMessage = discardEphemeralMessage;
+    controller.abort(parkedError);
+    return true;
+}
+
+/** Restore the source only if navigation left its unsaved stream in place. */
+function recoverParkedStream() {
+    if (chatLoadState.parkedStreamKey && chatLoadState.parkedStreamKey === getActiveChatRevisionKey()) {
+        requireChatRecovery('changed');
+    }
+}
+
+/** Parking skips the normal save flush, so unrelated writes must finish first. */
+function blockParkingForPendingWrites() {
+    if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
+        || pendingSqliteAutoEditMessage || messageEditSaveInFlight) {
+        toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
+        return true;
+    }
+    return false;
+}
+
 /** Disconnects foreground delivery while leaving the detached provider job running. */
 async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}) {
     const deadline = Date.now() + 10_000;
-    if (!is_send_press && !is_group_generating) {
+    if (!is_send_press && !is_group_generating && !hasActiveSwipeOperation()) {
         return { ok: true, parked: false };
     }
 
@@ -3035,34 +3064,26 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
         }
 
         if (generationId) {
-            // Parking skips the normal save flush. Leave unrelated pending changes intact.
-            if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
-                || pendingSqliteAutoEditMessage || messageEditSaveInFlight) {
-                toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
-                return { ok: false, parked: false };
-            }
-            const controller = streamingProcessor?.abortController ?? abortController;
-            if (!controller || controller.signal.aborted) return { ok: false, parked: false };
-            const parkedError = new Error('Generation delivery parked.');
-            parkedError.generationRecoveryAvailable = true;
-            parkedError.generationParked = true;
-            parkedError.discardEphemeralMessage = discardEphemeralMessage;
-            controller.abort(parkedError);
-            parked = true;
+            if (blockParkingForPendingWrites()) return { ok: false, parked: false };
+            parked = parkGenerationDelivery({ discardEphemeralMessage });
+            if (!parked) return { ok: false, parked: false };
         }
     }
 
+    const foregroundPromise = foregroundGenerationPromise;
     const settled = await waitForGenerationSettlement({
-        foregroundPromise: foregroundGenerationPromise,
-        isGroupActive: () => is_group_generating,
+        foregroundPromise,
+        isCleanupActive: () => is_group_generating || hasActiveSwipeOperation(),
         timeout: deadline - Date.now(),
     });
     if (!settled) {
+        // The stream can observe the abort after the navigation deadline.
+        if (parked) void foregroundPromise?.then(recoverParkedStream, recoverParkedStream);
         console.warn('Generation did not settle while parking foreground delivery.');
         toastr.warning(t`Please wait for the current generation to complete.`);
         return { ok: false, parked };
     }
-    return { ok: true, parked };
+    return { ok: true, parked: parked || Boolean(chatLoadState.parkedStreamKey) };
 }
 
 async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
@@ -3101,6 +3122,7 @@ async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
         await openManageChatsOwnerChat({ type: 'character', id: characterId }, chatId, { discardCurrentChat });
     } finally {
         workspaceTabNavigationInProgress = false;
+        if (discardCurrentChat) recoverParkedStream();
         rememberCurrentChatWorkspaceTab();
     }
 }
@@ -3186,7 +3208,10 @@ async function closeChatWorkspaceTab(tab) {
         } else {
             await closeCurrentChat({ discardPending: discardCurrentChat });
         }
-        if (isCurrentWorkspaceTab(tab)) return;
+        if (isCurrentWorkspaceTab(tab)) {
+            if (discardCurrentChat) recoverParkedStream();
+            return;
+        }
         if (wasSynchronized && recovery?.state === 'failed') await acknowledgeGenerationRecovery(recovery.generationId);
     }
     removeChatWorkspaceTab(tab.key);
@@ -4290,8 +4315,9 @@ function setActiveSessionLocked(locked) {
             activeSessionVerifyTimer = null;
         }
         stopActiveSessionHeartbeat();
+        // Ownership has already changed, even if job admission is still in flight.
         if (is_send_press) {
-            stopGeneration('SESSION_LOCKED');
+            parkGenerationDelivery({ discardEphemeralMessage: true });
         }
         toastr.warning(ACTIVE_SESSION_LOCK_MESSAGE, translate('Read-only session'), { preventDuplicates: true });
     } else {
@@ -7436,10 +7462,11 @@ export async function clearChat({ flushPendingSave = true, authorization } = {})
     } else { console.debug('saw no avatars'); }
 
     setVisibleChatRange(null, null);
-    resetChatLoadState();
     setLatestItemizedPrompt(null);
     await saveItemizedPrompts(getCurrentChatId());
     refreshPromptInspectorButton();
+    // Keep the parked marker until the caller can replace the old messages.
+    resetChatLoadState();
 }
 
 /** Clear at an explicit navigation boundary, with separate consent for protected recovery work. */
@@ -7450,19 +7477,25 @@ export async function clearChatForNavigation({ flushPendingSave = true, allowRec
     }
     if (isChatSynchronized()) {
         if (blockMessageEditNavigation()) return false;
-        if (parkGeneration && isGenerating()) {
-            const result = await parkForegroundGeneration({ discardEphemeralMessage: true });
-            if (!result.ok || isGenerating() || !validateDestination()) return false;
-            // As with a tab switch, never flush a parked stream's placeholder into the chat.
-            if (result.parked) flushPendingSave = false;
-        }
         try {
+            if (parkGeneration && (isGenerating() || hasActiveSwipeOperation())) {
+                const result = await parkForegroundGeneration({ discardEphemeralMessage: true });
+                if (!result.ok || isGenerating() || !validateDestination() || blockMessageEditNavigation()) return false;
+                // As with a tab switch, never flush a parked stream's placeholder into the chat.
+                if (result.parked) {
+                    if (blockParkingForPendingWrites()) return false;
+                    flushPendingSave = false;
+                }
+            }
             await clearChat({ flushPendingSave });
             return true;
         } catch (error) {
             if (isChatSynchronized()) throw error;
             blockMessageEditNavigation();
             return false;
+        } finally {
+            // A successful clear resets the load state. Rejected navigation keeps the source.
+            if (parkGeneration) recoverParkedStream();
         }
     }
     if (!allowRecoveryDiscard) {
@@ -10422,8 +10455,12 @@ class StreamingProcessor {
         const ephemeralMessage = chat[this.messageId];
         const shouldRestoreAuthoritativeMessage = isPendingStreamingSqliteMutationActive();
         clearPendingStreamingSqliteMutation(ephemeralMessage, { result: CHAT_SAVE_RESULT.FAILED });
-        if (shouldRestoreAuthoritativeMessage && error?.discardEphemeralMessage !== true) {
-            await reloadCurrentChat({ flushPendingSave: false });
+        if (shouldRestoreAuthoritativeMessage) {
+            if (error?.discardEphemeralMessage === true) {
+                chatLoadState.parkedStreamKey = getActiveChatRevisionKey();
+            } else {
+                await reloadCurrentChat({ flushPendingSave: false });
+            }
         }
     }
 
@@ -12480,6 +12517,11 @@ async function resumePendingGenerationForCurrentChat({ retry = false, refreshed 
             || !isSameGenerationRecoveryChatIdentity(pending.chatIdentity, getGenerationRecoveryChatIdentity())) {
             return;
         }
+        // Parking can leave an uncommitted UUID visible until navigation clears the source.
+        if (chatLoadState.parkedStreamKey) {
+            recoverParkedStream();
+            return;
+        }
         if (pausedGenerationRecoveries.has(pending.generationId)) {
             if (!retry) return;
             // Local UUIDs may belong to an uncommitted partial response. Only a
@@ -12571,13 +12613,13 @@ export async function Generate(type, options = {}, dryRun = false) {
                 unblockGeneration(type);
                 pauseGenerationRecovery(error.generationId);
             }
-            if (error?.generationParked === true) {
-                deferTemporaryGenerationAttempt(temporaryGenerationAttempt, foregroundGenerationId);
-                return { generationParked: true };
-            }
             if (options?.composerSendAttempt && !options.composerSendAttempt.committed) {
                 const attempt = options.composerSendAttempt;
                 restoreRejectedSendDraft(attempt.messageText, attempt.attachmentDraft, attempt.chatIdentity, attempt);
+            }
+            if (error?.generationParked === true) {
+                deferTemporaryGenerationAttempt(temporaryGenerationAttempt, foregroundGenerationId);
+                return { generationParked: true };
             }
             throw error;
         } finally {
@@ -21277,13 +21319,19 @@ export async function swipe(event, direction, { source, repeated, message = chat
     }
 
     async function endSwipe(revert = false) {
+        let result;
         try {
             if (generation) {
                 document.body.dataset.swiping = 'true';
-                await generation;
+                result = await generation;
             }
         } catch (error) {
             console.warn(`Swipe failed, swiping back. ${error}`);
+        }
+
+        if (result?.generationParked) {
+            releaseSwipe(true);
+            return;
         }
 
         const clampedId = clamp(chat[mesId].swipe_id, 0, Math.max(0, chat[mesId].swipes.length - 1));
@@ -21342,10 +21390,15 @@ export async function swipe(event, direction, { source, repeated, message = chat
             }
         }
 
+        releaseSwipe();
+    }
+
+    /** Release the UI without resuming saves against a parked placeholder. */
+    function releaseSwipe(parked = false) {
         swipeState = SWIPE_STATE.NONE;
         delete document.body.dataset.swiping;
         showSwipeButtons();
-        resumeChatSaveAfterSwipeGeneration();
+        if (!parked) resumeChatSaveAfterSwipeGeneration();
         setTimeout(resumeChatRecovery, 0);
         if (willGenerateSwipe && !generation) {
             unblockGeneration('swipe');
@@ -21594,13 +21647,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
             syncSwipeToMes(mesId, originalSwipeId, chat[mesId]);
             await refreshRenderedMessage(mesId);
         }
-        swipeState = SWIPE_STATE.NONE;
-        delete document.body.dataset.swiping;
-        showSwipeButtons();
-        resumeChatSaveAfterSwipeGeneration();
-        if (willGenerateSwipe && !generation) {
-            unblockGeneration('swipe');
-        }
+        releaseSwipe();
     }
 }
 
