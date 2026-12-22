@@ -262,7 +262,8 @@ test('admission errors display fixed specific messages without exposing response
         formatProviderErrorMessage: error => error.message,
         toastr: { error() {} },
     });
-    vm.runInContext(section(openai, 'export function tryParseStreamingError(', 'function getResponseErrorMessage('), context);
+    vm.runInContext(section(openai, 'function isGoogle503(', 'function formatProviderErrorMessage(')
+        + section(openai, 'export function tryParseStreamingError(', 'function getResponseErrorMessage('), context);
     for (const [code, message] of [
         ['generation_cancelled', 'Generation was cancelled.'],
         ['generation_user_limit_reached', 'Your generation queue is full. Wait for an existing generation to finish and try again.'],

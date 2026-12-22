@@ -3,9 +3,12 @@ import { tmpdir } from 'node:os';
 import path, { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from '@jest/globals';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
+import * as nodeFetch from 'node-fetch';
 
 import { createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, requestGenerationCancellation } from '../src/generation-job-store.js';
 import { setConfigFilePath } from '../src/util.js';
@@ -17,7 +20,15 @@ const CONFIG_PATH = fs.existsSync(path.resolve(process.cwd(), 'config.yaml'))
 
 setConfigFilePath(CONFIG_PATH);
 
+const providerFetch = jest.fn();
+jest.unstable_mockModule('node-fetch', () => ({ ...nodeFetch, default: providerFetch }));
+jest.unstable_mockModule('../src/extensions/server-runtime.js', () => ({ runServerGenerationExtensions: async () => ({ aborted: false }) }));
+jest.unstable_mockModule('../src/prompting/chat-completion-assembly.js', () => ({
+    assembleChatCompletionPrompt: async () => ({ chat: [{ role: 'user', content: 'synthetic' }], messagesCount: 1 }),
+}));
+
 let createGeneration;
+let streamGeneration;
 let normalizeGenerationPreparation;
 let admitGenerationSnapshot;
 
@@ -64,6 +75,7 @@ beforeAll(async () => {
         layer.route?.path === '/generations'
         && layer.route.methods?.post,
     ).route.stack[0].handle;
+    streamGeneration = module.router.stack.find(layer => layer.route?.path === '/generations/:id/stream').route.stack[0].handle;
 });
 
 describe('server-first generation preparation', () => {
@@ -220,6 +232,50 @@ describe('server-first generation preparation', () => {
             expect(messages[0].swipe_info.slice(0, 2)).toEqual(anchor.swipe_info);
         }
     });
+
+    it.each(['live', 'before failure', 'during backoff'])('keeps the same Google retry budget with delivery %s', async mode => {
+        const { request, options } = await makeSource();
+        const preparation = makePreparation();
+        preparation.prompt_context = {};
+        Object.assign(preparation.provider_request, {
+            model: 'gemini-4-neon', chat_completion_source: 'makersuite', google_503_retries: 1,
+            reverse_proxy: 'https://synthetic.invalid', proxy_password: 'dummy',
+        });
+        const first = Promise.withResolvers();
+        const unavailable = () => new nodeFetch.Response('synthetic-private-error', { status: 503 });
+        providerFetch.mockReset().mockReturnValueOnce(first.promise).mockImplementationOnce(unavailable);
+        const admission = new MockResponse();
+        await createGeneration({ ...request, body: { generation_id: options.id, preparation } }, admission);
+        expect(admission.statusCode).toBe(202);
+
+        const readStream = async park => {
+            const response = new EventEmitter();
+            let events = '';
+            response.setHeader = response.end = () => {};
+            response.flushHeaders = () => {
+                if (park === 'before failure') response.emit('close');
+                if (park) first.resolve(unavailable());
+            };
+            response.write = chunk => {
+                events += chunk;
+                if (park === 'during backoff' && chunk.includes('googleRetry')) response.emit('close');
+            };
+            await streamGeneration({ ...request, params: { id: options.id }, get: () => '', query: {} }, response);
+            return events;
+        };
+        const live = await readStream(mode);
+        const deadline = Date.now() + 5000;
+        while (getGenerationJob(options.id, 'alice').state === 'running' && Date.now() < deadline) await delay(25);
+        expect(getGenerationJob(options.id, 'alice').state).toBe('failed');
+        const replay = await readStream();
+        expect(live.includes('googleRetry')).toBe(mode !== 'before failure');
+        expect(live.includes('[DONE]')).toBe(mode === 'live');
+        expect(providerFetch).toHaveBeenCalledTimes(2);
+        expect(replay.match(/googleRetry/g)).toHaveLength(1);
+        expect(replay).toContain('GOOGLE_503_EXHAUSTED');
+        expect(replay).toContain('"retry_count":1');
+        expect(replay).not.toContain('synthetic-private-error');
+    }, 15000);
 
     it('captures one snapshot before admission and acknowledges a retry after the source changes', async () => {
         const { preparation, request, filePath, options } = await makeSource();

@@ -4,7 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { waitForGenerationReadiness, waitForGenerationSettlement } from '../public/scripts/generation-readiness.js';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
-import { normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
+import { getSupersededFailedGenerationIds, normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const groupChats = fs.readFileSync(new URL('../public/scripts/group-chats.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -103,7 +103,8 @@ async function failStream(env, { text = '', state = {}, error = new Error('HTTP 
 
 test('503 retains an unfinished answer through production finalization and reload', async () => {
     const env = setup();
-    const text = await failStream(env, { text: 'A useful unfinished sentence' });
+    const error = Object.assign(new Error('HTTP 503'), { google503: true });
+    const text = await failStream(env, { text: 'A useful unfinished sentence', error });
     assert.equal(env.processor.interrupted, true);
     assert.equal(env.processor.isStopped, false);
     assert.equal(env.calls.includes('ack'), false);
@@ -705,7 +706,7 @@ test('recovery verifies omitted local jobs and never replays on a failed discove
         isSameGenerationRecoveryChatIdentity: (a, b) => a.chatId === b.chatId,
         listPendingGenerationCancellations: () => [], normalizePendingGeneration: record => record,
         savePendingGeneration() {}, clearPendingGeneration: id => cleared.push(id),
-        getRequestHeaders: () => ({}), pendingGenerationAdmissions: new Map(),
+        getRequestHeaders: () => ({}), pendingGenerationAdmissions: new Map(), pausedGenerationRecoveries: new Map(),
     });
     vm.runInContext(declaration(script, 'async function findGenerationRecoveryForCurrentChat('), context);
     assert.equal(await context.findGenerationRecoveryForCurrentChat(), null);
@@ -718,6 +719,63 @@ test('recovery verifies omitted local jobs and never replays on a failed discove
     context.fetchGenerationResponse = async () => Response.json({ id: 'job', resolved_at: Date.now(), recovery: null });
     assert.equal(await context.findGenerationRecoveryForCurrentChat(), null);
     assert.deepEqual(cleared, ['job']);
+});
+
+test('an empty Google 503 shows once without offering to discard or obscuring another failed job', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const onError = script.indexOf('    async function onError(exception) {');
+    for (const [stream, code, count, expected] of [
+        [true, 'GOOGLE_503_EXHAUSTED', 2, /HTTP 503 .*before streaming started\. The request was retried 2 times/],
+        [true, 'GOOGLE_STREAM_UNAVAILABLE', 0, /503 .*during streaming\. No automatic retries/],
+        [true, 'GOOGLE_STREAM_UNAVAILABLE', 1, /503 .*during streaming\. The request was retried once/],
+        [false, 'GOOGLE_503_EXHAUSTED', 0, /HTTP 503 .*before streaming started\. No automatic retries/],
+    ]) {
+        const { context, calls, processor, original, saved } = setup();
+        const errors = [];
+        const pending = { generationId: 'job', state: 'failed', serverRequestId: 'request', type: 'normal', stream,
+            chatCompletionSource: 'makersuite', chatIdentity: { chatId: 'chat' }, anchorMessageUuid: 'message', createdAt: 1 };
+        const jobs = [pending];
+        const error = { code, upstream_status: 503, retry_count: count };
+        const frames = Array.from({ length: count }, (_, i) => ({ x_sillytavern: { googleRetry: { attempt: i + 1, limit: count } } }));
+        frames.push({ error });
+        Object.assign(context, {
+            type: 'normal', t: String.raw, translate: text => text, console: { log() {}, error() {}, warn() {} },
+            streamingProcessor: null, is_send_press: false, isActiveSessionLocked: false, AIKOBOTS_MESSAGE_UUID_KEY: 'uuid',
+            getGenerationRecoveryChatIdentity: () => pending.chatIdentity, isSameGenerationRecoveryChatIdentity: () => true,
+            getServerGenerationRecoveries: async () => jobs, pendingGenerationRecoveryPromise: null,
+            listPendingGenerations: () => [], listPendingGenerationCancellations: () => [], savePendingGeneration() {},
+            pendingGenerationAdmissions: new Map(), recordGenerationAdmission() {}, beginOpenAIResponseMetadata: () => 'request',
+            checkQuotaError() {}, checkModerationError() {}, applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {},
+            attachOpenAIResponseMetadataOwner: target => target, getRequestHeaders: () => ({}),
+            createGoogleRetryNotice: () => ({ show: () => calls.push('retry notice'), clear() {} }),
+            getEventSourceStream: () => new TransformStream(),
+            createResumableGenerationResponse: () => ({ body: ReadableStream.from(frames.map(frame => ({ data: JSON.stringify(frame) }))) }),
+            waitForGenerationResult: async () => Response.json({ error }, { status: 502 }),
+            Generate: async (type, options) => {
+                calls.push('replay');
+                processor.generator = await context.sendOpenAIRequest(type, [], processor.abortController.signal, options).catch(context.onError);
+                await processor.generate();
+            },
+        });
+        context.toastr.error = message => errors.push(message);
+        vm.runInContext([
+            declaration(source, 'export async function consumeChatCompletionStream('),
+            declaration(openai, 'function isGoogle503('), declaration(openai, 'function formatProviderErrorMessage('),
+            declaration(openai, 'export function tryParseStreamingError('), declaration(openai, 'async function sendOpenAIRequest('),
+            script.slice(onError, script.indexOf('\n}', onError)),
+            declaration(script, 'function isGenerationRecoveryApplied('), declaration(script, 'async function findGenerationRecoveryForCurrentChat('),
+            declaration(script, 'async function resumePendingGenerationForCurrentChat('),
+        ].join('\n'), context);
+        await context.resumePendingGenerationForCurrentChat({ showPaused: true });
+        await context.resumePendingGenerationForCurrentChat({ showPaused: true });
+        await context.resumePendingGenerationForCurrentChat({ retry: true });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], expected);
+        assert.deepEqual(calls, stream ? ['replay', 'unblock', 'reload'] : ['replay', 'unblock']);
+        assert.deepEqual(saved(), original);
+        jobs.push({ ...pending, generationId: 'later', createdAt: 2 });
+        assert.equal((await context.findGenerationRecoveryForCurrentChat()).generationId, 'later');
+    }
 });
 
 test('replayed Google retry events stay out of reply text and terminal notifications', async () => {
@@ -1353,6 +1411,30 @@ test('portrait switches park without patron access and restore the source if the
         assert.equal(refresh, undefined);
         assert.deepEqual(calls, ['settled', 'clear chat', destination]);
     }
+});
+
+test('closing a failed tab also clears its earlier empty 503s and preserves uncertain output', async () => {
+    const failed = { state: 'failed', chatIdentity: { chatId: 'chat' }, createdAt: 1 };
+    const jobs = [
+        { ...failed, generationId: 'empty' }, { ...failed, generationId: 'partial' },
+        { ...failed, generationId: 'other', chatIdentity: { chatId: 'other' } },
+        { ...failed, generationId: 'latest', createdAt: 2 },
+    ];
+    const context = vm.createContext({
+        isChatSynchronized: () => true, isCurrentWorkspaceTab: () => false, is_send_press: false,
+        latestGenerationRecoveries: jobs, listPendingGenerations: () => [], getWorkspaceTabRecovery: () => jobs.at(-1),
+        getSupersededFailedGenerationIds, isValidAikobotsUuid: () => true, pausedGenerationRecoveries: new Map(),
+        getRequestHeaders: () => ({}), fetchGenerationResponse: async () => ({ ok: true }),
+        clearPendingGeneration() {}, removeChatWorkspaceTab() {}, renderChatWorkspaceTabs() {},
+    });
+    vm.runInContext([
+        declaration(script, 'function pauseGenerationRecovery('), declaration(script, 'function clearPausedGenerationRecovery('),
+        declaration(script, 'async function closeChatWorkspaceTab('), declaration(script, 'async function acknowledgeGenerationRecovery('),
+    ].join('\n'), context);
+    for (const id of ['empty', 'other', 'latest']) context.pauseGenerationRecovery(id, { emptyGoogle503: true });
+    await context.closeChatWorkspaceTab({ key: 'chat' });
+    assert.deepEqual(context.latestGenerationRecoveries.map(job => job.generationId), ['partial', 'other']);
+    assert.deepEqual([...context.pausedGenerationRecoveries.keys()], ['other']);
 });
 
 test('workspace tab closing leaves the tab and detached reply intact if navigation is cancelled', async () => {

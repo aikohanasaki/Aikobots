@@ -465,13 +465,27 @@ it.each([[502, 0], [503, 0], [502, 3]])('preserves provider diagnostics for %s w
     expect(result.body.error).toMatchObject({ code: 'SYNTHETIC_PROVIDER_ERROR', upstream_status: status });
 });
 
-it.each(['error', 'interaction.failed'])('forwards a sanitized Google 503 inside an open %s stream without resubmitting', async event_type => {
-    const error = { code: 503, status: 'UNAVAILABLE', message: 'synthetic-private-error' };
+it('reports zero retries for an Interactions HTTP 503 when retries are disabled', async () => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response('synthetic-private-error', { status: 503 }));
+    const result = await run('makersuite', false, { model: 'gemini-4-neon', google_503_retries: 0 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.body.error).toMatchObject({ code: 'GOOGLE_503_EXHAUSTED', upstream_status: 503, retry_count: 0, retryable: false });
+    expect(JSON.stringify(result.body)).not.toContain('synthetic-private-error');
+});
+
+it.each([
+    ['error', { code: 503 }, 0],
+    ['interaction.failed', { status: 'UNAVAILABLE' }, 0],
+    ['error', { code: 'service_unavailable' }, 1],
+])('forwards a sanitized Google 503 inside an open %s stream (%j) without resubmitting', async (event_type, fields, retries) => {
+    const error = { ...fields, message: 'synthetic-private-error' };
     const event = event_type === 'error' ? { event_type, error } : { event_type, interaction: { status: 'failed', error } };
+    if (retries) fetchMock.mockResolvedValueOnce(new nodeFetch.Response(null, { status: 503 }));
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response(`data: ${JSON.stringify(event)}\n\n`));
     const result = await run('makersuite', true, { model: 'gemini-4-neon', google_api_mode: 'latest' });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(retries + 1);
     expect(result.chunks.join('')).toContain('GOOGLE_STREAM_UNAVAILABLE');
+    expect(result.chunks.join('')).toContain(`"retry_count":${retries}`);
     expect(result.chunks.join('')).not.toContain('synthetic-private-error');
     expect(result.writableEnded).toBe(true);
 });

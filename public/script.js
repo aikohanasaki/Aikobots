@@ -10434,13 +10434,23 @@ class StreamingProcessor {
         return true;
     }
 
+    /** Check all output types before treating a failed stream as empty. */
+    hasNoStreamOutput() {
+        return !String(this.result || '').trim() && !this.receivedReasoning
+            && !this.images.length && !this.swipes.some(text => text?.trim())
+            && this.stopReason !== 'refusal' && !ToolManager.hasToolCalls(this.toolCalls);
+    }
+
     async onErrorStreaming(error = null) {
         const preserveDetachedGeneration = Boolean(this.generator?.generationId);
         const parkedDetachedGeneration = error?.generationParked === true;
         this.detachedRecoveryPending = preserveDetachedGeneration;
         this.detachedRecoveryParked = parkedDetachedGeneration;
         if (preserveDetachedGeneration && !parkedDetachedGeneration && this.generator?.generationId) {
-            pauseGenerationRecovery(this.generator.generationId, { unreadable: error?.generationResponseUnreadable === true });
+            pauseGenerationRecovery(this.generator.generationId, {
+                unreadable: error?.generationResponseUnreadable === true,
+                emptyGoogle503: error?.google503 && this.hasNoStreamOutput(),
+            });
         }
         if (preserveDetachedGeneration) {
             // Stop delivery, not provider work, even when rendering itself failed.
@@ -10568,10 +10578,7 @@ class StreamingProcessor {
             await iterator?.return?.();
         }
 
-        if (this.generator?.generationId && !String(this.result || '').trim()
-            && !this.receivedReasoning
-            && !this.images.length && !this.swipes.some(text => text?.trim())
-            && this.stopReason !== 'refusal' && !ToolManager.hasToolCalls(this.toolCalls)) {
+        if (this.generator?.generationId && this.hasNoStreamOutput()) {
             await this.onErrorStreaming({ generationResponseUnreadable: true });
             return this.result;
         }
@@ -12125,6 +12132,8 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
 
         if (streamingProcessor?.generator?.generationId) {
             await streamingProcessor.onErrorStreaming(exception);
+        } else if (exception?.google503 && exception.generationId) {
+            pauseGenerationRecovery(exception.generationId, { emptyGoogle503: true });
         }
         consumeOpenAIResponseData(streamingProcessor?.generator?.openAIRequestId ?? null);
         unblockGeneration(type);
@@ -12183,10 +12192,10 @@ async function acknowledgeGenerationRecovery(generationId, { supersedeFailures =
     }
 
     const recoveries = [...latestGenerationRecoveries, ...listPendingGenerations()];
-    const successfulRecovery = recoveries.find(recovery => recovery.generationId === generationId);
-    const supersededIds = supersedeFailures
-        ? [...new Set(getSupersededFailedGenerationIds(successfulRecovery, recoveries))]
-        : [];
+    const current = recoveries.find(recovery => recovery.generationId === generationId);
+    // Closing a failed tab can also clear earlier confirmed empty errors. Other failures may contain partial output.
+    const supersededIds = [...new Set(getSupersededFailedGenerationIds(current, recoveries))]
+        .filter(id => supersedeFailures || (current.state === 'failed' && pausedGenerationRecoveries.get(id) === false));
     const resolveRecovery = async id => {
         try {
             const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${id}/resolve`, {
@@ -12299,9 +12308,9 @@ async function findGenerationRecoveryForCurrentChat() {
             candidates.push(record);
         }
     }
-    // A failed attempt must not hide a later completed reply for the same chat.
+    // An already reported empty failure must not hide a later reply, including partial output.
     const pending = candidates.sort((a, b) => Number(a.state === 'failed') - Number(b.state === 'failed') || a.createdAt - b.createdAt)
-        .find(job => !listPendingGenerationCancellations().includes(job.generationId));
+        .find(job => pausedGenerationRecoveries.get(job.generationId) !== false && !listPendingGenerationCancellations().includes(job.generationId));
     return pending ? savePendingGeneration(pending) ?? pending : null;
 }
 
@@ -12446,6 +12455,7 @@ async function resolveGenerationConflict(pending) {
 let recoveryPopup = null;
 let retryRecoveryDiscovery = false;
 let pendingGenerationRecoveryPromise = null;
+// A notice pauses replay. null means dismissed but recoverable, false means a reported failure with no output.
 const pausedGenerationRecoveries = new Map();
 
 /** Clears the pending notification once recovery can proceed or was acknowledged. */
@@ -12455,9 +12465,14 @@ function clearPausedGenerationRecovery(generationId) {
     pausedGenerationRecoveries.delete(generationId);
 }
 
-/** Pauses automatic replay until connectivity returns or the user explicitly retries. */
-function pauseGenerationRecovery(generationId, { unreadable = false } = {}) {
-    if (!generationId || pausedGenerationRecoveries.get(generationId)) return;
+/** Pauses automatic replay, offering recovery only when the job could have output. */
+function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle503 = false } = {}) {
+    if (!generationId || pausedGenerationRecoveries.get(generationId) != null) return;
+    if (emptyGoogle503) {
+        // The provider toast already explained the failure. Keep the failed tab until superseded or closed.
+        pausedGenerationRecoveries.set(generationId, false);
+        return;
+    }
     const notice = toastr.warning(unreadable ? t`The response could not be decoded. Tap to retry recovery.` : t`Connection lost. The server may still be generating. Tap to reconnect.`, '', {
         timeOut: 0,
         extendedTimeOut: 0,

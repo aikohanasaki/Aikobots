@@ -910,6 +910,11 @@ function annotateErrorPayload(payload, {
         result.error.request_id = request.requestId;
     }
 
+    if (resolvedProvider === CHAT_COMPLETION_SOURCES.MAKERSUITE && stage === 'provider_response' && result.error.upstream_status === 503) {
+        result.error.retry_count = request?.googleRetryCount ?? 0;
+        result.error.retryable = false;
+    }
+
     return result;
 }
 
@@ -1573,6 +1578,13 @@ async function sendMakerSuiteRequest(request, onRetry) {
                     options.body = JSON.stringify(finalBody);
                     result = await fetchGoogle(interactionsUrl, options);
                 }
+            }
+            if (!useVertexAi && result.status === 503) {
+                // With retries disabled the fetch helper returns the original HTTP failure.
+                result.body?.destroy();
+                return createProviderJsonResult({
+                    error: { code: 'GOOGLE_503_EXHAUSTED', upstream_status: 503, message: 'Google AI Studio is temporarily unavailable. Please try again manually.' },
+                }, { status: 503, ok: false });
             }
             if (!result.ok) {
                 // Only a definitive unsupported endpoint/model/feature response can retry.
@@ -3520,7 +3532,7 @@ async function forwardFetchResponseWithWorldInfo(from, to, request, timedWorldIn
         if (!responseClosed && !to.writableEnded && !request.activeSessionOperation?.signal?.aborted) {
             const unavailable = request.body?.chat_completion_source === CHAT_COMPLETION_SOURCES.MAKERSUITE && error?.upstreamStatus === 503;
             const failure = unavailable
-                ? { code: 'GOOGLE_STREAM_UNAVAILABLE', upstream_status: 503, message: 'Google AI Studio is temporarily unavailable. Please try again manually.' }
+                ? { code: 'GOOGLE_STREAM_UNAVAILABLE', upstream_status: 503, retry_count: request.googleRetryCount ?? 0, message: 'Google AI Studio is temporarily unavailable. Please try again manually.' }
                 : { message: 'Generation failed.' };
             to.write(`data: ${JSON.stringify({ error: failure })}\n\n`);
             to.flush?.();
@@ -4136,6 +4148,7 @@ export async function handleChatCompletionsGenerate(request, response) {
             case CHAT_COMPLETION_SOURCES.MAKERSUITE:
             case CHAT_COMPLETION_SOURCES.VERTEXAI:
                 providerResult = await sendMakerSuiteRequest(request, (attempt, limit) => {
+                    request.googleRetryCount = attempt;
                     if (request.body.stream) {
                         response.write(`data: ${JSON.stringify({ x_sillytavern: { googleRetry: { attempt, limit } } })}\n\n`);
                         response.flush?.();

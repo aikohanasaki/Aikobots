@@ -1630,8 +1630,27 @@ function isTimeoutErrorCode(code) {
         .includes(String(code || '').toUpperCase());
 }
 
+/** Only a confirmed upstream failure qualifies, never a 503 from admission or delivery. */
+function isGoogle503(error) {
+    return error?.upstream_status === 503 && (error.code === 'GOOGLE_503_EXHAUSTED'
+        || error.code === 'GOOGLE_STREAM_UNAVAILABLE'
+        || (error.provider === chat_completion_sources.MAKERSUITE && error.stage === 'provider_response'));
+}
+
 function formatProviderErrorMessage(error, fallbackMessage) {
-    if (['GOOGLE_502_EXHAUSTED', 'GOOGLE_503_EXHAUSTED', 'GOOGLE_STREAM_UNAVAILABLE'].includes(error?.code)) {
+    if (isGoogle503(error)) {
+        const message = error.code === 'GOOGLE_STREAM_UNAVAILABLE'
+            ? t`Google AI Studio reported 503 (Service Unavailable) during streaming.`
+            : t`Google AI Studio returned HTTP 503 (Service Unavailable) before streaming started.`;
+        const count = error.retry_count;
+        // Older jobs have no count. The current setting may belong to a different request.
+        let retries = '';
+        if (count === 0) retries = t`No automatic retries were made.`;
+        else if (count === 1) retries = t`The request was retried once.`;
+        else if (Number.isInteger(count) && count >= 2 && count <= 5) retries = t`The request was retried ${count} times.`;
+        return [message, retries, t`Please try again manually.`].filter(Boolean).join(' ');
+    }
+    if (error?.code === 'GOOGLE_502_EXHAUSTED') {
         return t`Google AI Studio is temporarily unavailable. Please try again manually.`;
     }
     const message = String(error?.message || fallbackMessage || '').trim();
@@ -1742,7 +1761,9 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
         }
         const message = formatProviderErrorMessage(data.error, response.statusText || `HTTP ${response.status}`);
         !quiet && toastr.error(message, translate('Chat Completion API'));
-        throw new Error(message);
+        const error = new Error(message);
+        if (isGoogle503(data.error)) error.google503 = true;
+        throw error;
     }
 
     if (data.message) {
@@ -3413,7 +3434,12 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         if (data.error) {
             const message = formatProviderErrorMessage(data.error, response.statusText || t`Unknown error`);
             toastr.error(message, t`API returned an error`);
-            throw new Error(message);
+            const error = new Error(message);
+            if (usesDetachedGeneration && isGoogle503(data.error)) {
+                error.google503 = true;
+                error.generationId = generationId;
+            }
+            throw error;
         }
 
         if (cacheComparison && !signal.aborted) {

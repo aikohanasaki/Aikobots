@@ -110,7 +110,7 @@ export function streamGoogleInteraction(fetchResponse, onComplete) {
                 if (event.event_type === 'error' || event.event_type === 'interaction.failed' || event.interaction?.status === 'failed') {
                     const failure = event.error ?? event.interaction?.error;
                     const error = new Error('Google Interactions stream failed.');
-                    if (Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE') error.upstreamStatus = 503;
+                    if (failure?.code === 'service_unavailable' || Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE') error.upstreamStatus = 503;
                     throw error;
                 }
                 if (event.event_type === 'step.start') {
