@@ -10135,6 +10135,7 @@ class StreamingProcessor {
                 fromStreaming: true,
                 swipeTarget: this.swipeTarget,
                 messageUuid: this.generator?.outputMessageUuid || null,
+                replyOrigin: this.generator?.replyOrigin,
             });
             messageId = chat.length - 1;
             await this.#checkDomElements(messageId, continueOnReasoning);
@@ -12023,8 +12024,8 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         else {
             // Without streaming we'll be having a full message on continuation. Treat it as a last chunk.
             replyResult = originalType !== 'continue'
-                ? await saveReply({ type, getMessage, title, swipes, swipeReasoning, reasoning, reasoningSignature, imageUrls, openAIRequestId, swipeTarget, messageUuid: generationRecoveryContext?.outputMessageUuid })
-                : await saveReply({ type: 'appendFinal', getMessage, title, swipes, swipeReasoning, reasoning, reasoningSignature, imageUrls, openAIRequestId });
+                ? await saveReply({ type, getMessage, title, swipes, swipeReasoning, reasoning, reasoningSignature, imageUrls, openAIRequestId, swipeTarget, messageUuid: generationRecoveryContext?.outputMessageUuid, replyOrigin: data.replyOrigin })
+                : await saveReply({ type: 'appendFinal', getMessage, title, swipes, swipeReasoning, reasoning, reasoningSignature, imageUrls, openAIRequestId, replyOrigin: data.replyOrigin });
             ({ type, getMessage } = replyResult);
             if (originalType === 'continue' && isValidAikobotsUuid(generationId)) {
                 const targetMessage = chat[replyResult.messageId];
@@ -13518,12 +13519,13 @@ async function processImageAttachment(message, { imageUrls }) {
  * @property {string[]} [imageUrls] Links to images
  * @property {object?} [swipeTarget] Captured target for swipe generation
  * @property {string?} [messageUuid] Preassigned message identity for recoverable streaming appends
+ * @property {{api: string, model: string|null}} [replyOrigin] Provider and model captured from the generation request
  *
  * @typedef {object} SaveReplyResult
  * @property {string} type Type of generation
  * @property {string} getMessage Generated message
  */
-export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], swipeReasoning = [], reasoning = '', reasoningSignature = null, imageUrls = [], openAIRequestId = null, swipeTarget = null, messageUuid = null }) {
+export async function saveReply({ type, getMessage, fromStreaming = false, title = '', swipes = [], swipeReasoning = [], reasoning = '', reasoningSignature = null, imageUrls = [], openAIRequestId = null, swipeTarget = null, messageUuid = null, replyOrigin = null }) {
     // Backward compatibility
     if (arguments.length > 1 && typeof arguments[0] !== 'object') {
         console.trace('saveReply called with positional arguments. Please use an object instead.');
@@ -13578,6 +13580,7 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
     let mutation = 'update';
     let mutationMessageId = Math.max(0, chat.length - 1);
     const generationFinished = new Date();
+    const { api, model } = replyOrigin ?? { api: getGeneratingApi(), model: getGeneratingModel() };
     if (type === 'swipe') {
         const targetMessage = swipeTargetValidation.message;
         const slotResult = ensureSwipeTargetSlot(targetMessage, swipeTarget);
@@ -13597,8 +13600,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         targetMessage['gen_started'] = generation_started;
         targetMessage['gen_finished'] = generationFinished;
         targetMessage['send_date'] = getMessageTimeStamp();
-        targetMessage['extra']['api'] = getGeneratingApi();
-        targetMessage['extra']['model'] = getGeneratingModel();
+        targetMessage['extra']['api'] = api;
+        targetMessage['extra']['model'] = model;
         targetMessage['extra']['reasoning'] = reasoning;
         targetMessage['extra']['reasoning_duration'] = null;
         targetMessage['extra']['reasoning_signature'] = reasoningSignature;
@@ -13621,8 +13624,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         chat[chat.length - 1]['gen_started'] = generation_started;
         chat[chat.length - 1]['gen_finished'] = generationFinished;
         chat[chat.length - 1]['send_date'] = getMessageTimeStamp();
-        chat[chat.length - 1]['extra']['api'] = getGeneratingApi();
-        chat[chat.length - 1]['extra']['model'] = getGeneratingModel();
+        chat[chat.length - 1]['extra']['api'] = api;
+        chat[chat.length - 1]['extra']['model'] = model;
         chat[chat.length - 1]['extra']['reasoning'] = reasoning;
         chat[chat.length - 1]['extra']['reasoning_duration'] = null;
         chat[chat.length - 1]['extra']['reasoning_signature'] = reasoningSignature;
@@ -13645,8 +13648,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         chat[chat.length - 1]['gen_started'] = generation_started;
         chat[chat.length - 1]['gen_finished'] = generationFinished;
         chat[chat.length - 1]['send_date'] = getMessageTimeStamp();
-        chat[chat.length - 1]['extra']['api'] = getGeneratingApi();
-        chat[chat.length - 1]['extra']['model'] = getGeneratingModel();
+        chat[chat.length - 1]['extra']['api'] = api;
+        chat[chat.length - 1]['extra']['model'] = model;
         chat[chat.length - 1]['extra']['reasoning'] += reasoning;
         chat[chat.length - 1]['extra']['reasoning_signature'] = reasoningSignature;
         await processImageAttachment(chat[chat.length - 1], { imageUrls });
@@ -13673,8 +13676,8 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         chat[chat.length - 1]['name'] = name2;
         chat[chat.length - 1]['is_user'] = false;
         chat[chat.length - 1]['send_date'] = getMessageTimeStamp();
-        chat[chat.length - 1]['extra']['api'] = getGeneratingApi();
-        chat[chat.length - 1]['extra']['model'] = getGeneratingModel();
+        chat[chat.length - 1]['extra']['api'] = api;
+        chat[chat.length - 1]['extra']['model'] = model;
         chat[chat.length - 1]['extra']['reasoning'] = reasoning;
         chat[chat.length - 1]['extra']['reasoning_duration'] = null;
         chat[chat.length - 1]['extra']['reasoning_signature'] = reasoningSignature;

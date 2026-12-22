@@ -105,11 +105,12 @@ describe('server-first generation preparation', () => {
         expect(response.body.error.code).toBe('invalid_generation_preparation');
     });
 
-    it('rejects mismatched or unsupported recovery provider and transport metadata before admission', async () => {
+    it('rejects mismatched or unsupported recovery provider, model and transport metadata before admission', async () => {
         for (const recovery of [
             { chatCompletionSource: 'claude', stream: true },
             { chatCompletionSource: 'openai', stream: false },
             { chatCompletionSource: 'synthetic-unsupported-source', stream: true },
+            { chatCompletionSource: 'openai', stream: true, model: 'synthetic-mismatched-model' },
         ]) {
             const preparation = makePreparation();
             preparation.provider_request.chat_completion_source = 'openai';
@@ -121,6 +122,7 @@ describe('server-first generation preparation', () => {
             expect(response.statusCode).toBe(400);
             expect(response.body.error.code).toBe('invalid_generation_preparation');
             expect(JSON.stringify(response.body)).not.toContain('synthetic-unsupported-source');
+            expect(JSON.stringify(response.body)).not.toContain('synthetic-mismatched-model');
         }
     });
 

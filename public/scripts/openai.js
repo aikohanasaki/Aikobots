@@ -3133,6 +3133,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
 
     if (!resumedGeneration) stream = Boolean(generate_data.stream);
     const chatCompletionSource = resumedGeneration?.chatCompletionSource ?? generate_data?.chat_completion_source;
+    const model = resumedGeneration ? resumedGeneration.model : generate_data?.model;
+    const replyOrigin = { api: chatCompletionSource ?? '', model: model === undefined ? '' : model };
     const cacheComparison = !resumedGeneration && type !== 'quiet' && generate_data?.automatic_prompt_cache_mode === 'automatic'
         ? createAutomaticCacheComparison({
             requestId,
@@ -3186,7 +3188,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                     generationsUrl,
                     generationId,
                     generate_data,
-                    generationRecovery ? { ...generationRecovery, stream, canMultiSwipe, chatCompletionSource } : null,
+                    generationRecovery ? { ...generationRecovery, stream, canMultiSwipe, chatCompletionSource, model } : null,
                     signal,
                 )
                 : null;
@@ -3231,6 +3233,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                 stream,
                 canMultiSwipe,
                 chatCompletionSource,
+                model,
                 serverRequestId: created.request_id || '',
                 state: created.state || generationRecovery.state || 'queued',
             }, onGenerationReady);
@@ -3372,6 +3375,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         };
 
         attachOpenAIResponseMetadataOwner(streamData, requestId);
+        Object.defineProperty(streamData, 'replyOrigin', { value: replyOrigin });
         if (usesDetachedGeneration) {
             Object.defineProperty(streamData, 'generationId', {
                 value: generationId,
@@ -3391,6 +3395,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         const responseSource = chatCompletionSource ?? inferResponseSource(data);
         if (data && typeof data === 'object') {
             Object.defineProperty(data, 'chatCompletionSource', { value: responseSource, configurable: true });
+            Object.defineProperty(data, 'replyOrigin', { value: replyOrigin });
         }
         if (usesDetachedGeneration) {
             Object.defineProperty(data, 'generationId', {

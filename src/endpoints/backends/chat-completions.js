@@ -4964,6 +4964,9 @@ router.post('/generations', async function (request, response) {
                 || recovery.stream !== Boolean(preparation.providerRequest.stream))) {
             throw invalidGenerationPreparation();
         }
+        if (recovery?.model !== undefined && recovery.model !== preparation.providerRequest.model) {
+            throw invalidGenerationPreparation();
+        }
         const userHandle = getGenerationUserHandle(request);
         const limits = getGenerationJobLimits(request);
         let resolveAdmission;

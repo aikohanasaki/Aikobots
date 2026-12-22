@@ -206,6 +206,7 @@ describe('generation job store', () => {
                 stream: false,
                 canMultiSwipe: false,
                 chatCompletionSource: 'claude',
+                model: 'synthetic-model',
                 forceChid: null,
                 swipeTarget: null,
                 prompt: 'unexpected-field-sentinel',
@@ -217,7 +218,7 @@ describe('generation job store', () => {
         expect(listGenerationRecoveries('alice')).toEqual([
             expect.objectContaining({
                 id,
-                recovery: expect.objectContaining({ stream: false, chatCompletionSource: 'claude' }),
+                recovery: expect.objectContaining({ stream: false, chatCompletionSource: 'claude', model: 'synthetic-model' }),
                 resolvedAt: null,
             }),
         ]);

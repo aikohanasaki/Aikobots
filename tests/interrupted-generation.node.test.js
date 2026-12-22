@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { waitForGenerationReadiness, waitForGenerationSettlement } from '../public/scripts/generation-readiness.js';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
+import { normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const groupChats = fs.readFileSync(new URL('../public/scripts/group-chats.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -332,6 +333,133 @@ test('non-streaming recovery uses its saved provider and transport under a strea
     assert.equal(data.chatCompletionSource, 'claude');
     assert.equal(data.generationId, 'job');
     assert.equal(context.oai_settings.chat_completion_source, 'makersuite');
+
+    // A new detached request captures the finalized settings before delivery or navigation.
+    Object.assign(context, {
+        structuredClone,
+        uuidv4: () => 'job',
+        getRequestHeaders: () => ({}),
+        createDetachedGeneration: async (_url, _id, request, recovery) => {
+            assert.equal(request.model, 'synthetic-model');
+            assert.equal(recovery.model, request.model);
+            assert.equal(recovery.chatCompletionSource, 'custom');
+            return Response.json({ request_id: 'request', state: 'queued' });
+        },
+        recordGenerationAdmission: recovery => {
+            assert.equal(recovery.model, 'synthetic-model');
+            assert.equal(recovery.chatCompletionSource, 'custom');
+        },
+        parseChatCompletionLogprobs: () => null,
+    });
+    const fresh = await context.sendOpenAIRequest('normal', [], new AbortController().signal, {
+        generationRecovery: { chatIdentity: { chatId: 'synthetic' } },
+        preparedRequest: {
+            generateData: { model: 'synthetic-model', chat_completion_source: 'custom', stream: false, prompt_context: { generationSource: {} } },
+            stream: false, requestId: 'request',
+        },
+    });
+    assert.equal(fresh.replyOrigin.api, 'custom');
+    assert.equal(fresh.replyOrigin.model, 'synthetic-model');
+});
+
+test('recovered replies persist request attribution in message and swipe metadata across profile changes', async () => {
+    for (const stream of [true, false]) {
+        for (const active of ['makersuite', 'custom']) {
+            for (const model of ['gemini-4-neon', null, undefined]) {
+                const env = setup();
+                const context = env.context;
+                const recovery = normalizePendingGeneration({
+                    generationId: '11111111-1111-4111-8111-111111111111',
+                    anchorMessageUuid: '22222222-2222-4222-8222-222222222222',
+                    outputMessageUuid: '33333333-3333-4333-8333-333333333333',
+                    chatIdentity: { chatId: 'synthetic', characterAvatar: 'synthetic.png' },
+                    createdAt: Date.now(), stream, serverRequestId: 'request', chatCompletionSource: 'custom', model,
+                    state: 'completed',
+                });
+                const reply = 'Synthetic reply.';
+                context.power_user.auto_swipe = false;
+                Object.assign(context, {
+                    chat: [], chat_metadata: { tainted: true }, structuredClone,
+                    AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', generation_started: new Date(),
+                    this_chid: 0, characters: [], main_api: 'openai',
+                    oai_settings: { chat_completion_source: active, google_model: 'gemini-4-helium', custom_model: 'different-custom-model' },
+                    providerConfigs: { makersuite: { modelSetting: 'google_model' }, custom: { modelSetting: 'custom_model' } },
+                    beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
+                    recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
+                    getRequestHeaders: () => ({}), createResumableGenerationResponse: () => ({}),
+                    parseChatCompletionLogprobs: () => null,
+                    consumeChatCompletionStream: async (_response, options) => {
+                        const state = options.createState();
+                        const chunk = { choices: [{ delta: { content: reply } }] };
+                        const action = options.handleChunk(chunk, { state });
+                        const text = options.getReply(chunk, state);
+                        action.afterAccumulate({ text, state, swipes: [] });
+                        return { text };
+                    },
+                    waitForGenerationResult: async () => Response.json({ choices: [{ message: { content: reply } }] }),
+                    applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {},
+                    checkModerationError() {}, delay: async () => {},
+                    deactivateSendButtons() {}, hideSwipeButtons() {}, scrollChatToBottom() {},
+                    ensureMessageIdentity() {}, ensureSwipeIdentities() {}, getMessageTimeStamp: () => 1,
+                    processImageAttachment() {}, markChatRangeLoaded() {}, addOneMessage() {},
+                    normalizeActiveChatIdentities() {}, markPendingStreamingSqliteMutation() {}, statMesProcess() {},
+                    streamingProcessor: null, generationRecoveryContext: recovery, originalType: 'normal',
+                    type: 'normal', jsonSchema: null, extractTitleFromData: () => '',
+                    extractReasoningFromData: () => '', extractReasoningSignatureFromData: () => null,
+                    extractImagesFromData: () => [], extractMultiSwipeReasoning: () => [],
+                    isImpersonate: false, isContinue: false, canPerformToolCalls: false,
+                    temporaryGenerationAttempt: null, swipeTarget: null, abortController: null,
+                    transferGenerationToAutoContinue: () => false,
+                });
+                const start = script.indexOf('    async function onSuccess(data) {');
+                vm.runInContext([
+                    ...['export const chat_completion_sources =', 'function attachOpenAIResponseMetadataOwner(',
+                        'export function getChatCompletionModel(', 'export function getStreamingReply(', 'async function sendOpenAIRequest(']
+                        .map(signature => declaration(openai, signature)),
+                    ...['export function getGeneratingApi(', 'export function getGeneratingModel(',
+                        'export function extractMessageFromData(', 'function extractMultiSwipes(', 'export async function saveReply(',
+                        'export function syncMesToSwipe(', 'function synchronizeSwipeInfoExtra(']
+                        .map(signature => declaration(script, signature)),
+                    script.slice(start, script.indexOf('    /**\n     * Exception handler for finishGenerating', start)),
+                ].join('\n'), context);
+                const response = await context.sendOpenAIRequest('normal', [], new AbortController().signal, { generationRecovery: recovery });
+                if (stream) {
+                    env.processor.generator = response;
+                    env.processor.messageId = -1;
+                    const result = await env.processor.generate();
+                    await env.processor.onFinishStreaming(env.processor.messageId, result);
+                } else {
+                    await context.onSuccess(response);
+                }
+                const saved = env.saved();
+                assert.equal(saved.mes, reply);
+                for (const extra of [saved.extra, saved.swipe_info[0].extra]) {
+                    assert.equal(extra.api, 'custom');
+                    assert.equal(extra.model, model === undefined ? '' : model);
+                }
+                assert.equal(context.oai_settings.chat_completion_source, active);
+
+                // Exercise the remaining save branches with an existing reply and alternatives.
+                if (model === 'gemini-4-neon' && active === 'makersuite' && !stream) {
+                    context.parseReasoningInSwipes = () => {};
+                    context.applyReasoningToSwipeInfoArray = () => {};
+                    for (const type of ['continue', 'appendFinal', 'swipe', 'regenerate']) {
+                        const previous = context.chat.at(-1);
+                        Object.assign(previous.extra, { api: 'makersuite', model: 'gemini-4-helium' });
+                        await context.saveReply({
+                            type, getMessage: reply, replyOrigin: response.replyOrigin,
+                            swipeTarget: type === 'swipe' ? {} : null, swipes: ['Synthetic alternative.'],
+                        });
+                        const message = context.chat.at(-1);
+                        for (const extra of [message.extra, message.swipe_info[message.swipe_id].extra, message.swipe_info.at(-1).extra]) {
+                            assert.equal(extra.api, 'custom');
+                            assert.equal(extra.model, model);
+                        }
+                    }
+                }
+            }
+        }
+    }
 });
 
 test('unreadable non-streaming recovery pauses before placing or acknowledging a reply', async () => {

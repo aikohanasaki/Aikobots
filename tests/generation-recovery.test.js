@@ -42,12 +42,17 @@ function createRecord(createdAt = Date.now()) {
 }
 
 describe('pending generation recovery', () => {
-    it('retains the original provider and transport across storage recovery', () => {
+    it('retains the original provider, model and transport across storage recovery', () => {
         const storage = createStorage();
-        const record = { ...createRecord(), chatCompletionSource: 'makersuite', stream: false };
-        savePendingGeneration(record, storage);
-        expect(storage.getItem('aikobots.pending-generations.v2')).toContain('makersuite');
-        expect(listPendingGenerations(storage)[0]).toMatchObject({ chatCompletionSource: 'makersuite', stream: false });
+        for (const model of ['synthetic-model', null]) {
+            const record = { ...createRecord(), chatCompletionSource: 'makersuite', model, stream: false };
+            savePendingGeneration(record, storage);
+            expect(listPendingGenerations(storage)[0]).toMatchObject({ chatCompletionSource: 'makersuite', model, stream: false });
+        }
+        savePendingGeneration(createRecord(), storage);
+        expect(listPendingGenerations(storage)[0]).not.toHaveProperty('model');
+        savePendingGeneration({ ...createRecord(), model: { invalid: true } }, storage);
+        expect(listPendingGenerations(storage)[0]).not.toHaveProperty('model');
     });
     it('never persists startup request content and drops it on cancellation or acknowledgement', async () => {
         const storage = createStorage();

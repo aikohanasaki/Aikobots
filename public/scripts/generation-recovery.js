@@ -76,6 +76,7 @@ export function normalizePendingGeneration(value, now = Date.now()) {
         stream: value.stream !== false,
         canMultiSwipe: Boolean(value.canMultiSwipe),
         ...(typeof value.chatCompletionSource === 'string' && /^[a-z_]+$/.test(value.chatCompletionSource) ? { chatCompletionSource: value.chatCompletionSource } : {}),
+        ...(value.model === null || (typeof value.model === 'string' && value.model.length <= 1024) ? { model: value.model } : {}),
         serverRequestId: typeof value.serverRequestId === 'string' ? value.serverRequestId : '',
         forceChid: value.forceChid !== null && value.forceChid !== undefined && Number.isInteger(Number(value.forceChid))
             ? Number(value.forceChid)

@@ -151,6 +151,10 @@ function normalizeGenerationRecovery(value) {
     if (value.chatCompletionSource !== undefined && !Object.values(CHAT_COMPLETION_SOURCES).includes(value.chatCompletionSource)) {
         return null;
     }
+    if (value.model !== undefined && value.model !== null
+        && (typeof value.model !== 'string' || value.model.length > MAX_ROUTING_VALUE_LENGTH)) {
+        return null;
+    }
     const type = String(value.type || 'normal');
     const chatIdentity = value.chatIdentity;
     const anchorMessageUuid = String(value.anchorMessageUuid || '');
@@ -211,6 +215,7 @@ function normalizeGenerationRecovery(value) {
         stream: value.stream !== false,
         canMultiSwipe: Boolean(value.canMultiSwipe),
         ...(value.chatCompletionSource !== undefined ? { chatCompletionSource: value.chatCompletionSource } : {}),
+        ...(value.model !== undefined ? { model: value.model } : {}),
         forceChid,
         swipeTarget,
     };
