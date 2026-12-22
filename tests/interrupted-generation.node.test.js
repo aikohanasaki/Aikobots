@@ -567,7 +567,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         ['running', 'Connection interrupted. Your response is still pending. Tap to reconnect.', true],
         ['completed', 'Your response is ready. Tap to recover it.', true],
         ['cancel_requested', 'Generation cancellation is pending.', false],
-        ['cancelled', 'Generation was cancelled.', false],
+        ['cancelled', fallback, false],
         ['failed', 'Generation failed.', false],
         ['unknown', fallback, true],
         ['offline', fallback, true],
@@ -584,17 +584,20 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         const calls = [];
         let message;
         let onHidden;
-        let closeVisible = true;
+        const abandon = { addEventListener(name, fn) { this[name] = fn; } };
+        const label = {};
+        let refresh;
+        let serverState = state;
         let resolveStatus;
         const status = new Promise(resolve => { resolveStatus = resolve; });
         const notice = {
             find(selector) {
-                if (selector === '.toast-close-button') return {
-                    hide() { closeVisible = false; }, show() { closeVisible = true; },
-                };
                 assert.equal(selector, '.toast-message');
-                return { attr() {}, text(value) { message = value; } };
+                return this;
             },
+            text(value) { if (value === undefined) return message; message = value; },
+            prepend(element) { assert.equal(element, label); },
+            append(button) { assert.equal(button, abandon); },
             attr(name, value) { Object.assign(attrs, typeof name === 'string' ? { [name]: value } : name); return this; },
             removeAttr(name) { delete attrs[name]; return this; },
             on(name, callback) { handlers.set(name, callback); return this; },
@@ -607,12 +610,18 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         const context = vm.createContext({
             t: strings => strings.join(''),
             pausedGenerationRecoveries: new Map(),
+            document: { createElement: tag => tag === 'button' ? abandon : label },
+            setTimeout(callback) { refresh = callback; }, isActiveSessionLocked: false,
+            clearPendingGeneration() {}, latestGenerationRecoveries: [{ generationId: 'job' }, { generationId: 'other' }],
+            renderChatWorkspaceTabs() {}, POPUP_RESULT: { AFFIRMATIVE: 1 }, Popup: { show: { confirm: async () => 0 } },
+            cancelGenerationWithConfirmation: async id => { calls.push(id); return true; },
             toastr: { warning(text, _title, options) {
                 onHidden = options.onHidden;
                 message = text;
                 assert.equal(options.timeOut, 0);
                 assert.equal(options.extendedTimeOut, 0);
                 assert.equal(options.tapToDismiss, false);
+                assert.equal(options.closeButton, true);
                 return notice;
             }, clear(value) { assert.equal(value, notice); } },
             getRequestHeaders: () => ({ 'X-CSRF-Token': 'synthetic' }),
@@ -627,16 +636,17 @@ test('recovery toasts report server status without mutating jobs and preserve ac
                 return { ok: !['404', '503'].includes(state), json: async () => {
                     if (state === 'invalid-json') throw new SyntaxError('synthetic JSON');
                     return { id: state === 'wrong-id' ? 'other-job' : 'job',
-                        state: ['cleared', 'replaced'].includes(state) ? 'completed' : state };
+                        recovery: { chatIdentity: { chatId: 'synthetic-chat' } },
+                        state: ['cleared', 'replaced'].includes(state) ? 'completed' : serverState };
                 } };
             },
-            resumePendingGenerationForCurrentChat: async options => { assert.equal(options.retry, true); calls.push('retry'); },
+            resumePendingGenerationForCurrentChat: async options => { assert.equal(options.retry, true); assert.equal(options.generationId, 'job'); calls.push('retry'); },
         });
         vm.runInContext(declaration(script, 'function pauseGenerationRecovery(')
             + '\n' + declaration(script, 'function clearPausedGenerationRecovery('), context);
         context.pauseGenerationRecovery('job');
         assert.equal(message, fallback);
-        assert.equal(closeVisible, false);
+        assert.equal(abandon.hidden, true);
         context.pauseGenerationRecovery('job');
         assert.deepEqual(calls, ['lookup'], 'one lookup per pause');
         if (['cleared', 'replaced'].includes(state)) context.clearPausedGenerationRecovery('job');
@@ -645,8 +655,12 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(message, expected, state);
         assert.deepEqual(calls, ['lookup'], 'status alone never retries or mutates');
-        assert.equal(context.pausedGenerationRecoveries.has('job'), state !== 'cleared');
-        assert.equal(closeVisible, !retryable, state);
+        if (['cancelled', 'cleared', 'replaced'].includes(state)) {
+            onHidden();
+            assert.equal(context.pausedGenerationRecoveries.has('job'), state === 'replaced');
+            continue;
+        }
+        assert.equal(context.pausedGenerationRecoveries.has('job'), true);
         assert.equal(attrs.role, retryable ? 'button' : 'status');
         assert.equal(attrs.tabindex, retryable ? 0 : undefined);
         notice.trigger('click');
@@ -654,12 +668,23 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             target: notice, currentTarget: notice, key, preventDefault() { calls.push('prevent'); },
         });
         assert.deepEqual(calls, retryable ? ['lookup', 'retry', 'prevent', 'retry', 'prevent', 'retry'] : ['lookup']);
-        const entry = context.pausedGenerationRecoveries.get('job');
-        onHidden();
-        if (['cleared', 'replaced'].includes(state)) {
-            assert.equal(context.pausedGenerationRecoveries.get('job'), entry, 'late dismissal cannot change a cleared or replaced pause');
-            assert.equal(context.pausedGenerationRecoveries.has('job'), state !== 'cleared');
+        if (state === 'queued') {
+            serverState = 'cancelled';
+            await refresh();
+            assert.equal(context.pausedGenerationRecoveries.has('job'), false);
+        } else if (['completed', 'running', 'failed'].includes(state)) {
+            assert.equal(label.textContent, 'synthetic-chat');
+            assert.equal(abandon.hidden, false);
+            assert.equal(abandon.textContent, state === 'running' ? 'Cancel' : 'Discard response');
+            await abandon.click();
+            assert.equal(calls.includes('job'), false);
+            context.Popup.show.confirm = async () => 1;
+            await abandon.click();
+            assert.equal(calls.at(-1), 'job');
+            assert.equal(context.pausedGenerationRecoveries.has('job'), false);
+            assert.equal(context.latestGenerationRecoveries[0].generationId, 'other');
         } else {
+            onHidden();
             assert.equal(context.pausedGenerationRecoveries.has('job'), true, 'dismissal preserves the replay gate');
             assert.equal(context.pausedGenerationRecoveries.get('job'), null, 'dismissal releases the toast');
             calls.length = 0;
@@ -695,6 +720,25 @@ test('recovery verifies omitted local jobs and never replays on a failed discove
     assert.deepEqual(cleared, ['job']);
 });
 
+test('replayed Google retry events stay out of reply text and terminal notifications', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const notices = [];
+    const context = vm.createContext({
+        createGoogleRetryNotice: () => ({ show: progress => notices.push(progress.attempt), clear() {} }),
+    });
+    vm.runInContext(declaration(source, 'export async function consumeChatCompletionStream('), context);
+    for (const showGoogleRetry of [false, true]) {
+        const events = [{ x_sillytavern: { googleRetry: { attempt: 1, limit: 3 } } }, { text: 'OK' }];
+        const body = ReadableStream.from(events.map(event => ({ data: JSON.stringify(event) })));
+        const result = await context.consumeChatCompletionStream({ body }, {
+            showGoogleRetry, createEventStream: () => new TransformStream(), createState: () => ({}),
+            getReply: parsed => parsed.text,
+        });
+        assert.equal(result.text, 'OK');
+        assert.deepEqual(notices, showGoogleRetry ? [1] : []);
+    }
+});
+
 test('recovery preview only reads the existing result or stream', async () => {
     const context = vm.createContext({
         getRequestHeaders: () => ({}), readGenerationJson: response => response.json(),
@@ -706,6 +750,7 @@ test('recovery preview only reads the existing result or stream', async () => {
         createResumableGenerationResponse: options => options.url,
         consumeChatCompletionStream: async (url, options) => {
             assert.equal(url, '/api/backends/chat-completions/generations/job/stream');
+            assert.equal(options.showGoogleRetry, false);
             assert.equal(options.handleChunk({ x_sillytavern: {} }).skip, true);
             return { text: 'reply', swipes: [] };
         },

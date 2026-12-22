@@ -26,6 +26,7 @@ export function createGoogleRetryNotice() {
  *
  * @param {Response} response
  * @param {object} options
+ * @param {boolean} [options.showGoogleRetry] Show retry progress only during live delivery.
  * @param {() => { readable: ReadableStream, writable: WritableStream }} options.createEventStream
  * @param {() => any} options.createState
  * @param {(parsed: any, state: any) => string} options.getReply
@@ -67,7 +68,7 @@ export async function consumeChatCompletionStream(response, options) {
 
             const parsed = JSON.parse(rawData);
             if (parsed?.x_sillytavern?.googleRetry) {
-                googleRetry.show(parsed.x_sillytavern.googleRetry);
+                if (options.showGoogleRetry !== false) googleRetry.show(parsed.x_sillytavern.googleRetry);
                 continue;
             }
             googleRetry.clear();

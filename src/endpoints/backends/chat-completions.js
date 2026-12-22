@@ -3516,7 +3516,15 @@ async function forwardFetchResponseWithWorldInfo(from, to, request, timedWorldIn
         streamCompleted = !responseClosed;
         console.info('Streaming request finished');
     } catch (error) {
-        console.error('Streaming request failed', error);
+        // Once streaming starts, a second POST could duplicate an accepted generation.
+        if (!responseClosed && !to.writableEnded && !request.activeSessionOperation?.signal?.aborted) {
+            const unavailable = request.body?.chat_completion_source === CHAT_COMPLETION_SOURCES.MAKERSUITE && error?.upstreamStatus === 503;
+            const failure = unavailable
+                ? { code: 'GOOGLE_STREAM_UNAVAILABLE', upstream_status: 503, message: 'Google AI Studio is temporarily unavailable. Please try again manually.' }
+                : { message: 'Generation failed.' };
+            to.write(`data: ${JSON.stringify({ error: failure })}\n\n`);
+            to.flush?.();
+        }
     } finally {
         stopStreamHeartbeat(heartbeat);
         removeEmitterListener(responseSocket, 'close', onSocketClose);
@@ -5076,6 +5084,12 @@ router.get('/generations/active', function (request, response) {
     }
 });
 
+/** Terminal jobs can replay their final events even without assembly headers. */
+function isGenerationStreamReady(job) {
+    return Object.keys(job.responseHeaders || {}).length > 0
+        || ['completed', 'cancelled', 'failed'].includes(job.state);
+}
+
 router.get('/generations/:id', function (request, response) {
     const job = getGenerationJob(request.params.id, getGenerationUserHandle(request));
     if (!job) {
@@ -5084,6 +5098,7 @@ router.get('/generations/:id', function (request, response) {
     response.setHeader('Cache-Control', 'no-store');
     return response.send({
         id: job.id, state: job.state, request_id: job.requestId, resolved_at: job.resolvedAt,
+        streamReady: isGenerationStreamReady(job), ownerStale: isGenerationOwnerStale(job),
         recovery: job.recovery && !job.resolvedAt ? { ...job.recovery, createdAt: job.createdAt } : null,
     });
 });
@@ -5117,9 +5132,7 @@ router.get('/generations/:id/stream', async function (request, response) {
     let closed = false;
     response.on('close', () => { closed = true; });
     // The detached worker persists its safe headers atomically before provider dispatch.
-    while (!closed
-        && Object.keys(initial.responseHeaders || {}).length === 0
-        && !['completed', 'cancelled', 'failed'].includes(initial.state)) {
+    while (!closed && !isGenerationStreamReady(initial)) {
         if (isGenerationOwnerStale(initial)) {
             initial = finalizeStaleGenerationJob(
                 request.params.id,

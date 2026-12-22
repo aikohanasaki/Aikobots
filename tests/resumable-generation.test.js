@@ -34,7 +34,49 @@ describe('resumable generation stream', () => {
         } finally { abort.abort(); jest.useRealTimers(); }
     });
 
-    it('allows preparation longer than the retry budget when job status confirms it is running', async () => {
+    it('waits quietly through long preparation and connects once when ready', async () => {
+        jest.useFakeTimers();
+        const abort = new AbortController();
+        const job = { state: 'queued', streamReady: false };
+        const checkStatus = jest.fn().mockResolvedValue(job);
+        const fetchImpl = jest.fn().mockResolvedValue(sseResponse('data: [DONE]\n\n'));
+        const onRetry = jest.fn();
+        const result = createResumableGenerationResponse({
+            url: '/generation/stream', signal: abort.signal, getHeaders: () => ({}), fetchImpl, checkStatus, onRetry,
+        }).text();
+        try {
+            await jest.advanceTimersByTimeAsync(1000);
+            job.state = 'running';
+            await jest.advanceTimersByTimeAsync(200_000);
+            expect(fetchImpl).not.toHaveBeenCalled();
+            job.streamReady = true;
+            await jest.advanceTimersByTimeAsync(1000);
+            expect(await result).toContain('[DONE]');
+            expect(fetchImpl).toHaveBeenCalledTimes(1);
+            expect(onRetry).not.toHaveBeenCalled();
+            expect(jest.getTimerCount()).toBe(0);
+        } finally { abort.abort(); jest.useRealTimers(); }
+    });
+
+    it('stops polling immediately when cancelled during preparation', async () => {
+        jest.useFakeTimers();
+        const abort = new AbortController();
+        const fetchImpl = jest.fn();
+        const checkStatus = jest.fn().mockResolvedValue({ state: 'queued', streamReady: false });
+        try {
+            const result = createResumableGenerationResponse({
+                url: '/generation/stream', signal: abort.signal, getHeaders: () => ({}), fetchImpl, checkStatus,
+            }).text();
+            await jest.advanceTimersByTimeAsync(100);
+            abort.abort();
+            await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+            expect(checkStatus).toHaveBeenCalledTimes(1);
+            expect(fetchImpl).not.toHaveBeenCalled();
+            expect(jest.getTimerCount()).toBe(0);
+        } finally { jest.useRealTimers(); }
+    });
+
+    it('allows long preparation on workers without readiness metadata', async () => {
         jest.useFakeTimers();
         const abort = new AbortController();
         let attempts = 0;
@@ -48,13 +90,16 @@ describe('resumable generation stream', () => {
         try {
             await jest.advanceTimersByTimeAsync(220_000);
             expect(await result).toContain('[DONE]');
-            expect(checkStatus).toHaveBeenCalledTimes(13);
+            expect(checkStatus).toHaveBeenCalledTimes(14);
             expect(abort.signal.aborted).toBe(false);
             expect(jest.getTimerCount()).toBe(0);
         } finally { abort.abort(); jest.useRealTimers(); }
     });
 
-    it('parks an unreachable stream after three minutes and stops reconnecting', async () => {
+    it.each([
+        { state: 'running', streamReady: true },
+        { state: 'running', streamReady: false, ownerStale: true },
+    ])('parks an unreachable stream after three minutes for %j', async job => {
         jest.useFakeTimers();
         const abort = new AbortController();
         const fetchImpl = jest.fn((_url, { signal }) => new Promise((_resolve, reject) => {
@@ -62,6 +107,7 @@ describe('resumable generation stream', () => {
         }));
         const result = createResumableGenerationResponse({
             url: '/generation/stream', requestId: 'synthetic', signal: abort.signal, getHeaders: () => ({}), fetchImpl,
+            checkStatus: async () => job,
         }).text();
         const checked = expect(result).rejects.toMatchObject({ generationRecoveryAvailable: true });
         try {

@@ -59,11 +59,25 @@ export function createResumableGenerationResponse({
             void (async () => {
                 while (!stopped) {
                     let receivedEvent = false;
-                    let receivedHeaders = false;
                     let retryAfterMs = 0;
-                    const connection = generationDeadline(lifetime.signal, Math.min(headerTimeoutMs, Math.max(1, retryDeadline - Date.now())));
-                    abortFetch = () => connection.close();
+                    let connection;
                     try {
+                        if (!forwardedHeaders && checkStatus) {
+                            const job = await checkStatus(lifetime.signal);
+                            if (stopped) return;
+                            // Older workers omit streamReady and wait for preparation on /stream.
+                            if (!job.ownerStale && ['queued', 'running'].includes(job.state) && job.streamReady !== true) {
+                                retryDeadline = Date.now() + retryWindowMs;
+                                emptyReconnects = 0;
+                                if (job.streamReady === false) {
+                                    onActivity?.();
+                                    await generationRetryDelay(1000, lifetime.signal);
+                                    continue;
+                                }
+                            }
+                        }
+                        connection = generationDeadline(lifetime.signal, Math.min(headerTimeoutMs, Math.max(1, retryDeadline - Date.now())));
+                        abortFetch = () => connection.close();
                         const headers = getHeaders();
                         if (lastEventId) {
                             headers['Last-Event-ID'] = lastEventId;
@@ -72,7 +86,6 @@ export function createResumableGenerationResponse({
                             headers,
                             signal: connection.signal,
                         });
-                        receivedHeaders = true;
                         if (!response.ok || !response.body) {
                             throw generationResponseError(response);
                         }
@@ -128,19 +141,8 @@ export function createResumableGenerationResponse({
                             return;
                         }
                         retryAfterMs = error?.retryAfterMs || 0;
-                        if (!receivedHeaders && checkStatus) {
-                            try {
-                                const status = await checkStatus(lifetime.signal);
-                                if (['queued', 'running'].includes(status?.state)) {
-                                    retryDeadline = Date.now() + retryWindowMs;
-                                    receivedEvent = true;
-                                }
-                            } catch (statusError) {
-                                if (statusError?.retryable === false) { close(statusError); return; }
-                            }
-                        }
                     } finally {
-                        connection.close();
+                        connection?.close();
                     }
                     if (stopped) return;
                     emptyReconnects = receivedEvent ? 0 : emptyReconnects + 1;

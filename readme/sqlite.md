@@ -1232,6 +1232,8 @@ Exhausted delivery retries preserve recovery and use the existing accessible rec
 
 ### Interrupted streamed replies
 
+Google AI Studio HTTP 503 retries run before the provider stream opens. A failure inside an open Interactions stream produces a sanitized error event and ends that attempt. Replaying a terminal job suppresses historical retry notices. Closing a recovery notification keeps the job recoverable. Confirming Cancel or Discard uses the existing generation cancellation transaction for that job only. When discovery omits the model, the browser retains the locally captured value for the same generation, chat, anchor and provider.
+
 A terminal provider/stream error (including a 503) retains non-empty answer text through the same validated message append/update and authoritative SQLite read-back used when stopping a response. The retained reply is an ordinary message, including its unfinished last sentence; Continue keeps the existing prefix and swipe generation updates only its validated target. Tool execution, auto-swipe, and automatic continuation do not run for an interrupted reply. Rendering/validation failures and resumable or parked connections still use their existing cleanup/recovery paths.
 
 When response reasoning stripping is enabled, an interrupted reasoning-only result saves the localized text “Only reasoning tokens were returned. No response text was generated.” instead of reasoning, including an unfinished inline reasoning block. Otherwise reasoning keeps its existing display/storage behavior. Empty output still rolls back the ephemeral mutation. Recovery is acknowledged only after a retained reply is saved and read back successfully; a failed save does not acknowledge it. No schema, locking, or UUID rules change.

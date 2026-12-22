@@ -465,6 +465,17 @@ it.each([[502, 0], [503, 0], [502, 3]])('preserves provider diagnostics for %s w
     expect(result.body.error).toMatchObject({ code: 'SYNTHETIC_PROVIDER_ERROR', upstream_status: status });
 });
 
+it.each(['error', 'interaction.failed'])('forwards a sanitized Google 503 inside an open %s stream without resubmitting', async event_type => {
+    const error = { code: 503, status: 'UNAVAILABLE', message: 'synthetic-private-error' };
+    const event = event_type === 'error' ? { event_type, error } : { event_type, interaction: { status: 'failed', error } };
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(`data: ${JSON.stringify(event)}\n\n`));
+    const result = await run('makersuite', true, { model: 'gemini-4-neon', google_api_mode: 'latest' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.chunks.join('')).toContain('GOOGLE_STREAM_UNAVAILABLE');
+    expect(result.chunks.join('')).not.toContain('synthetic-private-error');
+    expect(result.writableEnded).toBe(true);
+});
+
 it('does not repeat an Interactions POST after a 502', async () => {
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response(null, { status: 502 }));
     const result = await run('makersuite', true, { model: 'gemini-new-model', google_503_retries: 3 });

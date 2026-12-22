@@ -1631,7 +1631,7 @@ function isTimeoutErrorCode(code) {
 }
 
 function formatProviderErrorMessage(error, fallbackMessage) {
-    if (error?.code === 'GOOGLE_502_EXHAUSTED' || error?.code === 'GOOGLE_503_EXHAUSTED') {
+    if (['GOOGLE_502_EXHAUSTED', 'GOOGLE_503_EXHAUSTED', 'GOOGLE_STREAM_UNAVAILABLE'].includes(error?.code)) {
         return t`Google AI Studio is temporarily unavailable. Please try again manually.`;
     }
     const message = String(error?.message || fallbackMessage || '').trim();
@@ -3290,6 +3290,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
             };
 
             consumeChatCompletionStream(response, {
+                showGoogleRetry: !['completed', 'failed', 'cancelled'].includes(resumedGeneration?.state),
                 createEventStream: () => getEventSourceStream(),
                 createState: () => ({ reasoning: '', swipeReasoning: [], images: [], signature: '', toolSignatures: {} }),
                 getReply: (parsed, state) => {
@@ -3552,6 +3553,7 @@ export async function readRecoveredGeneration(record, signal) {
         checkStatus: connectionSignal => readGenerationStatus(record.generationId, connectionSignal),
     });
     const { text, swipes } = await consumeChatCompletionStream(response, {
+        showGoogleRetry: false,
         createEventStream: () => new EventSourceStream(),
         createState: () => ({}),
         handleChunk: parsed => ({ skip: Boolean(parsed.x_sillytavern) }),

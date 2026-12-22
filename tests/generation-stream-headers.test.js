@@ -24,6 +24,7 @@ const CONFIG_PATH = fs.existsSync(path.resolve(process.cwd(), 'config.yaml'))
 setConfigFilePath(CONFIG_PATH);
 
 let streamGeneration;
+let generationStatus;
 
 class MockStreamResponse extends EventEmitter {
     constructor({ closeOnHeaders = true } = {}) {
@@ -69,6 +70,9 @@ class MockStreamResponse extends EventEmitter {
 
 beforeAll(async () => {
     const { router } = await import('../src/endpoints/backends/chat-completions.js');
+    generationStatus = router.stack.find(layer =>
+        layer.route?.path === '/generations/:id' && layer.route.methods?.get,
+    ).route.stack[0].handle;
     streamGeneration = router.stack.find(layer =>
         layer.route?.path === '/generations/:id/stream'
         && layer.route.methods?.get,
@@ -104,6 +108,8 @@ describe('generation stream response headers', () => {
             get: () => '',
         };
 
+        response.send = body => body;
+        expect(generationStatus(request, response)).toMatchObject({ streamReady: false, ownerStale: false });
         const pendingStream = streamGeneration(request, response);
         expect(response.flushed).toBe(false);
 
@@ -112,6 +118,7 @@ describe('generation stream response headers', () => {
         sink.setHeader('X-ST-Messages-Count', '12');
         sink.setHeader('X-ST-First-Included-Message-Id', '34');
         sink.flushHeaders();
+        expect(generationStatus(request, response).streamReady).toBe(true);
         await pendingStream;
 
         expect(response.flushed).toBe(true);
@@ -157,6 +164,8 @@ describe('generation stream response headers', () => {
             get: () => '',
         };
 
+        response.send = body => body;
+        expect(generationStatus(request, response)).toMatchObject({ streamReady: false, ownerStale: true });
         await streamGeneration(request, response);
 
         expect(response.sendStatus).toHaveBeenCalledWith(503);

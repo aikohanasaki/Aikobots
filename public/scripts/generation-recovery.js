@@ -164,7 +164,17 @@ export function savePendingGeneration(value, storage = getDefaultStorage()) {
     }
 
     try {
-        const jobs = listPendingGenerations(storage).filter(job => job.generationId !== normalized.generationId);
+        const pending = listPendingGenerations(storage);
+        // A worker returning an older recovery record can omit the locally captured model.
+        if (normalized.model === undefined) {
+            const previous = pending.find(job => job.generationId === normalized.generationId);
+            if (previous?.model !== undefined && previous.chatCompletionSource === normalized.chatCompletionSource
+                && previous.anchorMessageUuid === normalized.anchorMessageUuid
+                && isSameGenerationRecoveryChatIdentity(previous.chatIdentity, normalized.chatIdentity)) {
+                normalized.model = previous.model;
+            }
+        }
+        const jobs = pending.filter(job => job.generationId !== normalized.generationId);
         jobs.push(normalized);
         jobs.sort((left, right) => left.createdAt - right.createdAt || left.generationId.localeCompare(right.generationId));
         storage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, jobs }));

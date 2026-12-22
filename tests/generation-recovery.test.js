@@ -42,6 +42,15 @@ function createRecord(createdAt = Date.now()) {
 }
 
 describe('pending generation recovery', () => {
+    it('keeps the captured model when rediscovery omits it for the same job', () => {
+        const storage = createStorage();
+        const job = { ...createRecord(), chatCompletionSource: 'makersuite' };
+        savePendingGeneration({ ...job, model: 'gemini-4-neon' }, storage);
+        expect(savePendingGeneration({ ...job, state: 'completed' }, storage).model).toBe('gemini-4-neon');
+        expect(listPendingGenerations(storage)[0].model).toBe('gemini-4-neon');
+        expect(savePendingGeneration({ ...job, chatCompletionSource: 'custom' }, storage)).not.toHaveProperty('model');
+    });
+
     it('retains the original provider, model and transport across storage recovery', () => {
         const storage = createStorage();
         for (const model of ['synthetic-model', null]) {

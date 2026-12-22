@@ -12302,8 +12302,7 @@ async function findGenerationRecoveryForCurrentChat() {
     // A failed attempt must not hide a later completed reply for the same chat.
     const pending = candidates.sort((a, b) => Number(a.state === 'failed') - Number(b.state === 'failed') || a.createdAt - b.createdAt)
         .find(job => !listPendingGenerationCancellations().includes(job.generationId));
-    if (pending) savePendingGeneration(pending);
-    return pending || null;
+    return pending ? savePendingGeneration(pending) ?? pending : null;
 }
 
 /** Require a placement or confirmed discard. Never interpret Escape as a decision. */
@@ -12452,7 +12451,7 @@ const pausedGenerationRecoveries = new Map();
 /** Clears the pending notification once recovery can proceed or was acknowledged. */
 function clearPausedGenerationRecovery(generationId) {
     const notice = pausedGenerationRecoveries.get(generationId);
-    if (notice) toastr.clear(notice);
+    if (notice) toastr.clear(notice, { force: true });
     pausedGenerationRecoveries.delete(generationId);
 }
 
@@ -12473,19 +12472,48 @@ function pauseGenerationRecovery(generationId, { unreadable = false } = {}) {
     });
     pausedGenerationRecoveries.set(generationId, notice);
     if (!notice) return;
-    // Keep the retry action available until the server confirms cancellation or failure.
-    notice.find('.toast-close-button').hide();
-    notice.find('.toast-message').attr({ 'aria-live': 'polite', 'aria-atomic': 'true' });
-    notice.attr({ tabindex: 0, role: 'button' }).on('click.generationRecovery', () => {
-        void resumePendingGenerationForCurrentChat({ retry: true });
+    const current = () => pausedGenerationRecoveries.get(generationId) === notice;
+    const retry = notice.find('.toast-message');
+    retry.attr({ 'aria-live': 'polite', 'aria-atomic': 'true', tabindex: 0, role: 'button' }).on('click.generationRecovery', () => {
+        if (current()) void resumePendingGenerationForCurrentChat({ retry: true, generationId });
     }).on('keydown.generationRecovery', event => {
         if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
             event.preventDefault();
-            notice.trigger('click');
+            retry.trigger('click');
         }
     });
 
-    void (async () => {
+    const chatLabel = document.createElement('strong');
+    notice.prepend(chatLabel);
+    const abandon = document.createElement('button');
+    abandon.type = 'button';
+    abandon.className = 'menu_button red_button';
+    abandon.hidden = true;
+    notice.append(abandon);
+    let completed = false;
+    abandon.addEventListener('click', async () => {
+        if (!current() || abandon.disabled || isActiveSessionLocked) return;
+        abandon.disabled = true;
+        try {
+            const confirmed = completed
+                ? await Popup.show.confirm(t`Discard response?`, t`You will no longer be able to recover this reply.`)
+                : await Popup.show.confirm(t`Cancel generation?`, t`Stop this generation? Unfinished output may be lost. Saved chat messages will not be deleted.`);
+            if (confirmed !== POPUP_RESULT.AFFIRMATIVE || !current() || isActiveSessionLocked) return;
+            if (!await cancelGenerationWithConfirmation(generationId, { getHeaders: getRequestHeaders })) {
+                toastr.warning(t`Cancellation could not be confirmed. Refresh before retrying.`);
+                return;
+            }
+            clearPausedGenerationRecovery(generationId);
+            latestGenerationRecoveries = latestGenerationRecoveries.filter(job => job.generationId !== generationId);
+            renderChatWorkspaceTabs();
+        } finally {
+            abandon.disabled = false;
+        }
+    });
+
+    /** Follow this paused job until it settles or its notification closes. */
+    async function refreshStatus() {
+        if (!current()) return;
         try {
             const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${encodeURIComponent(generationId)}`, {
                 headers: getRequestHeaders(),
@@ -12493,7 +12521,13 @@ function pauseGenerationRecovery(generationId, { unreadable = false } = {}) {
             });
             if (!response.ok) return;
             const job = await response.json();
-            if (job?.id !== generationId || pausedGenerationRecoveries.get(generationId) !== notice) return;
+            if (job?.id !== generationId || !current()) return;
+            chatLabel.textContent = job.recovery?.chatIdentity?.chatId || '';
+            if (job.resolved_at > 0 || job.state === 'cancelled') {
+                clearPendingGeneration(generationId);
+                clearPausedGenerationRecovery(generationId);
+                return;
+            }
             let message;
             switch (job.state) {
                 case 'queued':
@@ -12506,34 +12540,36 @@ function pauseGenerationRecovery(generationId, { unreadable = false } = {}) {
                 case 'cancel_requested':
                     message = t`Generation cancellation is pending.`;
                     break;
-                case 'cancelled':
-                    message = t`Generation was cancelled.`;
-                    break;
                 case 'failed':
                     message = t`Generation failed.`;
                     break;
                 default:
                     return;
             }
-            notice.find('.toast-message').text(message);
-            if (['cancel_requested', 'cancelled', 'failed'].includes(job.state)) {
-                notice.off('.generationRecovery').removeAttr('tabindex').attr('role', 'status');
-                notice.find('.toast-close-button').show();
+            if (retry.text() !== message) retry.text(message);
+            completed = ['completed', 'failed'].includes(job.state);
+            abandon.textContent = completed ? t`Discard response` : t`Cancel`;
+            abandon.hidden = job.state === 'cancel_requested';
+            if (job.state === 'cancel_requested' || job.state === 'failed') {
+                retry.off('.generationRecovery').removeAttr('tabindex').attr('role', 'status');
             }
+            if (!completed) setTimeout(refreshStatus, 3000);
         } catch {
             // Delivery failure cannot establish whether the provider job stopped.
         }
-    })();
+    }
+    void refreshStatus();
 }
 
 /** Reattaches this tab's pending generation after its authoritative chat has loaded. */
-async function resumePendingGenerationForCurrentChat({ retry = false, refreshed = false } = {}) {
+async function resumePendingGenerationForCurrentChat({ retry = false, refreshed = false, generationId = null, showPaused = false } = {}) {
     if (!isChatSynchronized() || pendingGenerationRecoveryPromise || streamingProcessor || is_send_press || isActiveSessionLocked) {
         return;
     }
 
     const recoveryTask = (async () => {
         const pending = await findGenerationRecoveryForCurrentChat();
+        if (generationId && pending?.generationId !== generationId) return;
         if (!isChatSynchronized() || !pending || streamingProcessor || is_send_press || isActiveSessionLocked
             || !isSameGenerationRecoveryChatIdentity(pending.chatIdentity, getGenerationRecoveryChatIdentity())) {
             return;
@@ -12544,7 +12580,10 @@ async function resumePendingGenerationForCurrentChat({ retry = false, refreshed 
             return;
         }
         if (pausedGenerationRecoveries.has(pending.generationId)) {
-            if (!retry) return;
+            if (!retry) {
+                if (showPaused && !pausedGenerationRecoveries.get(pending.generationId)) pauseGenerationRecovery(pending.generationId);
+                return;
+            }
             // Local UUIDs may belong to an uncommitted partial response. Only a
             // successful authoritative reload can prove an uncertain save committed.
             if ((!refreshed && await reloadCurrentChat({ flushPendingSave: false }) !== true)
@@ -12593,7 +12632,7 @@ async function resumePendingGenerationForCurrentChat({ retry = false, refreshed 
 
 eventSource.on(event_types.CHAT_CHANGED, () => {
     discardSwitchedTemporaryGenerationAttempts();
-    setTimeout(() => { void resumePendingGenerationForCurrentChat(); }, 0);
+    setTimeout(() => { void resumePendingGenerationForCurrentChat({ showPaused: true }); }, 0);
 });
 //MARK: Generate() ends
 
