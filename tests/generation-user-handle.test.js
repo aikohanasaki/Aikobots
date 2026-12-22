@@ -44,7 +44,10 @@ describe('generation user ownership', () => {
             createGenerationJob({ id: other, userHandle: 'bob', requestFingerprint: 'synthetic' });
             route('/generations/active', 'get')(request, response);
             const payload = response.send.mock.calls[0][0];
-            expect(payload.jobs).toEqual([{ id: own, state: 'queued', createdAt: expect.any(Number), updatedAt: expect.any(Number) }]);
+            expect(payload.jobs).toEqual([{
+                id: own, state: 'queued', createdAt: expect.any(Number), updatedAt: expect.any(Number),
+                chatId: null, groupId: null, characterAvatar: null,
+            }]);
             expect(response.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
             expect(payload.limits.outstanding).toBeGreaterThanOrEqual(payload.limits.concurrent);
             await route('/generations/:id/cancel', 'post')(request, response);

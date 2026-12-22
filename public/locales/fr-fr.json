@@ -6806,6 +6806,7 @@
     "Connection lost. The server may still be generating. Tap to reconnect.": "Connexion perdue. Le serveur est peut-être encore en train de générer la réponse. Appuyez pour vous reconnecter.",
     "Connection interrupted. Your response is still pending. Tap to reconnect.": "Connexion interrompue. Votre réponse est toujours en attente. Appuyez pour vous reconnecter.",
     "Your response is ready. Tap to recover it.": "Votre réponse est prête. Appuyez pour la récupérer.",
+    "The response could not be decoded. Tap to retry recovery.": "La réponse n’a pas pu être décodée. Appuyez pour réessayer la récupération.",
     "Generation cancellation is pending.": "L’annulation de la génération est en attente.",
     "Generation failed.": "La génération a échoué.",
     "Your generation queue is full. Wait for an existing generation to finish and try again.": "Votre file de génération est pleine. Attendez la fin d’une génération en cours, puis réessayez.",

@@ -4940,7 +4940,7 @@ export async function admitGenerationSnapshot(request, preparation, jobOptions, 
         if (replay) return replay;
         const snapshot = await readSnapshot(request, preparation);
         await assertActiveSessionOperation(request);
-        const created = createJob(jobOptions);
+        const created = createJob({ ...jobOptions, chatRef: preparation.source.chatRef });
         return { ...created, snapshot: created.created ? snapshot : undefined };
     });
 }
@@ -4957,6 +4957,13 @@ router.post('/generations', async function (request, response) {
     try {
         await assertActiveSessionOperation(request);
         const preparation = normalizeGenerationPreparation(request.body.preparation);
+        const recovery = request.body.recovery ?? null;
+        if (recovery?.chatCompletionSource !== undefined
+            && (recovery.chatCompletionSource !== preparation.providerRequest.chat_completion_source
+                || !Object.values(CHAT_COMPLETION_SOURCES).includes(recovery.chatCompletionSource)
+                || recovery.stream !== Boolean(preparation.providerRequest.stream))) {
+            throw invalidGenerationPreparation();
+        }
         const userHandle = getGenerationUserHandle(request);
         const limits = getGenerationJobLimits(request);
         let resolveAdmission;
@@ -4977,7 +4984,7 @@ router.post('/generations', async function (request, response) {
                         source: preparation.source,
                     }),
                     requestId,
-                    recovery: request.body.recovery ?? null,
+                    recovery,
                     limits,
                 });
                 resolveAdmission(created);

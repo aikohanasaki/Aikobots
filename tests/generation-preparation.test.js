@@ -105,6 +105,25 @@ describe('server-first generation preparation', () => {
         expect(response.body.error.code).toBe('invalid_generation_preparation');
     });
 
+    it('rejects mismatched or unsupported recovery provider and transport metadata before admission', async () => {
+        for (const recovery of [
+            { chatCompletionSource: 'claude', stream: true },
+            { chatCompletionSource: 'openai', stream: false },
+            { chatCompletionSource: 'synthetic-unsupported-source', stream: true },
+        ]) {
+            const preparation = makePreparation();
+            preparation.provider_request.chat_completion_source = 'openai';
+            const response = new MockResponse();
+            await createGeneration({
+                body: { generation_id: '33333333-3333-4333-8333-333333333333', preparation, recovery },
+                user: { profile: { handle: 'alice' }, directories: {} },
+            }, response);
+            expect(response.statusCode).toBe(400);
+            expect(response.body.error.code).toBe('invalid_generation_preparation');
+            expect(JSON.stringify(response.body)).not.toContain('synthetic-unsupported-source');
+        }
+    });
+
     it('rejects an unavailable source before creating a job', async () => {
         const id = '44444444-4444-4444-8444-444444444444';
         const response = new MockResponse();

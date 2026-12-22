@@ -265,7 +265,7 @@ import { applyBrowserFixes } from './scripts/browser-fixes.js';
 import { initServerHistory } from './scripts/server-history.js';
 import { initBulkEdit } from './scripts/bulk-edit.js';
 import { getContext } from './scripts/st-context.js';
-import { applyVisibleReasoningEditDraft, extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, prepareInterruptedResponse, PromptReasoning, ReasoningHandler, ReasoningType, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
+import { applyVisibleReasoningEditDraft, extractReasoningFromData, extractReasoningSignatureFromData, hasReasoningFromData, initReasoning, parseReasoningInSwipes, prepareInterruptedResponse, PromptReasoning, ReasoningHandler, ReasoningType, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { initWelcomeScreen, openPermanentAssistantChat, getPermanentAssistantAvatar } from './scripts/welcome-screen.js';
 import { initDataMaid } from './scripts/data-maid.js';
@@ -10439,7 +10439,7 @@ class StreamingProcessor {
         this.detachedRecoveryPending = preserveDetachedGeneration;
         this.detachedRecoveryParked = parkedDetachedGeneration;
         if (preserveDetachedGeneration && !parkedDetachedGeneration && this.generator?.generationId) {
-            pauseGenerationRecovery(this.generator.generationId);
+            pauseGenerationRecovery(this.generator.generationId, { unreadable: error?.generationResponseUnreadable === true });
         }
         if (preserveDetachedGeneration) {
             // Stop delivery, not provider work, even when rendering itself failed.
@@ -10567,6 +10567,13 @@ class StreamingProcessor {
             await iterator?.return?.();
         }
 
+        if (this.generator?.generationId && !String(this.result || '').trim()
+            && !this.receivedReasoning
+            && !this.images.length && !this.swipes.some(text => text?.trim())
+            && this.stopReason !== 'refusal' && !ToolManager.hasToolCalls(this.toolCalls)) {
+            await this.onErrorStreaming({ generationResponseUnreadable: true });
+            return this.result;
+        }
         this.isFinished = true;
         return this.result;
     }
@@ -11793,7 +11800,8 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         stagePromptInspectorRecord(additionalPromptStuff);
         console.debug('Staged latest prompt inspector record.');
 
-        if (isStreamingEnabled() && type !== 'quiet') {
+        const preparedStream = serverPreparationSource ? preparedOpenAIRequest?.generateData?.stream : undefined;
+        if ((generationRecovery?.stream ?? preparedStream ?? isStreamingEnabled()) && type !== 'quiet') {
             continue_mag = promptReasoning.removePrefix(continue_mag);
             streamingProcessor = new StreamingProcessor(type, generation_started, continue_mag, promptReasoning, swipeTarget);
             streamingProcessor.temporaryGenerationAttempt = temporaryGenerationAttempt;
@@ -11947,16 +11955,28 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         //const getData = await response.json();
         let getMessage = extractMessageFromData(data);
         let title = extractTitleFromData(data);
-        let reasoning = extractReasoningFromData(data);
+        const responseOptions = { chatCompletionSource: data?.chatCompletionSource };
+        let reasoning = extractReasoningFromData(data, responseOptions);
         if (data?.stop_reason === 'refusal' && !String(getMessage || '').trim() && !ToolManager.hasToolCalls(data)) {
             getMessage = t`Claude refused this request.`;
         }
-        const reasoningSignature = extractReasoningSignatureFromData(data);
-        let imageUrls = extractImagesFromData(data);
+        const reasoningSignature = extractReasoningSignatureFromData(data, responseOptions);
+        let imageUrls = extractImagesFromData(data, responseOptions);
 
         const swipes = extractMultiSwipes(data, type);
-        const swipeReasoning = extractMultiSwipeReasoning(data, type);
+        const swipeReasoning = extractMultiSwipeReasoning(data, type, responseOptions);
         let replyResult = null;
+
+        if (generationId && !String(getMessage || '').trim() && !reasoning
+            && !reasoningSignature && !hasReasoningFromData(data, responseOptions)
+            && !imageUrls.length && !swipes.some(text => text?.trim()) && !ToolManager.hasToolCalls(data)) {
+            consumeOpenAIResponseData(openAIRequestId);
+            pauseGenerationRecovery(generationId, { unreadable: true });
+            await reloadCurrentChat({ flushPendingSave: false });
+            throw Object.assign(new Error('Generation response could not be decoded.'), {
+                generationRecoveryAvailable: true, generationId, generationResponseUnreadable: true,
+            });
+        }
 
         messageChunk = cleanUpMessage({
             getMessage: getMessage,
@@ -12436,9 +12456,9 @@ function clearPausedGenerationRecovery(generationId) {
 }
 
 /** Pauses automatic replay until connectivity returns or the user explicitly retries. */
-function pauseGenerationRecovery(generationId) {
+function pauseGenerationRecovery(generationId, { unreadable = false } = {}) {
     if (!generationId || pausedGenerationRecoveries.get(generationId)) return;
-    const notice = toastr.warning(t`Connection lost. The server may still be generating. Tap to reconnect.`, '', {
+    const notice = toastr.warning(unreadable ? t`The response could not be decoded. Tap to retry recovery.` : t`Connection lost. The server may still be generating. Tap to reconnect.`, '', {
         timeOut: 0,
         extendedTimeOut: 0,
         closeButton: true,
@@ -12480,7 +12500,7 @@ function pauseGenerationRecovery(generationId) {
                     message = t`Connection interrupted. Your response is still pending. Tap to reconnect.`;
                     break;
                 case 'completed':
-                    message = t`Your response is ready. Tap to recover it.`;
+                    message = unreadable ? t`The response could not be decoded. Tap to retry recovery.` : t`Your response is ready. Tap to recover it.`;
                     break;
                 case 'cancel_requested':
                     message = t`Generation cancellation is pending.`;
@@ -12611,7 +12631,7 @@ export async function Generate(type, options = {}, dryRun = false) {
             if (error?.generationRecoveryAvailable && error?.generationId) {
                 deferTemporaryGenerationAttempt(temporaryGenerationAttempt, error.generationId);
                 unblockGeneration(type);
-                pauseGenerationRecovery(error.generationId);
+                pauseGenerationRecovery(error.generationId, { unreadable: error.generationResponseUnreadable === true });
             }
             if (options?.composerSendAttempt && !options.composerSendAttempt.committed) {
                 const attempt = options.composerSendAttempt;
@@ -13259,7 +13279,7 @@ function extractMultiSwipes(data, type) {
  * @param {string} type Type of generation
  * @returns {string[]} Array of extra swipe reasoning blocks
  */
-function extractMultiSwipeReasoning(data, type) {
+function extractMultiSwipeReasoning(data, type, options = {}) {
     const reasoning = [];
 
     if (!data) {
@@ -13290,7 +13310,7 @@ function extractMultiSwipeReasoning(data, type) {
         });
 
         if (cleanedText) {
-            reasoning.push(extractReasoningFromData({ choices: [data.choices[i]] }));
+            reasoning.push(extractReasoningFromData({ choices: [data.choices[i]] }, options));
         }
     }
 

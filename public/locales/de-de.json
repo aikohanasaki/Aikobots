@@ -6745,6 +6745,7 @@
     "Connection lost. The server may still be generating. Tap to reconnect.": "Verbindung verloren. Der Server generiert möglicherweise noch. Tippe, um die Verbindung wiederherzustellen.",
     "Connection interrupted. Your response is still pending. Tap to reconnect.": "Verbindung unterbrochen. Deine Antwort steht noch aus. Tippe, um die Verbindung wiederherzustellen.",
     "Your response is ready. Tap to recover it.": "Deine Antwort ist bereit. Tippe, um sie wiederherzustellen.",
+    "The response could not be decoded. Tap to retry recovery.": "Die Antwort konnte nicht dekodiert werden. Tippe, um die Wiederherstellung erneut zu versuchen.",
     "Generation cancellation is pending.": "Der Abbruch der Generierung steht noch aus.",
     "Generation failed.": "Die Generierung ist fehlgeschlagen.",
     "Your generation queue is full. Wait for an existing generation to finish and try again.": "Deine Generierungswarteschlange ist voll. Warte, bis eine laufende Generierung abgeschlossen ist, und versuche es erneut.",

@@ -6820,6 +6820,7 @@
     "Connection lost. The server may still be generating. Tap to reconnect.": "Соединение потеряно. Возможно, сервер ещё генерирует ответ. Нажмите, чтобы подключиться снова.",
     "Connection interrupted. Your response is still pending. Tap to reconnect.": "Соединение прервано. Ваш ответ ещё ожидается. Нажмите, чтобы подключиться снова.",
     "Your response is ready. Tap to recover it.": "Ваш ответ готов. Нажмите, чтобы восстановить его.",
+    "The response could not be decoded. Tap to retry recovery.": "Не удалось декодировать ответ. Нажмите, чтобы повторить восстановление.",
     "Generation cancellation is pending.": "Ожидается отмена генерации.",
     "Generation failed.": "Не удалось сгенерировать ответ.",
     "Your generation queue is full. Wait for an existing generation to finish and try again.": "Ваша очередь генерации заполнена. Дождитесь завершения текущей генерации и повторите попытку.",

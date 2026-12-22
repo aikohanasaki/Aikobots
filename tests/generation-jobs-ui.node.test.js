@@ -22,6 +22,8 @@ function setup(jobs = []) {
     };
     const context = vm.createContext({
         document: { createElement }, AbortSignal,
+        characters: [{ avatar: 'a.png', name: 'Alice' }],
+        groups: [{ id: 7, name: 'Crew', chats: ['Trip'] }],
         getRequestHeaders: () => ({}),
         t: (parts, ...values) => parts.reduce((text, part, i) => text + part + (values[i] ?? ''), ''),
         POPUP_RESULT: { AFFIRMATIVE: 1 }, POPUP_TYPE: { TEXT: 1 },
@@ -42,6 +44,16 @@ function setup(jobs = []) {
     state.buttons = label => state.root.querySelectorAll('button').filter(button => button.textContent === label);
     return state;
 }
+
+test('job labels identify the chat and prefer the group over its speaker', async () => {
+    const state = setup([
+        { id: 'one', chatId: 'Home', characterAvatar: 'a.png' },
+        { id: 'two', chatId: 'Plan', groupId: '7', characterAvatar: 'a.png' },
+        { id: 'three', chatId: 'Trip' },
+    ]);
+    await state.open();
+    assert.deepEqual(state.root.querySelectorAll('strong').map(label => label.textContent), ['Alice: Home', 'Crew: Plan', 'Crew: Trip']);
+});
 
 test('account dialog explains occupied slots, stale activity, and entitlement exceptions', async () => {
     const state = setup([

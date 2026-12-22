@@ -2196,6 +2196,7 @@
     "Connection lost. The server may still be generating. Tap to reconnect.": "Ligação perdida. O servidor pode ainda estar a gerar a resposta. Toque para voltar a ligar.",
     "Connection interrupted. Your response is still pending. Tap to reconnect.": "Ligação interrompida. A sua resposta continua pendente. Toque para voltar a ligar.",
     "Your response is ready. Tap to recover it.": "A sua resposta está pronta. Toque para a recuperar.",
+    "The response could not be decoded. Tap to retry recovery.": "Não foi possível descodificar a resposta. Toque para tentar recuperá-la novamente.",
     "Generation cancellation is pending.": "O cancelamento da geração está pendente.",
     "Generation failed.": "A geração falhou.",
     "Your generation queue is full. Wait for an existing generation to finish and try again.": "A sua fila de geração está cheia. Aguarde que uma geração em curso termine e tente novamente.",

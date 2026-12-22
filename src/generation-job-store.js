@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 
 import Database from 'better-sqlite3';
+import { CHAT_COMPLETION_SOURCES } from './constants.js';
 
 const SQLITE_BUSY_TIMEOUT_MS = 10_000;
 const TERMINAL_JOB_RETENTION_MS = 24 * 60 * 60_000;
@@ -86,6 +87,7 @@ function openDatabase() {
         ensureGenerationJobColumn(database, 'resolved_at', 'resolved_at INTEGER');
         ensureGenerationJobColumn(database, 'slot_type', 'slot_type TEXT');
         ensureGenerationJobColumn(database, 'google_retry_json', 'google_retry_json TEXT');
+        ensureGenerationJobColumn(database, 'display_chat_json', 'display_chat_json TEXT');
     });
     migrate.immediate();
     database.exec(`
@@ -146,6 +148,9 @@ function normalizeGenerationRecovery(value) {
         return null;
     }
 
+    if (value.chatCompletionSource !== undefined && !Object.values(CHAT_COMPLETION_SOURCES).includes(value.chatCompletionSource)) {
+        return null;
+    }
     const type = String(value.type || 'normal');
     const chatIdentity = value.chatIdentity;
     const anchorMessageUuid = String(value.anchorMessageUuid || '');
@@ -205,6 +210,7 @@ function normalizeGenerationRecovery(value) {
         startedAt,
         stream: value.stream !== false,
         canMultiSwipe: Boolean(value.canMultiSwipe),
+        ...(value.chatCompletionSource !== undefined ? { chatCompletionSource: value.chatCompletionSource } : {}),
         forceChid,
         swipeTarget,
     };
@@ -264,11 +270,16 @@ export function getMatchingGenerationJob({ id, userHandle, requestFingerprint, r
 }
 
 /** Creates an idempotent job without persisting prompt content. */
-export function createGenerationJob({ id, userHandle, requestFingerprint, requestId, recovery = null, limits = null }) {
+export function createGenerationJob({ id, userHandle, requestFingerprint, requestId, recovery = null, limits = null, chatRef = null }) {
     const db = openDatabase();
     const now = Date.now();
     const userKey = getUserKey(userHandle);
     const recoveryJson = serializeRecovery(recovery);
+    // Quiet and impersonation jobs have no recovery record.
+    const displayChat = !recoveryJson && chatRef ? JSON.stringify({
+        chatId: chatRef.type === 'group' ? chatRef.chatId : chatRef.fileName,
+        characterAvatar: chatRef.type === 'character' ? chatRef.avatarUrl : null,
+    }) : null;
     const admit = db.transaction(() => {
         pruneExpiredJobs(db, now);
         const existing = getMatchingGenerationJob({ id, userHandle, requestFingerprint, recovery });
@@ -306,9 +317,9 @@ export function createGenerationJob({ id, userHandle, requestFingerprint, reques
 
         db.prepare(`
             INSERT INTO generation_jobs (
-                id, user_key, request_fingerprint, state, request_id, recovery_json, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)
-        `).run(id, userKey, requestFingerprint, requestId, recoveryJson, now, now);
+                id, user_key, request_fingerprint, state, request_id, recovery_json, display_chat_json, created_at, updated_at
+            ) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+        `).run(id, userKey, requestFingerprint, requestId, recoveryJson, displayChat, now, now);
         return { created: true, job: serializeJob(db.prepare('SELECT * FROM generation_jobs WHERE id = ?').get(id)) };
     });
     return admit.immediate();
@@ -332,10 +343,13 @@ export function listGenerationRecoveries(userHandle, limit = 100) {
     `).all(getUserKey(userHandle), Math.min(100, Math.max(1, Number(limit) || 100))).map(serializeJob);
 }
 
-/** Reads only scheduling metadata for all active jobs owned by this account. */
+/** Reads scheduling and chat label fields for active jobs owned by this account. */
 export function listActiveGenerationJobs(userHandle) {
     return openDatabase().prepare(`
-        SELECT id, state, created_at AS createdAt, updated_at AS updatedAt
+        SELECT id, state, created_at AS createdAt, updated_at AS updatedAt,
+            coalesce(json_extract(recovery_json, '$.chatIdentity.chatId'), json_extract(display_chat_json, '$.chatId')) AS chatId,
+            json_extract(recovery_json, '$.chatIdentity.groupId') AS groupId,
+            coalesce(json_extract(recovery_json, '$.chatIdentity.characterAvatar'), json_extract(display_chat_json, '$.characterAvatar')) AS characterAvatar
         FROM generation_jobs
         WHERE user_key = ? AND state IN ('queued', 'running', 'cancel_requested')
         ORDER BY created_at, id

@@ -43,6 +43,7 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
         messageFormatting: text => text, formatGenerationTimer: () => ({}),
         Stopwatch: class { async tick(fn) { await fn(); } },
         getCompletedClaudeToolTurnBlocks: () => [],
+        ToolManager: { hasToolCalls: calls => Boolean(calls?.length), parseToolCalls() {} },
         eventSource: { emit: async event => { calls.push(event); } },
         event_types: { MESSAGE_BEFORE_PERSIST: 'before-save', MESSAGE_RECEIVED: 'received', MESSAGE_PERSISTED: 'persisted' },
         validateSwipeTarget: () => ({ ok: !stale, message: context.chat[0], messageId: 0, swipeId: 1, reason: 'stale' }),
@@ -242,6 +243,127 @@ test('provider reasoning presence survives disabled reasoning display', () => {
     env.context.reply({ choices: [{ delta: { reasoning_content: 'Some reasoning' } }] }, state, { chatCompletionSource: 'custom' });
     assert.equal(state.receivedReasoning, true);
     assert.equal(state.reasoning, '');
+});
+
+test('detached streams use their original provider and unreadable output is never acknowledged', async () => {
+    const claude = fs.readFileSync(new URL('../public/scripts/claude.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    for (const [source, active, chunks, expected] of [
+        ['makersuite', 'claude', [
+            { candidates: [{ content: { parts: [{ text: 'Gemini ' }] } }] },
+            { candidates: [{ content: { parts: [{ text: 'reply.' }] } }] },
+        ], 'Gemini reply.'],
+        ['claude', 'makersuite', [{ delta: { text: 'Claude reply.' } }], 'Claude reply.'],
+        ['openai', 'openai', [{ choices: [{ delta: { content: 'Same provider.' } }] }], 'Same provider.'],
+        ['openai', 'makersuite', [{ choices: [{ delta: { content: 'OpenAI reply.' } }] }], 'OpenAI reply.'],
+        [undefined, 'claude', [{ choices: [{ delta: { content: 'Legacy reply.' } }] }], 'Legacy reply.'],
+        ['makersuite', 'claude', [{ unknown: true }], ''],
+    ]) {
+        const env = setup();
+        const context = env.context;
+        context.power_user.auto_swipe = false;
+        Object.assign(context, {
+            oai_settings: { chat_completion_source: active, stream_openai: false },
+            beginOpenAIResponseMetadata: () => 'request',
+            pendingGenerationAdmissions: new Map(),
+            recordGenerationAdmission() {},
+            createGoogleRetryNotice: () => ({ clear() {}, show() {} }),
+            createResumableGenerationResponse: () => ({}),
+            getRequestHeaders: () => ({}),
+            attachOpenAIResponseMetadataOwner: target => target,
+            parseChatCompletionLogprobs: () => null,
+            consumeChatCompletionStream: async (_response, options) => {
+                const state = options.createState();
+                let text = '';
+                for (const parsed of chunks) {
+                    const action = options.handleChunk(parsed, { state });
+                    text += options.getReply(parsed, state);
+                    action.afterAccumulate({ text, state, swipes: [] });
+                    context.oai_settings.chat_completion_source = 'custom';
+                }
+                return { text };
+            },
+        });
+        vm.runInContext([
+            declaration(openai, 'export const chat_completion_sources ='),
+            declaration(claude, 'export function accumulateClaudeToolTurnBlock('),
+            declaration(openai, 'function inferResponseSource('),
+            declaration(openai, 'export function getStreamingReply('),
+            declaration(openai, 'async function sendOpenAIRequest('),
+        ].join('\n'), context);
+        env.processor.generator = await context.sendOpenAIRequest('normal', [], new AbortController().signal, {
+            generationRecovery: { generationId: 'job', serverRequestId: 'request', stream: true, chatCompletionSource: source },
+        });
+        const result = await env.processor.generate();
+        if (expected) {
+            assert.equal(result, expected);
+            await env.processor.onFinishStreaming(0, result);
+            assert.equal(env.saved().mes, expected);
+            assert.ok(env.calls.indexOf('append') < env.calls.indexOf('ack'));
+        } else {
+            assert.equal(env.processor.detachedRecoveryPending, true);
+            assert.deepEqual(env.saved(), env.original);
+            assert.equal(env.calls.includes('ack'), false);
+        }
+    }
+});
+
+test('non-streaming recovery uses its saved provider and transport under a streaming profile', async () => {
+    const context = vm.createContext({
+        oai_settings: { chat_completion_source: 'makersuite', stream_openai: true },
+        beginOpenAIResponseMetadata: () => 'request',
+        pendingGenerationAdmissions: new Map(),
+        recordGenerationAdmission() {},
+        createGoogleRetryNotice: () => ({ clear() {}, show() {} }),
+        applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {},
+        checkQuotaError() {}, checkModerationError() {},
+        waitForGenerationResult: async id => {
+            assert.equal(id, 'job');
+            return Response.json({ content: [{ type: 'text', text: 'Claude reply.' }] });
+        },
+        createResumableGenerationResponse: () => assert.fail('must not open a stream'),
+        parseChatCompletionLogprobs: (_data, source) => { assert.equal(source, 'claude'); return null; },
+        delay: async () => {}, saveLogprobsForActiveMessage() {},
+        attachOpenAIResponseMetadataOwner: target => target,
+    });
+    vm.runInContext(declaration(openai, 'async function sendOpenAIRequest('), context);
+    const data = await context.sendOpenAIRequest('normal', [], new AbortController().signal, {
+        generationRecovery: { generationId: 'job', serverRequestId: 'request', stream: false, chatCompletionSource: 'claude' },
+    });
+    assert.equal(data.chatCompletionSource, 'claude');
+    assert.equal(data.generationId, 'job');
+    assert.equal(context.oai_settings.chat_completion_source, 'makersuite');
+});
+
+test('unreadable non-streaming recovery pauses before placing or acknowledging a reply', async () => {
+    const calls = [];
+    const context = vm.createContext({
+        streamingProcessor: null, jsonSchema: null, type: 'normal', main_api: 'openai',
+        oai_settings: { chat_completion_source: 'makersuite', show_thoughts: false },
+        chat_completion_sources: { MAKERSUITE: 'makersuite', CLAUDE: 'claude' },
+        shouldStripAiThinkingFromResponses: () => true,
+        extractTitleFromData: () => '', extractReasoningSignatureFromData: () => null,
+        extractImagesFromData: () => [], extractMultiSwipes: () => [], extractMultiSwipeReasoning: () => [],
+        ToolManager: { hasToolCalls: () => false },
+        consumeOpenAIResponseData() {},
+        pauseGenerationRecovery: id => calls.push(['pause', id]),
+        reloadCurrentChat: async () => { calls.push(['reload']); },
+        saveReply: () => assert.fail('must not place an unreadable reply'),
+        acknowledgeGenerationRecovery: () => assert.fail('must not acknowledge an unreadable reply'),
+    });
+    const start = script.indexOf('    async function onSuccess(data) {');
+    const end = script.indexOf('\n    /**\n     * Exception handler for finishGenerating', start);
+    vm.runInContext([
+        declaration(script, 'export function extractMessageFromData('),
+        reasoning.slice(reasoning.indexOf('export function extractReasoningFromData('), reasoning.indexOf('\n/** Checks whether a provider returned reasoning')).replace('export function', 'function'),
+        declaration(reasoning, 'export function hasReasoningFromData('),
+        declaration(reasoning, 'function readProviderReasoning('),
+        script.slice(start, end),
+    ].join('\n'), context);
+    assert.equal(context.hasReasoningFromData({ content: [{ type: 'thinking', thinking: 'Synthetic reasoning' }] }, { chatCompletionSource: 'claude' }), true);
+    assert.equal(context.extractReasoningFromData({ content: [{ type: 'thinking', thinking: 'Synthetic reasoning' }] }, { chatCompletionSource: 'claude' }), '');
+    await assert.rejects(context.onSuccess({ generationId: 'job', chatCompletionSource: 'claude' }), error =>
+        error.generationResponseUnreadable === true && error.generationId === 'job');
+    assert.deepEqual(calls, [['pause', 'job'], ['reload']]);
 });
 
 test('interrupted finalization excludes tool calls and auto-continue', () => {

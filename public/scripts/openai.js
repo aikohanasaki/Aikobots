@@ -3131,6 +3131,8 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         } = await buildOpenAIGenerateData(type, messages, { jsonSchema }));
     }
 
+    if (!resumedGeneration) stream = Boolean(generate_data.stream);
+    const chatCompletionSource = resumedGeneration?.chatCompletionSource ?? generate_data?.chat_completion_source;
     const cacheComparison = !resumedGeneration && type !== 'quiet' && generate_data?.automatic_prompt_cache_mode === 'automatic'
         ? createAutomaticCacheComparison({
             requestId,
@@ -3184,7 +3186,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                     generationsUrl,
                     generationId,
                     generate_data,
-                    generationRecovery ? { ...generationRecovery, stream, canMultiSwipe } : null,
+                    generationRecovery ? { ...generationRecovery, stream, canMultiSwipe, chatCompletionSource } : null,
                     signal,
                 )
                 : null;
@@ -3228,6 +3230,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                 generationId,
                 stream,
                 canMultiSwipe,
+                chatCompletionSource,
                 serverRequestId: created.request_id || '',
                 state: created.state || generationRecovery.state || 'queued',
             }, onGenerationReady);
@@ -3296,13 +3299,13 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                             signature: '',
                             toolSignatures: {},
                         };
-                        const reply = getStreamingReply(parsed, swipeState);
+                        const reply = getStreamingReply(parsed, swipeState, { chatCompletionSource: chatCompletionSource ?? inferResponseSource(parsed) });
                         if (Number.isInteger(swipeIndex) && swipeIndex >= 0) {
                             state.swipeReasoning[swipeIndex] = swipeState.reasoning;
                         }
                         return reply;
                     }
-                    return getStreamingReply(parsed, state);
+                    return getStreamingReply(parsed, state, { chatCompletionSource: chatCompletionSource ?? inferResponseSource(parsed) });
                 },
                 allowSwipe: parsed => supportsMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0,
                 handleChunkError: parsed => {
@@ -3329,7 +3332,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                             queue.push({
                                 text: context.text,
                                 swipes: context.swipes,
-                                logprobs: parseChatCompletionLogprobs(parsed),
+                                logprobs: parseChatCompletionLogprobs(parsed, chatCompletionSource ?? inferResponseSource(parsed)),
                                 toolCalls: toolCalls,
                                 state: context.state,
                             });
@@ -3385,6 +3388,10 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
     }
     else {
         const data = await response.json();
+        const responseSource = chatCompletionSource ?? inferResponseSource(data);
+        if (data && typeof data === 'object') {
+            Object.defineProperty(data, 'chatCompletionSource', { value: responseSource, configurable: true });
+        }
         if (usesDetachedGeneration) {
             Object.defineProperty(data, 'generationId', {
                 value: generationId,
@@ -3409,7 +3416,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         }
 
         if (type !== 'quiet') {
-            const logprobs = parseChatCompletionLogprobs(data);
+            const logprobs = parseChatCompletionLogprobs(data, responseSource);
             // Delay is required to allow the active message to be updated to
             // the one we are generating (happens right after sendOpenAIRequest)
             delay(1).then(() => saveLogprobsForActiveMessage(logprobs, null));
@@ -3515,6 +3522,17 @@ async function waitForDetachedGeneration(url, generationId, signal) {
     }, { signal }).catch(error => { error.generationId = generationId; throw error; });
 }
 
+/** Recognizes native response formats for legacy jobs without provider metadata. */
+function inferResponseSource(data) {
+    if (data?.candidates || data?.responseContent) return chat_completion_sources.MAKERSUITE;
+    if (data?.delta?.message || data?.message?.content) return chat_completion_sources.COHERE;
+    if (data?.delta || Array.isArray(data?.content) || /^message_|^content_block_/.test(data?.type || '')) return chat_completion_sources.CLAUDE;
+    if (Array.isArray(data?.choices?.[0]?.delta?.content ?? data?.choices?.[0]?.message?.content)) return chat_completion_sources.MISTRALAI;
+    if (data?.choices?.[0]?.delta?.reasoning_details || data?.choices?.[0]?.message?.reasoning_details) return chat_completion_sources.OPENROUTER;
+    if (data?.choices?.[0]?.delta?.reasoning_content || data?.choices?.[0]?.message?.reasoning_content) return chat_completion_sources.CUSTOM;
+    return chat_completion_sources.OPENAI;
+}
+
 /** Read only completed output. Preview must never submit, cancel, or run tools. */
 export async function readRecoveredGeneration(record, signal) {
     const url = `/api/backends/chat-completions/generations/${record.generationId}`;
@@ -3534,13 +3552,7 @@ export async function readRecoveredGeneration(record, signal) {
         handleChunk: parsed => ({ skip: Boolean(parsed.x_sillytavern) }),
         allowSwipe: parsed => record.canMultiSwipe && parsed.choices?.[0]?.index > 0,
         getReply: (parsed, state) => {
-            // The active connection profile may have changed since admission.
-            let source = chat_completion_sources.OPENAI;
-            if (parsed.candidates) source = chat_completion_sources.MAKERSUITE;
-            else if (parsed.delta?.message) source = chat_completion_sources.COHERE;
-            else if (parsed.delta) source = chat_completion_sources.CLAUDE;
-            else if (Array.isArray(parsed.choices?.[0]?.delta?.content)) source = chat_completion_sources.MISTRALAI;
-            return getStreamingReply(parsed, state, { chatCompletionSource: source, overrideShowThoughts: false });
+            return getStreamingReply(parsed, state, { chatCompletionSource: record.chatCompletionSource ?? inferResponseSource(parsed), overrideShowThoughts: false });
         },
     });
     return { text, swipes };
@@ -3691,12 +3703,12 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
  * @param {Object} data - response data from a chat completions-like source
  * @returns {import('./logprobs.js').TokenLogprobs[] | null} converted logprobs
  */
-function parseChatCompletionLogprobs(data) {
+function parseChatCompletionLogprobs(data, chatCompletionSource = oai_settings.chat_completion_source) {
     if (!data) {
         return null;
     }
 
-    switch (oai_settings.chat_completion_source) {
+    switch (chatCompletionSource) {
         case chat_completion_sources.OPENAI:
         case chat_completion_sources.AZURE_OPENAI:
         case chat_completion_sources.DEEPSEEK:

@@ -1,4 +1,5 @@
-import { getRequestHeaders } from '../script.js';
+import { characters, getRequestHeaders } from '../script.js';
+import { groups } from './group-chats.js';
 import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { cancelGenerationWithConfirmation } from './generation-recovery.js';
@@ -59,7 +60,15 @@ export async function openGenerationJobs() {
             if (!jobs.length) addText(content, t`You have no active generation jobs.`);
             for (const job of jobs) {
                 const row = document.createElement('div');
-                row.className = 'flex-container flexFlowColumn flexGap10';
+                row.className = 'flex-container flexFlowColumn flexGap10 alignItemsCenter';
+                if (job.chatId) {
+                    const owner = job.groupId
+                        ? groups.find(group => String(group.id) === job.groupId)
+                        : job.characterAvatar
+                            ? characters.find(character => character?.avatar === job.characterAvatar)
+                            : groups.find(group => group.chats?.includes(job.chatId));
+                    addText(row, owner?.name ? `${owner.name}: ${job.chatId}` : job.chatId, 'strong');
+                }
                 addText(row, job.id, 'code');
                 const state = job.state === 'queued' ? t`Queued`
                     : job.state === 'running' ? t`Running` : t`Cancellation requested`;
@@ -74,7 +83,7 @@ export async function openGenerationJobs() {
                 } else {
                     const cancel = document.createElement('button');
                     cancel.type = 'button';
-                    cancel.className = 'menu_button';
+                    cancel.className = 'menu_button red_button';
                     cancel.textContent = t`Cancel`;
                     cancel.addEventListener('click', async () => {
                         root.querySelectorAll('button').forEach(button => { button.disabled = true; });

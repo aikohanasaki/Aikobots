@@ -6748,6 +6748,7 @@
     "Connection lost. The server may still be generating. Tap to reconnect.": "接続が切れました。サーバーではまだ生成が続いている可能性があります。タップして再接続してください。",
     "Connection interrupted. Your response is still pending. Tap to reconnect.": "接続が中断されました。応答はまだ処理待ちまたは生成中です。タップして再接続してください。",
     "Your response is ready. Tap to recover it.": "応答が完成しました。タップして復元してください。",
+    "The response could not be decoded. Tap to retry recovery.": "応答を解析できませんでした。タップして復元を再試行してください。",
     "Generation cancellation is pending.": "生成のキャンセルを処理中です。",
     "Generation failed.": "生成に失敗しました。",
     "Your generation queue is full. Wait for an existing generation to finish and try again.": "生成キューがいっぱいです。進行中の生成が完了するのを待ってから、もう一度お試しください。",

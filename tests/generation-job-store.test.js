@@ -80,9 +80,10 @@ describe('generation job store', () => {
         rmSync(dataRoot, { recursive: true, force: true });
     });
 
-    it('lists only owner active scheduling metadata, even without recovery records', () => {
+    it('lists only owner active scheduling and chat label fields, even without recovery records', () => {
         for (const [id, userHandle] of [['queued', 'alice'], ['running', 'alice'], ['cancelling', 'alice'], ['done', 'alice'], ['other', 'bob']]) {
-            createGenerationJob({ id, userHandle, requestFingerprint: 'synthetic', requestId: 'synthetic-request' });
+            const chatRef = id === 'queued' ? { type: 'group', chatId: 'Trip' } : { type: 'character', avatarUrl: 'a.png', fileName: 'Home' };
+            createGenerationJob({ id, userHandle, requestFingerprint: 'synthetic', requestId: 'synthetic-request', chatRef });
         }
         markGenerationJobRunning('running', 'alice');
         markGenerationJobRunning('cancelling', 'alice');
@@ -93,7 +94,9 @@ describe('generation job store', () => {
         expect(rows.map(row => row.id).sort()).toEqual(['cancelling', 'queued', 'running']);
         expect(rows.map(row => row.state).sort()).toEqual(['cancel_requested', 'queued', 'running']);
         for (const row of rows) {
-            expect(Object.keys(row).sort()).toEqual(['createdAt', 'id', 'state', 'updatedAt']);
+            expect(Object.keys(row).sort()).toEqual(['characterAvatar', 'chatId', 'createdAt', 'groupId', 'id', 'state', 'updatedAt']);
+            expect(row.chatId).toBe(row.id === 'queued' ? 'Trip' : 'Home');
+            expect(row.characterAvatar).toBe(row.id === 'queued' ? null : 'a.png');
             expect(row.updatedAt).toBeGreaterThanOrEqual(row.createdAt);
         }
         expect(listActiveGenerationJobs('nobody')).toEqual([]);
@@ -202,22 +205,25 @@ describe('generation job store', () => {
                 startedAt: now,
                 stream: false,
                 canMultiSwipe: false,
+                chatCompletionSource: 'claude',
                 forceChid: null,
                 swipeTarget: null,
                 prompt: 'unexpected-field-sentinel',
             },
         });
 
+        closeGenerationJobStore();
         expect(listGenerationRecoveries('bob')).toEqual([]);
         expect(listGenerationRecoveries('alice')).toEqual([
             expect.objectContaining({
                 id,
-                recovery: expect.objectContaining({ stream: false }),
+                recovery: expect.objectContaining({ stream: false, chatCompletionSource: 'claude' }),
                 resolvedAt: null,
             }),
         ]);
         expect(listGenerationRecoveries('alice')[0].recovery).not.toHaveProperty('prompt');
         expect(listGenerationRecoveries('alice')[0].recovery.chatIdentity.characterAvatar).toBe('alice.png');
+        expect(listActiveGenerationJobs('alice')[0]).toMatchObject({ chatId: 'chat-1', characterAvatar: 'alice.png' });
         expect(readGenerationDatabaseBytes().includes(Buffer.from('unexpected-field-sentinel'))).toBe(false);
 
         expect(resolveGenerationRecovery(id, 'alice').resolvedAt).toEqual(expect.any(Number));

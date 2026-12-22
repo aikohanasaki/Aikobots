@@ -338,6 +338,17 @@ export function extractReasoningFromData(data, {
         return '';
     }
 
+    return readProviderReasoning(data, { mainApi, ignoreShowThoughts, chatCompletionSource });
+}
+
+/** Checks whether a provider returned reasoning without exposing hidden reasoning text. */
+export function hasReasoningFromData(data, { mainApi = null, chatCompletionSource = null } = {}) {
+    const reasoning = readProviderReasoning(data, { mainApi, chatCompletionSource, ignoreShowThoughts: true });
+    return typeof reasoning === 'string' && Boolean(reasoning.trim());
+}
+
+/** Reads provider-specific reasoning before applying display preferences. */
+function readProviderReasoning(data, { mainApi, ignoreShowThoughts, chatCompletionSource }) {
     switch (mainApi ?? main_api) {
         case 'openai':
             if (!ignoreShowThoughts && !oai_settings.show_thoughts) break;
