@@ -2,6 +2,39 @@ import moment from 'moment';
 import seedrandom from 'seedrandom';
 import droll from 'droll';
 
+/** Resolves history-dependent macros from the admitted, complete chat snapshot. */
+export function resolveHistoryMacroValues(messages, snapshot, parseTimestamp) {
+    const find = (filter = () => true, excludeSwipe = true) => messages.findLastIndex(message =>
+        message && (!excludeSwipe || !message.swipes || !(message.swipe_id >= message.swipes.length)) && filter(message));
+    const last = find();
+    const user = find(message => message.is_user && !message.is_system);
+    const character = find(message => !message.is_user && !message.is_system);
+    const swipe = messages[find(() => true, false)];
+    let seenMessage = false;
+    let idle = 'just now';
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        if (!message || message.is_system) continue;
+        if (message.is_user && seenMessage) {
+            const timestamp = message.send_date ? parseTimestamp(message.send_date, NaN) : NaN;
+            if (Number.isFinite(timestamp)) {
+                idle = moment.duration(moment(snapshot.now).diff(timestamp)).locale(snapshot.locale || 'en').humanize();
+            }
+            break;
+        }
+        seenMessage = true;
+    }
+    return {
+        lastMessage: messages[last]?.mes ?? '',
+        lastMessageId: last < 0 ? '' : String(last),
+        lastUserMessage: messages[user]?.mes ?? '',
+        lastCharMessage: messages[character]?.mes ?? '',
+        lastSwipeId: swipe?.swipes?.length ?? '',
+        currentSwipeId: swipe?.swipe_id == null ? '' : swipe.swipe_id + 1,
+        idle_duration: idle,
+    };
+}
+
 function escapeRegex(string) {
     return String(string).replace(/[/\-\\^$*+?.()|[\]{}]/g, '\\$&');
 }

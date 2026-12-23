@@ -84,7 +84,7 @@ export function fromGoogleInteraction(interaction) {
 }
 
 /** Translate Interactions SSE events to the existing Google SSE contract. */
-export function streamGoogleInteraction(fetchResponse, onComplete) {
+export function streamGoogleInteraction(fetchResponse, onComplete, retryOptions) {
     const output = async function* () {
         let pending = '';
         const stepTypes = new Map();
@@ -96,6 +96,7 @@ export function streamGoogleInteraction(fetchResponse, onComplete) {
         let completedInteraction;
         let outputText = '';
         let outputSteps = 0;
+        let generatedOutput = false;
         let textOnly = true;
         for await (const chunk of fetchResponse.body) {
             pending += decoder.decode(chunk, { stream: true });
@@ -110,6 +111,7 @@ export function streamGoogleInteraction(fetchResponse, onComplete) {
                 if (event.event_type === 'error' || event.event_type === 'interaction.failed' || event.interaction?.status === 'failed') {
                     const failure = event.error ?? event.interaction?.error;
                     const error = new Error('Google Interactions stream failed.');
+                    error.generatedOutput = generatedOutput;
                     if (failure?.code === 'service_unavailable' || Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE') error.upstreamStatus = 503;
                     throw error;
                 }
@@ -120,6 +122,11 @@ export function streamGoogleInteraction(fetchResponse, onComplete) {
                         if (event.step.content?.length) textOnly = false;
                     } else if (event.step?.type !== 'thought') textOnly = false;
                     if (event.step?.type === 'function_call') functionCalls.set(event.index, { name: event.step.name, arguments: '' });
+                }
+                // Tool arguments and media can be buffered before any translated output is emitted.
+                if ((event.event_type === 'step.start' && (event.step?.type === 'function_call' || event.step?.content?.length))
+                    || (event.event_type === 'step.delta' && (event.delta?.arguments || event.delta?.data || event.delta?.text || event.delta?.content?.text))) {
+                    generatedOutput = true;
                 }
                 if (event.event_type === 'step.delta' && functionCalls.has(event.index) && event.delta?.type === 'arguments_delta') functionCalls.get(event.index).arguments += event.delta.arguments || '';
                 if (event.event_type === 'step.delta' && event.delta?.type === 'thought_signature') signatures.set(event.index, event.delta.signature);
@@ -167,6 +174,27 @@ export function streamGoogleInteraction(fetchResponse, onComplete) {
         });
         yield 'data: [DONE]\n\n';
     };
-    const bytes = async function* () { for await (const event of output()) yield Buffer.from(event); };
+    const bytes = async function* () {
+        while (true) {
+            let emitted = false;
+            try {
+                for await (const event of output()) {
+                    emitted = true;
+                    yield Buffer.from(event);
+                }
+                return;
+            } catch (error) {
+                if (emitted || error.generatedOutput || error.upstreamStatus !== 503 || !await retryOptions?.retry?.(fetchResponse.headers.get('retry-after'))) throw error;
+                fetchResponse.body?.destroy();
+                fetchResponse = await retryOptions.refetch();
+                if (!fetchResponse.ok) {
+                    fetchResponse.body?.destroy();
+                    const failure = new Error('Google Interactions retry failed.');
+                    if (fetchResponse.status === 503) failure.upstreamStatus = 503;
+                    throw failure;
+                }
+            }
+        }
+    };
     return new Response(Readable.from(bytes()), { status: fetchResponse.status, headers: { 'content-type': 'text/event-stream' } });
 }

@@ -1501,6 +1501,7 @@ export function consumeOpenAIResponseData(requestId = null) {
 
 export async function buildServerAssemblyPayload({
     model: requestedModel,
+    serverHistory = false,
     coreChat,
     name2,
     charDescription,
@@ -1544,7 +1545,7 @@ export async function buildServerAssemblyPayload({
         }))
         : [];
     const groupMacroValues = getGroupMacroValues(name2);
-    const macroSnapshot = getServerMacroSnapshot();
+    const macroSnapshot = getServerMacroSnapshot({ serverHistory });
     const serializedCoreChat = Array.isArray(coreChat)
         ? structuredClone(coreChat).map(message => ({
             ...message,

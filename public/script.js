@@ -9369,7 +9369,7 @@ export function substituteParams(content, _name1, _name2, _original, _group, _re
     return evaluateMacros(content, environment, postProcessFn);
 }
 
-export function getServerMacroSnapshot() {
+export function getServerMacroSnapshot({ serverHistory = false } = {}) {
     const macroNames = new Set([
         'user',
         'char',
@@ -9422,6 +9422,7 @@ export function getServerMacroSnapshot() {
     const values = {};
     const registeredValues = {};
     for (const macroName of macroNames) {
+        if (serverHistory && ['lastMessage', 'lastMessageId', 'lastUserMessage', 'lastCharMessage', 'lastSwipeId', 'currentSwipeId', 'idle_duration'].includes(macroName)) continue;
         const marker = `{{${macroName}}}`;
         const resolved = substituteParams(marker);
         if (resolved !== marker) {
@@ -9440,6 +9441,7 @@ export function getServerMacroSnapshot() {
         globalVariables: structuredClone(extension_settings.variables.global || {}),
         chatId: chat_metadata['main_chat'] ?? getCurrentChatId() ?? '',
         now: new Date().toISOString(),
+        locale: getCurrentLocale(),
     };
 }
 
@@ -11656,6 +11658,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
     const promptSnapshotTarget = getPromptSnapshotTarget(type, swipeTarget);
     const promptContext = await buildServerAssemblyPayload({
         model: serverPreparationSource ? preparedOpenAIRequest?.generateData?.model : undefined,
+        serverHistory: Boolean(serverPreparationSource),
         coreChat: getCoreChatPayloadForAssembly(coreChat, serverPreparationSource),
         name2: name2,
         charDescription: description,

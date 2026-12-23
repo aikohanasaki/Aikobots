@@ -226,7 +226,8 @@ function getChatIdHash() {
 export function getLastMessageId({ exclude_swipe_in_progress, exclude_swipe_in_propress, filter = null } = {}) {
     const shouldExcludeSwipeInProgress = exclude_swipe_in_progress ?? exclude_swipe_in_propress ?? true;
     for (let i = chat?.length - 1; i >= 0; i--) {
-        let message = chat[i];
+        const message = chat[i];
+        if (!message) break;
 
         // If ignoring swipes and the message is being swiped, continue
         // We can check if a message is being swiped by checking whether the current swipe id is not in the list of finished swipes yet
@@ -355,6 +356,7 @@ function getTimeSinceLastMessage() {
 
         for (let i = chat.length - 1; i >= 0; i--) {
             const message = chat[i];
+            if (!message) break;
 
             if (message.is_system) {
                 continue;
@@ -596,8 +598,8 @@ export function evaluateMacros(content, env, postProcessFn) {
 
         try {
             content = content.replace(macro.regex, (...args) => postProcessFn(macro.replace(...args)));
-        } catch (e) {
-            console.warn(`Macro content can't be replaced: ${macro.regex} in ${content}`, e);
+        } catch {
+            console.warn('Macro content could not be replaced.');
         }
     }
 

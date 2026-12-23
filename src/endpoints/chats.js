@@ -816,7 +816,7 @@ function normalizeLongChatConfig({ displayCount = LONG_CHAT_DISPLAY_DEFAULT } = 
 }
 
 /** Parses persisted message dates, retaining the caller's fallback for missing or invalid dates. */
-function normalizeChatTimestamp(value, fallback) {
+export function normalizeChatTimestamp(value, fallback) {
     if (typeof value === 'number' && Number.isFinite(value)) {
         return value;
     }
@@ -5676,7 +5676,7 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
             const config = normalizeLongChatConfig({
                 displayCount: request.body.display_count,
             });
-            const rangeStart = request.body.range_start === undefined ? null : Number(request.body.range_start);
+            const rangeStart = request.body.range_start == null ? null : Number(request.body.range_start);
             const count = request.body.count === undefined ? null : Number(request.body.count);
             const hydrateFull = request.body.hydrate_full === true;
             try {
@@ -6663,7 +6663,7 @@ router.post('/group/get', async (request, response) => {
                     return response.status(409).send({ error: 'chat_migration_required' });
                 }
                 if (request.body.chunked) {
-                    const requestedStart = request.body.range_start === undefined ? null : Number(request.body.range_start);
+                    const requestedStart = request.body.range_start == null ? null : Number(request.body.range_start);
                     const requestedCount = request.body.count === undefined ? null : Number(request.body.count);
                     const config = normalizeLongChatConfig({
                         displayCount: request.body.display_count,

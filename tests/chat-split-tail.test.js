@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { beforeAll, describe, expect, it } from '@jest/globals';
 
+let router;
 let applyLoadedMessageRange;
 let buildChunkedChatPayload;
 let getLogicalChatData;
@@ -44,6 +45,7 @@ describe('SQLite chat length handling', () => {
         utilModule.setConfigFilePath(getConfigPath());
 
         const chatsModule = await import('../src/endpoints/chats.js');
+        router = chatsModule.router;
         applyLoadedMessageRange = chatsModule.applyLoadedMessageRange;
         buildChunkedChatPayload = chatsModule.buildChunkedChatPayload;
         getLogicalChatData = chatsModule.getLogicalChatData;
@@ -72,6 +74,28 @@ describe('SQLite chat length handling', () => {
             expect(payload.messages.at(-1).mes).toBe('message 999');
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    it.each([false, true])('defaults chunked HTTP reads to the tail (group=%s)', async group => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-tail-route-'));
+        const directory = group ? root : path.join(root, 'Character');
+        fs.mkdirSync(directory, { recursive: true });
+        try {
+            await writeLogicalChat(path.join(directory, 'chat.jsonl'), makeHeader(group ? { is_group_chat_header: true } : {}), makeMessages(310));
+            const route = router.stack.find(layer => layer.route?.path === (group ? '/group/get' : '/get')).route.stack.at(-1).handle;
+            for (const [rangeStart, count] of [[undefined, 100], [null, 100], [0, 100], [null, 500]]) {
+                let payload;
+                await route({
+                    user: { profile: {}, directories: { chats: root, groupChats: root } },
+                    body: { avatar_url: 'Character.png', file_name: 'chat', id: 'chat', chunked: true, count, range_start: rangeStart },
+                }, { send: value => { payload = value; }, status: () => { throw new Error('Unexpected route error'); } });
+                expect(payload.loadedRangeStart).toBe(rangeStart === 0 ? 0 : Math.max(0, 310 - count));
+                expect(payload.loadedRangeEnd).toBe(rangeStart === 0 ? 99 : 309);
+                expect(payload.messages).toHaveLength(Math.min(count, 310));
+            }
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
         }
     });
 

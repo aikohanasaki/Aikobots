@@ -233,7 +233,10 @@ describe('server-first generation preparation', () => {
         }
     });
 
-    it.each(['live', 'before failure', 'during backoff'])('keeps the same Google retry budget with delivery %s', async mode => {
+    it.each([
+        ['live', false], ['before failure', false], ['during backoff', false],
+        ['live', true], ['before failure', true], ['during backoff', true],
+    ])('keeps the same Google retry budget with delivery %s (stream failure=%s)', async (mode, streamFailure) => {
         const { request, options } = await makeSource();
         const preparation = makePreparation();
         preparation.prompt_context = {};
@@ -242,7 +245,9 @@ describe('server-first generation preparation', () => {
             reverse_proxy: 'https://synthetic.invalid', proxy_password: 'dummy',
         });
         const first = Promise.withResolvers();
-        const unavailable = () => new nodeFetch.Response('synthetic-private-error', { status: 503 });
+        const unavailable = () => streamFailure
+            ? new nodeFetch.Response('data: ' + JSON.stringify({ event_type: 'error', error: { code: 503, message: 'synthetic-private-error' } }) + '\n\n')
+            : new nodeFetch.Response('synthetic-private-error', { status: 503 });
         providerFetch.mockReset().mockReturnValueOnce(first.promise).mockImplementationOnce(unavailable);
         const admission = new MockResponse();
         await createGeneration({ ...request, body: { generation_id: options.id, preparation } }, admission);
@@ -272,7 +277,7 @@ describe('server-first generation preparation', () => {
         expect(live.includes('[DONE]')).toBe(mode === 'live');
         expect(providerFetch).toHaveBeenCalledTimes(2);
         expect(replay.match(/googleRetry/g)).toHaveLength(1);
-        expect(replay).toContain('GOOGLE_503_EXHAUSTED');
+        expect(replay).toContain(streamFailure ? 'GOOGLE_STREAM_UNAVAILABLE' : 'GOOGLE_503_EXHAUSTED');
         expect(replay).toContain('"retry_count":1');
         expect(replay).not.toContain('synthetic-private-error');
     }, 15000);

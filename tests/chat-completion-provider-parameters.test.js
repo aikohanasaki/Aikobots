@@ -482,7 +482,7 @@ it.each([
     const event = event_type === 'error' ? { event_type, error } : { event_type, interaction: { status: 'failed', error } };
     if (retries) fetchMock.mockResolvedValueOnce(new nodeFetch.Response(null, { status: 503 }));
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response(`data: ${JSON.stringify(event)}\n\n`));
-    const result = await run('makersuite', true, { model: 'gemini-4-neon', google_api_mode: 'latest' });
+    const result = await run('makersuite', true, { model: 'gemini-4-neon', google_api_mode: 'latest', google_503_retries: retries });
     expect(fetchMock).toHaveBeenCalledTimes(retries + 1);
     expect(result.chunks.join('')).toContain('GOOGLE_STREAM_UNAVAILABLE');
     expect(result.chunks.join('')).toContain(`"retry_count":${retries}`);

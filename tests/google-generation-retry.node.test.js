@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Response } from 'node-fetch';
+import { streamGoogleInteraction } from '../src/google-interactions.js';
 import { createGoogleGenerationFetch, parseRetryAfterHeader } from '../src/google-generation-retry.js';
 
 test('shares five retries across Google API calls and honors backoff and Retry-After', async () => {
@@ -41,6 +42,33 @@ test('falls back to normal backoff for malformed or unrepresentable Retry-After 
     });
     assert.equal((await send('interactions')).status, 200);
     assert.equal(calls, 2);
+});
+
+test('shares five retries across HTTP and empty Interactions streams, and preserves partial output', async () => {
+    for (const mode of ['exhausted', 'partial', 'success']) {
+        const partial = mode === 'partial';
+        const event = object => 'data: ' + JSON.stringify(object) + '\n\n';
+        const failed = event({ event_type: 'error', error: { code: 503 } });
+        const output = event({ event_type: 'step.start', index: 0, step: { type: 'model_output' } }) + event({ event_type: 'step.delta', index: 0, delta: { type: 'text', text: 'synthetic' } });
+        let calls = 0;
+        const progress = [];
+        const send = createGoogleGenerationFetch(5, new AbortController().signal, attempt => progress.push(attempt), {
+            fetchImpl: async () => {
+                calls++;
+                if (calls === 1) return new Response(null, { status: 503 });
+                if (mode === 'success' && calls === 6) return new Response(output + event({ event_type: 'interaction.completed', interaction: { status: 'completed' } }));
+                return new Response((partial ? output : '') + failed);
+            },
+            wait: async () => {},
+        });
+        const response = streamGoogleInteraction(await send('interactions'), undefined, {
+            retry: send.retry, refetch: () => send('interactions'),
+        });
+        if (mode === 'success') assert.match(await response.text(), /synthetic/);
+        else await assert.rejects(async () => { for await (const chunk of response.body) void chunk; }, { upstreamStatus: 503 });
+        assert.equal(calls, partial ? 2 : 6);
+        assert.deepEqual(progress, partial ? [1] : [1, 2, 3, 4, 5]);
+    }
 });
 
 test('stopping during backoff cancels the timer and prevents another provider call', async () => {

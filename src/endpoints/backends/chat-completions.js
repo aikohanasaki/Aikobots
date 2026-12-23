@@ -51,7 +51,7 @@ import {
 } from '../../prompt-converters.js';
 import { assembleChatCompletionPrompt } from '../../prompting/chat-completion-assembly.js';
 import { compareChatCompletionMessages } from '../../prompting/chat-completion-compare.js';
-import { createMacroState, evaluatePromptMacros } from '../../prompting/macro-evaluator.js';
+import { createMacroState, evaluatePromptMacros, resolveHistoryMacroValues } from '../../prompting/macro-evaluator.js';
 import { getRegexedString, regex_placement } from '../../prompting/regex-runtime.js';
 import { runServerGenerationExtensions } from '../../extensions/server-runtime.js';
 import { withDirectoryLock } from '../../file-system-lock.js';
@@ -63,7 +63,7 @@ import {
     normalizePromptCacheUsage,
 } from '../../prompt-cache-usage.js';
 import { prepareEntriesForScan, resolveSortedEntriesPayload } from '../worldinfo.js';
-import { resolveCoreChatPayload, resolveLogicalChatReference, withChatReferenceLock } from '../chats.js';
+import { normalizeChatTimestamp, resolveCoreChatPayload, resolveLogicalChatReference, withChatReferenceLock } from '../chats.js';
 import {
     ACTIVE_SESSION_ERROR,
     ACTIVE_SESSION_LOCK_MESSAGE,
@@ -1593,7 +1593,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
                 if (!unsupported) return createProviderJsonResult({ error: { message: 'Google Interactions request failed.' } }, { status: result.status, ok: false });
                 // The original Gemini body is intact; retry once through generateContent.
             } else if (stream) {
-                return createProviderStreamResult(streamGoogleInteraction(result, conversation?.complete));
+                return createProviderStreamResult(streamGoogleInteraction(result, conversation?.complete, { retry: fetchGoogle.retry, refetch: () => fetchGoogle(interactionsUrl, options) }));
             } else {
                 const interaction = await result.json();
                 const reply = fromGoogleInteraction(interaction);
@@ -2540,6 +2540,10 @@ async function snapshotServerGenerationSource(request, preparation) {
 async function prepareServerGenerationBody(request, preparation, snapshot) {
     const promptContext = snapshot.promptContext;
     promptContext.type = preparation.source.generationType;
+    if (promptContext.macroSnapshot) {
+        Object.assign(promptContext.macroSnapshot.values ??= {}, resolveHistoryMacroValues(snapshot.messages, promptContext.macroSnapshot, normalizeChatTimestamp));
+        if (promptContext.worldInfoRequest) promptContext.worldInfoRequest.macroSnapshot = promptContext.macroSnapshot;
+    }
     promptContext.coreChat = await prepareServerCoreChat(request.user.directories, snapshot.messages, promptContext);
     if (promptContext.type === 'continue') {
         const lastContent = String(promptContext.coreChat.at(-1)?.mes || '');
@@ -3528,7 +3532,7 @@ async function forwardFetchResponseWithWorldInfo(from, to, request, timedWorldIn
         streamCompleted = !responseClosed;
         console.info('Streaming request finished');
     } catch (error) {
-        // Once streaming starts, a second POST could duplicate an accepted generation.
+        // The provider transport handles safe pre-output retries before errors reach this stream.
         if (!responseClosed && !to.writableEnded && !request.activeSessionOperation?.signal?.aborted) {
             const unavailable = request.body?.chat_completion_source === CHAT_COMPLETION_SOURCES.MAKERSUITE && error?.upstreamStatus === 503;
             const failure = unavailable
