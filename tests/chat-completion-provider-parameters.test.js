@@ -453,8 +453,8 @@ it.each([['latest', true], ['preserve_compatibility', false]])('recovers from an
     }
 });
 
-it.each([[502, 0], [503, 0], [502, 3]])('preserves provider diagnostics for %s with a limit of %s', async (status, limit) => {
-    expect((await run('makersuite', false, { google_503_retries: 6 })).statusCode).toBe(400);
+it.each([[502, 0], [503, 0], [502, 10]])('preserves provider diagnostics for %s with a limit of %s', async (status, limit) => {
+    expect((await run('makersuite', false, { google_503_retries: 11 })).statusCode).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
     fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({
         error: { code: 'SYNTHETIC_PROVIDER_ERROR', message: 'Synthetic provider error.' },

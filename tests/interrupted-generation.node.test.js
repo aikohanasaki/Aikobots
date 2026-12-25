@@ -725,7 +725,7 @@ test('an empty Google 503 shows once without offering to discard or obscuring an
     const source = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
     const onError = script.indexOf('    async function onError(exception) {');
     for (const [stream, code, count, expected] of [
-        [true, 'GOOGLE_503_EXHAUSTED', 2, /HTTP 503 .*before streaming started\. The request was retried 2 times/],
+        [true, 'GOOGLE_503_EXHAUSTED', 10, /HTTP 503 .*before streaming started\. The request was retried 10 times/],
         [true, 'GOOGLE_STREAM_UNAVAILABLE', 0, /503 .*during streaming\. No automatic retries/],
         [true, 'GOOGLE_STREAM_UNAVAILABLE', 1, /503 .*during streaming\. The request was retried once/],
         [false, 'GOOGLE_503_EXHAUSTED', 0, /HTTP 503 .*before streaming started\. No automatic retries/],

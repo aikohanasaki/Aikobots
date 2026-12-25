@@ -1648,7 +1648,7 @@ function formatProviderErrorMessage(error, fallbackMessage) {
         let retries = '';
         if (count === 0) retries = t`No automatic retries were made.`;
         else if (count === 1) retries = t`The request was retried once.`;
-        else if (Number.isInteger(count) && count >= 2 && count <= 5) retries = t`The request was retried ${count} times.`;
+        else if (Number.isInteger(count) && count >= 2 && count <= 10) retries = t`The request was retried ${count} times.`;
         return [message, retries, t`Please try again manually.`].filter(Boolean).join(' ');
     }
     if (error?.code === 'GOOGLE_502_EXHAUSTED') {

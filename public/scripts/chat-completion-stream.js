@@ -7,7 +7,7 @@ export function createGoogleRetryNotice() {
     return {
         show(progress) {
             const { attempt, limit } = progress || {};
-            if (!Number.isInteger(attempt) || !Number.isInteger(limit) || attempt <= displayedAttempt || attempt > limit || limit > 5) return;
+            if (!Number.isInteger(attempt) || !Number.isInteger(limit) || attempt <= displayedAttempt || attempt > limit || limit > 10) return;
             displayedAttempt = attempt;
             const message = t`Google AI Studio returned 503. Retrying ${attempt} of ${limit}…`;
             if (notice) notice.find('.toast-message').text(message);

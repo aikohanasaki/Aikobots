@@ -1289,7 +1289,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
         return createProviderJsonResult({ error: { message: 'Invalid Gemini cache write mode.' } }, { status: 400, ok: false });
     }
     const retryLimit = request.body.google_503_retries ?? 3;
-    if (!useVertexAi && (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 5)) {
+    if (!useVertexAi && (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 10)) {
         return createProviderJsonResult({ error: { message: 'Invalid Google AI Studio retry limit.' } }, { status: 400, ok: false });
     }
     const reasoningEffort = request.body.reasoning_effort ?? 'auto';
