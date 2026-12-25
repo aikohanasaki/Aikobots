@@ -16,6 +16,7 @@ let compileScene;
 let deleteSqliteMessageByUuid;
 let deleteChatStorageCompanions;
 let exportDatabaseFile;
+let withScopedSqliteConnections;
 let getLogicalChatData;
 let getNewChatTargetConflict;
 let getChatSearchResult;
@@ -210,6 +211,7 @@ describe('SQLite chat length handling', () => {
         validateMessageSwipeState = identityModule.validateMessageSwipeState;
         insertLogicalMessageAfter = sqliteModule.insertLogicalMessageAfter;
         loadDb = sqliteModule.loadDb;
+        withScopedSqliteConnections = sqliteModule.withScopedSqliteConnections;
         migrateChatHeaderReferences = lorebookModule.migrateChatHeaderReferences;
         moveSqliteMessagesAdjacent = chatsModule.moveSqliteMessagesAdjacent;
         writeLogicalChat = chatsModule.writeLogicalChat;
@@ -2187,8 +2189,9 @@ describe('SQLite chat length handling', () => {
         try {
             const message = makeMultiSwipeAssistant();
             message.mes = 'contradictory active text';
-            await expect(writeLogicalChat(chatPath, makeHeader(), [makeMessages(1)[0], message]))
+            await expect(withScopedSqliteConnections(() => writeLogicalChat(chatPath, makeHeader(), [makeMessages(1)[0], message])))
                 .rejects.toMatchObject({ error: 'invalid_message_swipe_state' });
+            expect(fs.readdirSync(tempDir)).toEqual([]);
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }

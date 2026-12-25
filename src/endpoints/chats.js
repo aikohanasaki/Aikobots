@@ -64,6 +64,7 @@ import {
 import {
     loadDb,
     saveDb,
+    withScopedSqliteConnections,
     exportDatabaseFile,
     getMessages,
     setMessages,
@@ -4666,11 +4667,12 @@ function importRisuChat(userName, characterName, jsonData) {
  */
 async function checkChatIntegrity(filePath, integritySlug) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
-    if (!fs.existsSync(filePath) && !fs.existsSync(sqlitePath)) {
+    const hasSqlite = fs.existsSync(sqlitePath);
+    if (!fs.existsSync(filePath) && !hasSqlite) {
         return true;
     }
 
-    const segments = await getChatSegments(filePath);
+    const segments = await getChatSegments(filePath, { metadataOnly: hasSqlite });
     const jsonData = segments.header;
     const chatIntegrity = jsonData?.chat_metadata?.integrity;
 
@@ -4933,7 +4935,7 @@ router.post('/message/append', validateAvatarUrlMiddleware, async function (requ
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
-        return await withChatSaveLock(filePath, async () => {
+        return await withChatSaveLock(filePath, () => withScopedSqliteConnections(async () => {
             await request.activeSessionOperation?.assertAllowed();
             const payload = await appendSqliteMessage({
                 filePath,
@@ -4943,7 +4945,7 @@ router.post('/message/append', validateAvatarUrlMiddleware, async function (requ
             });
             await maybeBackupSqliteChatAfterAppend(request.user, filePath, directoryName, payload.totalMessages);
             return response.send(payload);
-        });
+        }));
     } catch (error) {
         if (isActiveSessionError(error)) {
             return sendActiveSessionRequired(response);
@@ -5479,7 +5481,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
             fs.mkdirSync(directoryPath, { recursive: true });
         }
 
-        return await withChatSaveLock(filePath, async () => {
+        return await withChatSaveLock(filePath, () => withScopedSqliteConnections(async () => {
             if (requiresChatMigration(filePath)) return response.status(409).send({ error: 'chat_migration_required' });
             if (checkIntegrity && !request.body.force) {
                 const integritySlug = chatData?.[0]?.chat_metadata?.integrity;
@@ -5629,7 +5631,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 tailCount: writeResult.tailCount,
                 payload: null,
             });
-        });
+        }));
     } catch (error) {
         if (isActiveSessionError(error)) {
             return sendActiveSessionRequired(response);
