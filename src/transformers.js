@@ -3,17 +3,22 @@ import fs from 'node:fs';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 
-import { pipeline, env, RawImage } from 'sillytavern-transformers';
 import { getConfigValue } from './util.js';
 import { serverDirectory } from './server-directory.js';
 
-configureTransformers();
-
-function configureTransformers() {
-    // Limit the number of threads to 1 to avoid issues on Android
-    env.backends.onnx.wasm.numThreads = 1;
-    // Use WASM from a local folder to avoid CDN connections
-    env.backends.onnx.wasm.wasmPaths = path.join(serverDirectory, 'node_modules', 'sillytavern-transformers', 'dist') + path.sep;
+let transformersPromise = null;
+async function getTransformers() {
+    if (!transformersPromise) {
+        transformersPromise = import('sillytavern-transformers').then((mod) => {
+            mod.env.backends.onnx.wasm.numThreads = 1;
+            mod.env.backends.onnx.wasm.wasmPaths = path.join(serverDirectory, 'node_modules', 'sillytavern-transformers', 'dist') + path.sep;
+            return mod;
+        }).catch((error) => {
+            transformersPromise = null;
+            throw error;
+        });
+    }
+    return await transformersPromise;
 }
 
 const tasks = {
@@ -60,6 +65,7 @@ export async function getRawImage(image) {
         const byteArray = new Uint8Array(buffer);
         const blob = new Blob([byteArray]);
 
+        const { RawImage } = await getTransformers();
         const rawImage = await RawImage.fromBlob(blob);
         return rawImage;
     } catch {
@@ -135,6 +141,7 @@ export async function getPipeline(task, forceModel = '') {
     const model = forceModel || getModelForTask(task);
     const localOnly = !getConfigValue('extensions.models.autoDownload', true, 'boolean');
     console.log('Initializing transformers.js pipeline for task', task, 'with model', model);
+    const { pipeline } = await getTransformers();
     const instance = await pipeline(task, model, { cache_dir: cacheDir, quantized: tasks[task].quantized ?? true, local_files_only: localOnly });
     tasks[task].pipeline = instance;
     tasks[task].currentModel = model;

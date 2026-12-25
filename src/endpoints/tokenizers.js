@@ -8,9 +8,14 @@ import express from 'express';
 import fetch from 'node-fetch';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
-import { Tokenizer } from '@agnai/web-tokenizers';
-import { SentencePieceProcessor } from '@agnai/sentencepiece-js';
-import tiktoken from 'tiktoken';
+import { createRequire } from 'node:module';
+
+const requireModule = createRequire(import.meta.url);
+let tiktokenModule = null;
+function getTiktoken() {
+    tiktokenModule ??= requireModule('tiktoken');
+    return tiktokenModule;
+}
 
 import { convertClaudePrompt } from '../prompt-converters.js';
 import { getConfigValue, isValidUrl } from '../util.js';
@@ -193,6 +198,7 @@ class SentencePieceTokenizer {
     async #load() {
         try {
             const pathToModel = await getPathToTokenizer(this.#model, this.#fallbackModel);
+            const { SentencePieceProcessor } = await import('@agnai/sentencepiece-js');
             const instance = new SentencePieceProcessor();
             await instance.load(pathToModel);
             this.#instance = instance;
@@ -260,6 +266,7 @@ class WebTokenizer {
         try {
             const pathToModel = await getPathToTokenizer(this.#model, this.#fallbackModel);
             const fileBuffer = await fs.promises.readFile(pathToModel);
+            const { Tokenizer } = await import('@agnai/web-tokenizers');
             this.#instance = await Tokenizer.fromJSON(fileBuffer);
             console.info('Instantiated the tokenizer for', path.parse(pathToModel).name);
             return this.#instance;
@@ -565,7 +572,7 @@ export function getTiktokenTokenizer(model) {
         return tokenizersCache[model];
     }
 
-    const tokenizer = tiktoken.encoding_for_model(model);
+    const tokenizer = getTiktoken().encoding_for_model(model);
     console.info('Instantiated the tokenizer for', model);
     tokenizersCache[model] = tokenizer;
     return tokenizer;
@@ -583,7 +590,7 @@ function getTiktokenEncoding(encoding) {
         return tokenizersCache[cacheKey];
     }
 
-    const tokenizer = tiktoken.get_encoding(encoding);
+    const tokenizer = getTiktoken().get_encoding(encoding);
     console.info('Instantiated the tokenizer encoding for', encoding);
     tokenizersCache[cacheKey] = tokenizer;
     return tokenizer;

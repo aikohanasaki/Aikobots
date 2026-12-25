@@ -2,7 +2,14 @@ import { createRequire } from 'node:module';
 
 import fetch from 'node-fetch';
 import express from 'express';
-import { translate as bingTranslate } from 'bing-translate-api';
+let bingTranslatePromise = null;
+async function getBingTranslate() {
+    bingTranslatePromise ??= import('bing-translate-api').then(m => m.translate).catch((error) => {
+        bingTranslatePromise = null;
+        throw error;
+    });
+    return await bingTranslatePromise;
+}
 import iconv from 'iconv-lite';
 import urlJoin from 'url-join';
 
@@ -430,6 +437,7 @@ router.post('/bing', async (request, response) => {
 
         console.debug('Input text: ' + text);
 
+        const bingTranslate = await getBingTranslate();
         const result = await bingTranslate(text, null, lang);
         const translatedText = result?.translation;
         console.debug('Translated text: ' + translatedText);

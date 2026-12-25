@@ -10,7 +10,6 @@ import { Buffer } from 'node:buffer';
 import storage from 'node-persist';
 import express from 'express';
 import mime from 'mime-types';
-import archiver from 'archiver';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import sanitize from 'sanitize-filename';
 
@@ -1124,6 +1123,7 @@ export async function createBackupArchive(handle, response) {
     const directories = getUserDirectories(handle);
 
     console.info('Backup requested for', handle);
+    const { default: archiver } = await import('archiver');
     const archive = archiver('zip');
 
     archive.on('error', function (err) {

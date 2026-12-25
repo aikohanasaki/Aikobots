@@ -146,9 +146,16 @@ export function refreshMacroOutletValues(macroState, extensionPrompts = {}) {
     macroState.outletSegmentValues = buildOutletSegmentValues(extensionPrompts);
 }
 
+const POTENTIAL_MACRO_PATTERN = /\{\{|<(?:user|bot|char|charifnotgroup|group)>/i;
+
 export function evaluatePromptMacros(content, env = {}, { additional = {}, macroState = null, postProcessFn = (x) => x } = {}) {
     if (!content) {
         return '';
+    }
+
+    const rawContent = String(content);
+    if (!POTENTIAL_MACRO_PATTERN.test(rawContent)) {
+        return rawContent;
     }
 
     const state = macroState || createMacroState();
@@ -197,8 +204,7 @@ export function evaluatePromptMacros(content, env = {}, { additional = {}, macro
         return String(currentNumber + increment);
     };
 
-    const rawContent = String(content);
-    let result = String(content);
+    let result = rawContent;
     const macros = [
         { regex: /<USER>/gi, replace: () => getValue('user') },
         { regex: /<BOT>/gi, replace: () => getValue('char') },
