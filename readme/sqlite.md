@@ -112,6 +112,7 @@ STMB memory reminders store only per-chat delivery checkpoints in `chat_metadata
 
 ## Key Files
 
+- `src/active-session-store.js`: process-shared active-session lease and in-flight operation store in `DATA_ROOT/_active-session-leases/leases.sqlite` (`journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 10000`), replacing the legacy locked `leases.json` file with one-time migration of unexpired leases (restart all workers together when upgrading from `leases.json`).
 - `src/sqlite-manager.js`: native connection configuration, schema upgrades, JSONL migration, bounded reads, UUID lookup, transactions, and raw export.
 - `src/chat-storage.js`: canonical companion paths, cross-process locks, lifecycle cleanup, and storage snapshots.
 - `src/endpoints/chats.js`: path validation, authorization, revisions, active sessions, mutations, compatibility routes, imports, restores, repairs, and exports.

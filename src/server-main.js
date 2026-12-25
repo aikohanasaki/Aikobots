@@ -46,6 +46,7 @@ import cacheBuster from './middleware/cacheBuster.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
 import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import { activeSessionLockMiddleware, activeSessionRouter } from './middleware/activeSessionLock.js';
+import { closeActiveSessionStore } from './active-session-store.js';
 import {
     getVersion,
     color,
@@ -318,6 +319,7 @@ async function preSetupTasks() {
             await cleanupPlugins();
         }
         diskCache.dispose();
+        closeActiveSessionStore();
         setWindowTitle(consoleTitle);
         process.exit();
     };
