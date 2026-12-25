@@ -5,7 +5,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, jest, test } from '@jest/globals';
 import storage from 'node-persist';
 
-import { activeSessionStore } from '../src/active-session-store.js';
+import { activeSessionStore, closeActiveSessionStore } from '../src/active-session-store.js';
 import { getPasswordHash, getPasswordSalt, initUserStorage, setUserDataMiddleware, setUserSession, toKey } from '../src/users.js';
 
 const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'users-private-'));
@@ -23,6 +23,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+    closeActiveSessionStore();
     globalThis.DATA_ROOT = previousDataRoot;
     globalThis.DEFAULT_CONTENT_ROOT = previousContentRoot;
     globalThis.DEFAULT_SCAFFOLD_ROOT = previousScaffoldRoot;
