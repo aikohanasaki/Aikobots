@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -22,6 +22,29 @@ import {
     touchGenerationJob,
 } from '../src/generation-job-store.js';
 import { GenerationJobResponse } from '../src/generation-job-response.js';
+
+describe('generation job response', () => {
+    it('survives a failed timed write and keeps the events for the next flush', async () => {
+        const previousDataRoot = globalThis.DATA_ROOT;
+        const root = mkdtempSync(join(tmpdir(), 'aikobots-generation-response-'));
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            globalThis.DATA_ROOT = join(root, 'blocked');
+            writeFileSync(globalThis.DATA_ROOT, 'a file where the data directory should be');
+            const response = new GenerationJobResponse('timed-write-job', 'user', true);
+            response.write('data: {"text":"kept"}\n\n');
+            await new Promise(resolve => setTimeout(resolve, 250));
+
+            expect(warn).toHaveBeenCalled();
+            expect(response.pendingEvents).toEqual(['data: {"text":"kept"}']);
+        } finally {
+            warn.mockRestore();
+            closeGenerationJobStore();
+            globalThis.DATA_ROOT = previousDataRoot;
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
 
 describe('generation job store', () => {
     let dataRoot;

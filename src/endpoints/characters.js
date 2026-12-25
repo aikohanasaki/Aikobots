@@ -638,6 +638,11 @@ async function tryReadImage(imgPath, crop) {
     }
 }
 
+const CHAT_SIZE_CACHE_TTL_MS = 30_000;
+const MAX_CHAT_SIZE_CACHE_ENTRIES = 10_000;
+/** @type {Map<string, { dirMtimeMs: number, expiresAt: number, value: { chatSize: number, dateLastChat: number, latestChat: string } }>} */
+const chatSizeCache = new Map();
+
 /**
  * calculateChatSize - Calculates the total chat size for a given character.
  *
@@ -645,29 +650,44 @@ async function tryReadImage(imgPath, crop) {
  * @return {{ chatSize: number, dateLastChat: number, latestChat: string }} The total chat size and latest chat id.
  */
 const calculateChatSize = (charDir) => {
+    const dirStat = fs.statSync(charDir, { throwIfNoEntry: false });
+    if (!dirStat) {
+        chatSizeCache.delete(charDir);
+        return { chatSize: 0, dateLastChat: 0, latestChat: '' };
+    }
+
+    const now = Date.now();
+    const cached = chatSizeCache.get(charDir);
+    if (cached && cached.dirMtimeMs === dirStat.mtimeMs && now < cached.expiresAt) {
+        return cached.value;
+    }
+
     let chatSize = 0;
     let dateLastChat = 0;
     let latestChat = '';
     let latestChatMtime = 0;
 
-    if (fs.existsSync(charDir)) {
-        const chats = fs.readdirSync(charDir);
-        if (Array.isArray(chats) && chats.length) {
-            for (const chat of chats) {
-                const chatStat = fs.statSync(path.join(charDir, chat));
-                chatSize += chatStat.size;
-                dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
+    const chats = fs.readdirSync(charDir);
+    if (Array.isArray(chats) && chats.length) {
+        for (const chat of chats) {
+            const chatStat = fs.statSync(path.join(charDir, chat));
+            chatSize += chatStat.size;
+            dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
 
-                const extension = path.extname(chat).toLowerCase();
-                if (CHAT_STORAGE_EXTENSIONS.has(extension) && !chat.toLowerCase().endsWith('.head.jsonl') && chatStat.mtimeMs >= latestChatMtime) {
-                    latestChatMtime = chatStat.mtimeMs;
-                    latestChat = path.parse(chat).name;
-                }
+            const extension = path.extname(chat).toLowerCase();
+            if (CHAT_STORAGE_EXTENSIONS.has(extension) && !chat.toLowerCase().endsWith('.head.jsonl') && chatStat.mtimeMs >= latestChatMtime) {
+                latestChatMtime = chatStat.mtimeMs;
+                latestChat = path.parse(chat).name;
             }
         }
     }
 
-    return { chatSize, dateLastChat, latestChat };
+    const value = { chatSize, dateLastChat, latestChat };
+    if (chatSizeCache.size >= MAX_CHAT_SIZE_CACHE_ENTRIES) {
+        chatSizeCache.delete(chatSizeCache.keys().next().value);
+    }
+    chatSizeCache.set(charDir, { dirMtimeMs: dirStat.mtimeMs, expiresAt: now + CHAT_SIZE_CACHE_TTL_MS, value });
+    return value;
 };
 
 /**

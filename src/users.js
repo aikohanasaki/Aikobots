@@ -10,7 +10,6 @@ import { Buffer } from 'node:buffer';
 import storage from 'node-persist';
 import express from 'express';
 import mime from 'mime-types';
-import archiver from 'archiver';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import sanitize from 'sanitize-filename';
 
@@ -715,6 +714,28 @@ export function getUserDirectories(handle) {
     return directories;
 }
 
+const MAX_AVATAR_CACHE_ENTRIES = 1024;
+const MAX_AVATAR_CACHE_CHARS = 32 * 1024 * 1024;
+let avatarCacheChars = 0;
+/** @type {Map<string, { sig: string, value: string }>} */
+const fallbackAvatarCache = new Map();
+
+/** Caches an avatar, evicting the oldest entries once the count or total size limit is reached. */
+function cacheFallbackAvatar(key, sig, value) {
+    avatarCacheChars -= fallbackAvatarCache.get(key)?.value.length ?? 0;
+    fallbackAvatarCache.delete(key);
+    if (value.length > MAX_AVATAR_CACHE_CHARS / 8) {
+        return;
+    }
+    fallbackAvatarCache.set(key, { sig, value });
+    avatarCacheChars += value.length;
+    while (fallbackAvatarCache.size > MAX_AVATAR_CACHE_ENTRIES || avatarCacheChars > MAX_AVATAR_CACHE_CHARS) {
+        const [oldestKey, oldest] = fallbackAvatarCache.entries().next().value;
+        fallbackAvatarCache.delete(oldestKey);
+        avatarCacheChars -= oldest.value.length;
+    }
+}
+
 /**
  * Gets the avatar URL for the provided user.
  * @param {string} handle User handle
@@ -733,12 +754,29 @@ export async function getUserAvatar(handle) {
         // Fallback to reading from files if custom avatar is not set
         const directory = getUserDirectories(handle);
         const pathToSettings = path.join(directory.root, SETTINGS_FILE);
-        const settings = fs.existsSync(pathToSettings) ? JSON.parse(fs.readFileSync(pathToSettings, 'utf8')) : {};
         const pathToPersonas = getPersonasPath(directory);
+        const settingsStat = fs.statSync(pathToSettings, { throwIfNoEntry: false });
+        const personasStat = fs.statSync(pathToPersonas, { throwIfNoEntry: false });
+        const baseSig = `${settingsStat ? `${settingsStat.mtimeMs}:${settingsStat.size}` : '-'}|${personasStat ? `${personasStat.mtimeMs}:${personasStat.size}` : '-'}`;
+
+        const cached = fallbackAvatarCache.get(directory.root);
+        if (cached && cached.sig.startsWith(`${baseSig}|`)) {
+            const cachedAvatarPath = cached.sig.slice(baseSig.length + 1);
+            if (!cachedAvatarPath) {
+                return cached.value;
+            }
+            const [avatarPath, expectedMtime] = cachedAvatarPath.split('\x00');
+            const avatarStat = fs.statSync(avatarPath, { throwIfNoEntry: false });
+            if (avatarStat && `${avatarStat.mtimeMs}:${avatarStat.size}` === expectedMtime) {
+                return cached.value;
+            }
+        }
+
+        const settings = settingsStat ? JSON.parse(fs.readFileSync(pathToSettings, 'utf8')) : {};
         let avatarFile = settings?.user_avatar;
 
         try {
-            const personasDocument = fs.existsSync(pathToPersonas)
+            const personasDocument = personasStat
                 ? readPersonasDocument(directory)
                 : buildPersonasDocumentFromLegacySettings(settings);
             avatarFile = personasDocument.defaultPersona || avatarFile;
@@ -747,15 +785,20 @@ export async function getUserAvatar(handle) {
         }
 
         if (!avatarFile) {
+            cacheFallbackAvatar(directory.root, `${baseSig}|`, PUBLIC_USER_AVATAR);
             return PUBLIC_USER_AVATAR;
         }
         const avatarPath = path.join(directory.avatars, sanitize(avatarFile));
-        if (!fs.existsSync(avatarPath)) {
+        const avatarStat = fs.statSync(avatarPath, { throwIfNoEntry: false });
+        if (!avatarStat) {
+            // Not cached: the file can appear later without settings or personas changing.
             return PUBLIC_USER_AVATAR;
         }
         const mimeType = mime.lookup(avatarPath);
         const base64Content = fs.readFileSync(avatarPath, 'base64');
-        return `data:${mimeType};base64,${base64Content}`;
+        const dataUrl = `data:${mimeType};base64,${base64Content}`;
+        cacheFallbackAvatar(directory.root, `${baseSig}|${avatarPath}\x00${avatarStat.mtimeMs}:${avatarStat.size}`, dataUrl);
+        return dataUrl;
     }
     catch {
         // Ignore errors
@@ -1124,6 +1167,7 @@ export async function createBackupArchive(handle, response) {
     const directories = getUserDirectories(handle);
 
     console.info('Backup requested for', handle);
+    const { default: archiver } = await import('archiver');
     const archive = archiver('zip');
 
     archive.on('error', function (err) {

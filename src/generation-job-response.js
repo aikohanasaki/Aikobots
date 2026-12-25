@@ -1,12 +1,15 @@
 import { EventEmitter } from 'node:events';
 
 import {
-    appendGenerationEvent,
+    appendGenerationEvents,
     setGenerationJobResponseHeaders,
     setGenerationJobResult,
     setGenerationGoogleRetry,
     touchGenerationJob,
 } from './generation-job-store.js';
+
+const EVENT_FLUSH_INTERVAL_MS = 80;
+const EVENT_FLUSH_BATCH_SIZE = 32;
 
 const SAFE_RESPONSE_HEADERS = new Set([
     'content-type',
@@ -37,6 +40,30 @@ export class GenerationJobResponse extends EventEmitter {
         this.hasDoneEvent = false;
         this.buffer = '';
         this.headers = new Map();
+        this.pendingEvents = [];
+        this.flushTimer = null;
+    }
+
+    flushPendingEvents() {
+        if (this.flushTimer) {
+            clearTimeout(this.flushTimer);
+            this.flushTimer = null;
+        }
+        if (this.pendingEvents.length > 0) {
+            // Events stay queued if the write throws, so the next flush retries them in order.
+            appendGenerationEvents(this.id, this.userHandle, this.pendingEvents);
+            this.pendingEvents = [];
+        }
+    }
+
+    /** A timer has no caller to catch errors; the next write or end() retries and reports them. */
+    #flushFromTimer() {
+        this.flushTimer = null;
+        try {
+            this.flushPendingEvents();
+        } catch (error) {
+            console.warn('Could not save streamed generation events, will retry.', error?.code || error?.message);
+        }
     }
 
     status(code) {
@@ -87,6 +114,7 @@ export class GenerationJobResponse extends EventEmitter {
         this.failed ||= this.statusCode >= 400 || Boolean(payload?.error);
         if (this.stream) {
             this.#appendEvent(`data: ${JSON.stringify(payload)}`);
+            this.flushPendingEvents();
         } else {
             setGenerationJobResult(this.id, this.userHandle, payload);
         }
@@ -112,6 +140,7 @@ export class GenerationJobResponse extends EventEmitter {
         }
 
         this.#drainEvents(true);
+        this.flushPendingEvents();
         setGenerationJobResponseHeaders(this.id, this.userHandle, getSafeHeaders(this.headers));
         this.writableEnded = true;
         this.emit('finish');
@@ -128,6 +157,7 @@ export class GenerationJobResponse extends EventEmitter {
             this.buffer = '';
         }
         this.#appendEvent('data: [DONE]');
+        this.flushPendingEvents();
     }
 
     #drainEvents(flushRemainder) {
@@ -162,6 +192,12 @@ export class GenerationJobResponse extends EventEmitter {
                 // The existing stream parser remains responsible for malformed provider data.
             }
         }
-        appendGenerationEvent(this.id, this.userHandle, block);
+        this.pendingEvents.push(block);
+        if (this.hasDoneEvent || this.pendingEvents.length >= EVENT_FLUSH_BATCH_SIZE) {
+            this.flushPendingEvents();
+        } else if (!this.flushTimer) {
+            this.flushTimer = setTimeout(() => this.#flushFromTimer(), EVENT_FLUSH_INTERVAL_MS);
+            this.flushTimer.unref?.();
+        }
     }
 }

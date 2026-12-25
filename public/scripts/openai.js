@@ -248,10 +248,32 @@ function sanitizeForServerPayload(value, seen = new WeakSet()) {
         return undefined;
     }
 
+    if (
+        (typeof Window !== 'undefined' && value instanceof Window)
+        || (typeof globalThis !== 'undefined' && value === globalThis)
+        || (typeof Node !== 'undefined' && value instanceof Node)
+        || (typeof Event !== 'undefined' && value instanceof Event)
+        || (typeof value.jquery === 'string' && typeof value.length === 'number')
+    ) {
+        return undefined;
+    }
+
     if (seen.has(value)) {
         return undefined;
     }
     seen.add(value);
+
+    if (typeof value.toJSON === 'function') {
+        try {
+            const serialized = value.toJSON();
+            const sanitized = serialized === value ? undefined : sanitizeForServerPayload(serialized, seen);
+            seen.delete(value);
+            return sanitized;
+        } catch {
+            seen.delete(value);
+            return undefined;
+        }
+    }
 
     const result = {};
     for (const [key, nestedValue] of Object.entries(value)) {

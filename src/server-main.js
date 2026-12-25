@@ -43,9 +43,11 @@ import accessLoggerMiddleware, { getAccessLogPath, migrateAccessLog } from './mi
 import multerMonkeyPatch from './middleware/multerMonkeyPatch.js';
 import initRequestProxy from './request-proxy.js';
 import cacheBuster from './middleware/cacheBuster.js';
+import createStaticGzipMiddleware from './middleware/staticGzip.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
 import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import { activeSessionLockMiddleware, activeSessionRouter } from './middleware/activeSessionLock.js';
+import { closeActiveSessionStore } from './active-session-store.js';
 import {
     getVersion,
     color,
@@ -100,7 +102,7 @@ const app = express();
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
-app.use(compression());
+app.use(compression({ level: 1 }));
 app.use(responseTime());
 
 app.use(bodyParser.json({ limit: '500mb' }));
@@ -211,7 +213,8 @@ app.get('/callback/:source?', (request, response) => {
 // Host login page
 app.get('/login', loginPageMiddleware);
 
-// Host frontend assets
+// Host frontend assets. Must stay below the auth, whitelist and access log middleware.
+app.use(createStaticGzipMiddleware(path.join(serverDirectory, 'public')));
 app.use(express.static(path.join(serverDirectory, 'public'), {}));
 
 // Public API
@@ -318,6 +321,7 @@ async function preSetupTasks() {
             await cleanupPlugins();
         }
         diskCache.dispose();
+        closeActiveSessionStore();
         setWindowTitle(consoleTitle);
         process.exit();
     };

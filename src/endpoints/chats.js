@@ -64,6 +64,8 @@ import {
 import {
     loadDb,
     saveDb,
+    readRawJsonlFromSqlite,
+    withScopedSqliteConnections,
     exportDatabaseFile,
     getMessages,
     setMessages,
@@ -871,16 +873,47 @@ function setChatLastActivity(db, timestamp = Date.now()) {
     setMetadata(db, CHAT_LAST_ACTIVITY_METADATA_KEY, String(timestamp));
 }
 
+const MAX_CHAT_CACHE_ENTRIES = 10_000;
+// Summaries hold message text and chat metadata, so far fewer are kept.
+const MAX_CHAT_SUMMARY_CACHE_ENTRIES = 1_000;
+/** @type {Map<string, { sig: string, value: number }>} */
+const chatLastActivityCache = new Map();
+/** @type {Map<string, { sig: string, value: ChatInfo }>} */
+const chatSummaryCache = new Map();
+
+function getSqliteFileSignature(sqlitePath) {
+    const mainStat = fs.statSync(sqlitePath, { throwIfNoEntry: false });
+    const walStat = fs.statSync(`${sqlitePath}-wal`, { throwIfNoEntry: false });
+    if (!mainStat && !walStat) {
+        return '';
+    }
+    return `${mainStat ? `${mainStat.mtimeMs}:${mainStat.size}` : '-'}|${walStat ? `${walStat.mtimeMs}:${walStat.size}` : '-'}`;
+}
+
 /** Reads canonical-message activity, falling back to the last persisted message for legacy chats. */
 function getChatLastActivity(filePath) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
-    const activityData = readChatActivityData(sqlitePath, CHAT_LAST_ACTIVITY_METADATA_KEY);
-    const storedTimestamp = normalizeChatTimestamp(activityData.storedValue, NaN);
-    if (Number.isFinite(storedTimestamp)) {
-        return storedTimestamp;
+    const sig = getSqliteFileSignature(sqlitePath);
+    if (sig) {
+        const cached = chatLastActivityCache.get(sqlitePath);
+        if (cached && cached.sig === sig) {
+            return cached.value;
+        }
     }
 
-    return normalizeChatTimestamp(activityData.lastMessage?.send_date, 0);
+    const activityData = readChatActivityData(sqlitePath, CHAT_LAST_ACTIVITY_METADATA_KEY);
+    const storedTimestamp = normalizeChatTimestamp(activityData.storedValue, NaN);
+    const value = Number.isFinite(storedTimestamp)
+        ? storedTimestamp
+        : normalizeChatTimestamp(activityData.lastMessage?.send_date, 0);
+
+    if (sig) {
+        if (chatLastActivityCache.size >= MAX_CHAT_CACHE_ENTRIES) {
+            chatLastActivityCache.delete(chatLastActivityCache.keys().next().value);
+        }
+        chatLastActivityCache.set(sqlitePath, { sig, value });
+    }
+    return value;
 }
 
 export function hasValidGroupChatPayload(chat) {
@@ -2335,6 +2368,8 @@ export async function writeLogicalChat(filePath, header, messages, {
     } finally {
         db.close();
         if (!existingSqliteFile && !writeSucceeded) {
+            // close() keeps a scoped connection open, and Windows cannot delete an open file.
+            db.forceClose();
             for (const createdPath of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-shm`]) {
                 unlinkFileIfExists(createdPath);
             }
@@ -4192,12 +4227,16 @@ async function maybeBackupSqliteChatAfterAppend(user, filePath, name, messageCou
         return;
     }
 
-    try {
-        const fullJsonl = serializeJsonl(await getLogicalChatData(filePath));
-        getBackupFunction(user.profile.handle)(user.directories.backups, name, fullJsonl);
-    } catch (error) {
-        console.error(`Could not create periodic SQLite chat backup for ${name}`, error);
-    }
+    setImmediate(() => {
+        try {
+            const fullJsonl = readRawJsonlFromSqlite(replaceChatStorageExtension(filePath, '.sqlite'));
+            if (fullJsonl) {
+                backupChat(user.directories.backups, name, fullJsonl);
+            }
+        } catch (error) {
+            console.error(`Could not create periodic SQLite chat backup for ${name}`, error);
+        }
+    });
 }
 
 /**
@@ -4666,11 +4705,12 @@ function importRisuChat(userName, characterName, jsonData) {
  */
 async function checkChatIntegrity(filePath, integritySlug) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
-    if (!fs.existsSync(filePath) && !fs.existsSync(sqlitePath)) {
+    const hasSqlite = fs.existsSync(sqlitePath);
+    if (!fs.existsSync(filePath) && !hasSqlite) {
         return true;
     }
 
-    const segments = await getChatSegments(filePath);
+    const segments = await getChatSegments(filePath, { metadataOnly: hasSqlite });
     const jsonData = segments.header;
     const chatIntegrity = jsonData?.chat_metadata?.integrity;
 
@@ -4702,6 +4742,24 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @returns {Promise<ChatInfo>}
  */
 export async function getChatInfo(pathToFile, additionalData = {}, isGroup = false, withMetadata = false) {
+    const sqlitePath = replaceChatStorageExtension(pathToFile, '.sqlite');
+    const sig = getSqliteFileSignature(sqlitePath);
+    if (sig) {
+        const cacheKey = `${pathToFile}\x00${isGroup ? '1' : '0'}\x00${withMetadata ? '1' : '0'}`;
+        const cached = chatSummaryCache.get(cacheKey);
+        if (cached && cached.sig === sig) {
+            return { ...cached.value, ...additionalData };
+        }
+        const summary = await buildLogicalChatSummary(pathToFile, { additionalData: {}, isGroup, withMetadata });
+        if (Object.keys(summary).length === 0) {
+            return {};
+        }
+        if (chatSummaryCache.size >= MAX_CHAT_SUMMARY_CACHE_ENTRIES) {
+            chatSummaryCache.delete(chatSummaryCache.keys().next().value);
+        }
+        chatSummaryCache.set(cacheKey, { sig, value: summary });
+        return { ...summary, ...additionalData };
+    }
     return buildLogicalChatSummary(pathToFile, { additionalData, isGroup, withMetadata });
 }
 
@@ -4933,7 +4991,7 @@ router.post('/message/append', validateAvatarUrlMiddleware, async function (requ
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
-        return await withChatSaveLock(filePath, async () => {
+        return await withChatSaveLock(filePath, () => withScopedSqliteConnections(async () => {
             await request.activeSessionOperation?.assertAllowed();
             const payload = await appendSqliteMessage({
                 filePath,
@@ -4943,7 +5001,7 @@ router.post('/message/append', validateAvatarUrlMiddleware, async function (requ
             });
             await maybeBackupSqliteChatAfterAppend(request.user, filePath, directoryName, payload.totalMessages);
             return response.send(payload);
-        });
+        }));
     } catch (error) {
         if (isActiveSessionError(error)) {
             return sendActiveSessionRequired(response);
@@ -5479,7 +5537,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
             fs.mkdirSync(directoryPath, { recursive: true });
         }
 
-        return await withChatSaveLock(filePath, async () => {
+        return await withChatSaveLock(filePath, () => withScopedSqliteConnections(async () => {
             if (requiresChatMigration(filePath)) return response.status(409).send({ error: 'chat_migration_required' });
             if (checkIntegrity && !request.body.force) {
                 const integritySlug = chatData?.[0]?.chat_metadata?.integrity;
@@ -5629,7 +5687,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 tailCount: writeResult.tailCount,
                 payload: null,
             });
-        });
+        }));
     } catch (error) {
         if (isActiveSessionError(error)) {
             return sendActiveSessionRequired(response);

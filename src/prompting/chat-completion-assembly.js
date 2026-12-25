@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -194,6 +195,20 @@ class PromptCollection {
     }
 }
 
+const MAX_TOKEN_COUNT_CACHE_ENTRIES = 20_000;
+/** @type {Map<string, number>} */
+const tokenCountCache = new Map();
+/** Goes up whenever a count is only an estimate, so estimates are not cached. */
+let estimatedTokenCounts = 0;
+
+function getTokenCountCacheKey(model, full, messages) {
+    return createHash('sha1')
+        .update(String(model || ''))
+        .update(full ? '\x001\x00' : '\x000\x00')
+        .update(JSON.stringify(messages) ?? '')
+        .digest('base64');
+}
+
 class TokenHandler {
     constructor(model) {
         this.model = model;
@@ -210,7 +225,21 @@ class TokenHandler {
     }
 
     async countAsync(messages, full = false, type) {
-        const tokenCount = await countTokensOpenAIAsync(messages, this.model, full);
+        const cacheKey = getTokenCountCacheKey(this.model, full, messages);
+        let tokenCount = tokenCountCache.get(cacheKey);
+        if (tokenCount !== undefined) {
+            tokenCountCache.delete(cacheKey);
+            tokenCountCache.set(cacheKey, tokenCount);
+        } else {
+            const estimatesBefore = estimatedTokenCounts;
+            tokenCount = await countTokensOpenAIAsync(messages, this.model, full);
+            if (estimatedTokenCounts === estimatesBefore) {
+                if (tokenCountCache.size >= MAX_TOKEN_COUNT_CACHE_ENTRIES) {
+                    tokenCountCache.delete(tokenCountCache.keys().next().value);
+                }
+                tokenCountCache.set(cacheKey, tokenCount);
+            }
+        }
         if (type) {
             this.counts[type] = (this.counts[type] ?? 0) + tokenCount;
         }
@@ -1738,6 +1767,7 @@ async function countSentencepieceArrayTokens(tokenizer, array) {
     const instance = await tokenizer?.get();
     const fallbackBody = JSON.stringify(array);
     if (!instance) {
+        estimatedTokenCounts++;
         return Math.ceil(fallbackBody.length / 3.35);
     }
     try {
@@ -1747,6 +1777,7 @@ async function countSentencepieceArrayTokens(tokenizer, array) {
         console.warn('Prompt assembly sentencepiece token count failed, using fallback estimate.', {
             message: error?.message || String(error),
         });
+        estimatedTokenCounts++;
         return Math.ceil(fallbackBody.length / 3.35);
     }
 }

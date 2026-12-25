@@ -5,7 +5,7 @@ import { activeSessionStore, isActiveSessionError, sendActiveSessionRequired } f
 const READ_ONLY_POST_ROUTES = [
     /^\/api\/active-session\/(?:status|verify|claim|take-over|heartbeat|release)$/,
     /^\/api\/ping$/,
-    /^\/api\/users\/(?:logout|get|slugify)$/,
+    /^\/api\/users\/(?:logout|get|slugify|storage-check)$/,
     /^\/api\/assets\/(?:get|character)$/,
     /^\/api\/avatars\/get$/,
     /^\/api\/backgrounds\/all$/,

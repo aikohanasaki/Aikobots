@@ -60,31 +60,62 @@ function triggerAutoSave(handle) {
     }
 }
 
+const MAX_PARSED_DIR_CACHE_ENTRIES = 512;
+/** @type {Map<string, { sig: string, value: Array }>} */
+const parsedDirectoryCache = new Map();
+
 /**
  * Reads and parses files from a directory.
  * @param {string} directoryPath Path to the directory
  * @param {string} fileExtension File extension
  * @returns {Array} Parsed files
  */
-function readAndParseFromDirectory(directoryPath, fileExtension = '.json') {
+export function readAndParseFromDirectory(directoryPath, fileExtension = '.json') {
     const files = fs
         .readdirSync(directoryPath)
         .filter(x => path.parse(x).ext == fileExtension)
         .sort();
 
+    let sig = '';
+    for (let i = 0; i < files.length; i++) {
+        const st = fs.statSync(path.join(directoryPath, files[i]), { throwIfNoEntry: false });
+        sig += st ? `${files[i]}:${st.mtimeMs}:${st.size}|` : `${files[i]}:-|`;
+    }
+
+    const cacheKey = `${directoryPath}\x00${fileExtension}`;
+    const cached = parsedDirectoryCache.get(cacheKey);
+    if (cached && cached.sig === sig) {
+        return cached.value.slice();
+    }
+
     const parsedFiles = [];
+    let allFilesRead = true;
 
     files.forEach(item => {
+        let file;
         try {
-            const file = fs.readFileSync(path.join(directoryPath, item), 'utf-8');
-            parsedFiles.push(fileExtension == '.json' ? JSON.parse(file) : file);
+            file = fs.readFileSync(path.join(directoryPath, item), 'utf-8');
+        } catch {
+            allFilesRead = false;
+            return;
         }
-        catch {
+        try {
+            parsedFiles.push(fileExtension == '.json' ? JSON.parse(file) : file);
+        } catch {
             // skip
         }
     });
 
-    return parsedFiles;
+    // A locked file can be readable again without its mtime or size changing, so read again next time.
+    if (!allFilesRead) {
+        return parsedFiles;
+    }
+
+    if (parsedDirectoryCache.size >= MAX_PARSED_DIR_CACHE_ENTRIES) {
+        parsedDirectoryCache.delete(parsedDirectoryCache.keys().next().value);
+    }
+    parsedDirectoryCache.set(cacheKey, { sig, value: parsedFiles });
+    return parsedFiles.slice();
 }
 
 /**
@@ -429,13 +460,15 @@ router.post('/save', async function (request, response) {
 router.post('/get', async (request, response) => {
     let settingsString;
     try {
-        settingsString = await withSettingsPersonasLock(request.user.directories, () => {
+        const readSettingsPayload = () => {
             const pathToSettings = getSettingsPath(request.user.directories);
             const settings = JSON.parse(fs.readFileSync(pathToSettings, 'utf8'));
             const personasDocument = readOrMigratePersonasDocument(request.user.directories, settings);
             const customsDocument = readCustomsDocument(request.user.directories);
             return buildMergedSettingsString(settings, personasDocument, customsDocument);
-        });
+        };
+        // A save replaces three files in turn, so an unlocked read can mix old and new state.
+        settingsString = await withSettingsPersonasLock(request.user.directories, readSettingsPayload);
     } catch (error) {
         console.error('Failed to load settings/personas/customs payload:', error);
         return response.sendStatus(error.status || 500);
