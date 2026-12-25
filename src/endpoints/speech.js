@@ -1,6 +1,13 @@
 import { Buffer } from 'node:buffer';
 import express from 'express';
-import wavefile from 'wavefile';
+let wavefilePromise = null;
+async function getWavefile() {
+    wavefilePromise ??= import('wavefile').then(m => m.default).catch((error) => {
+        wavefilePromise = null;
+        throw error;
+    });
+    return await wavefilePromise;
+}
 import fetch from 'node-fetch';
 import { getPipeline } from '../transformers.js';
 import { forwardFetchResponse, getConfigValue } from '../util.js';
@@ -22,7 +29,8 @@ function rejectDisabledSpeechFeatures(res) {
  * @param {string} audio Base64-encoded audio
  * @returns {Float64Array} Audio data
  */
-function getWaveFile(audio) {
+async function getWaveFile(audio) {
+    const wavefile = await getWavefile();
     const wav = new wavefile.WaveFile();
     wav.fromDataURI(audio);
     wav.toBitDepth('32f');
@@ -54,7 +62,7 @@ router.post('/recognize', async (req, res) => {
         const TASK = 'automatic-speech-recognition';
         const { model, audio, lang } = req.body;
         const pipe = await getPipeline(TASK, model);
-        const wav = getWaveFile(audio);
+        const wav = await getWaveFile(audio);
         const start = performance.now();
         const result = await pipe(wav, { language: lang || null, task: 'transcribe' });
         const end = performance.now();
@@ -85,6 +93,7 @@ router.post('/synthesize', async (req, res) => {
         const end = performance.now();
         console.debug(`Execution duration: ${(end - start) / 1000} seconds`);
 
+        const wavefile = await getWavefile();
         const wav = new wavefile.WaveFile();
         wav.fromScratch(1, result.sampling_rate, '32f', result.audio);
         const buffer = wav.toBuffer();

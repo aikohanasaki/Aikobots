@@ -487,11 +487,51 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
     return claim.immediate();
 }
 
+let eventStatementsDb = null;
+let eventStatements = null;
+
+function getEventStatements(db) {
+    if (eventStatementsDb === db && eventStatements) {
+        return eventStatements;
+    }
+    const selectJob = db.prepare(`
+        SELECT state, last_event_sequence FROM generation_jobs WHERE id = ? AND user_key = ?
+    `);
+    const insertEvent = db.prepare(`
+        INSERT INTO generation_events (job_id, sequence, event_block, created_at)
+        VALUES (?, ?, ?, ?)
+    `);
+    const updateJob = db.prepare(`
+        UPDATE generation_jobs SET last_event_sequence = ?, updated_at = ?
+        WHERE id = ? AND user_key = ?
+    `);
+    const touchJob = db.prepare(`
+        UPDATE generation_jobs SET updated_at = ? WHERE id = ? AND user_key = ?
+    `);
+    const appendBatchTxn = db.transaction((id, userKey, blocks) => {
+        const row = selectJob.get(id, userKey);
+        if (!row || TERMINAL_STATES.has(row.state)) {
+            return null;
+        }
+
+        let sequence = Number(row.last_event_sequence);
+        const now = Date.now();
+        for (const eventBlock of blocks) {
+            insertEvent.run(id, ++sequence, String(eventBlock), now);
+        }
+        updateJob.run(sequence, now, id, userKey);
+        return sequence;
+    });
+
+    eventStatementsDb = db;
+    eventStatements = { touchJob, appendBatchTxn };
+    return eventStatements;
+}
+
 /** Refreshes the owner heartbeat without changing externally visible state. */
 export function touchGenerationJob(id, userHandle) {
-    openDatabase().prepare(`
-        UPDATE generation_jobs SET updated_at = ? WHERE id = ? AND user_key = ?
-    `).run(Date.now(), id, getUserKey(userHandle));
+    const db = openDatabase();
+    getEventStatements(db).touchJob.run(Date.now(), id, getUserKey(userHandle));
 }
 
 /** Publishes only the non-stream job's retry counters to authenticated result polling. */
@@ -510,31 +550,18 @@ export function setGenerationJobResponseHeaders(id, userHandle, headers) {
     `).run(JSON.stringify(headers || {}), Date.now(), id, getUserKey(userHandle));
 }
 
+/** Appends a batch of complete SSE event blocks in one transaction and returns the final sequence. */
+export function appendGenerationEvents(id, userHandle, eventBlocks) {
+    if (!Array.isArray(eventBlocks) || eventBlocks.length === 0) {
+        return null;
+    }
+    const db = openDatabase();
+    return getEventStatements(db).appendBatchTxn.immediate(id, getUserKey(userHandle), eventBlocks);
+}
+
 /** Appends one complete SSE event block and returns its durable sequence. */
 export function appendGenerationEvent(id, userHandle, eventBlock) {
-    const db = openDatabase();
-    const userKey = getUserKey(userHandle);
-    const append = db.transaction(() => {
-        const row = db.prepare(`
-            SELECT state, last_event_sequence FROM generation_jobs WHERE id = ? AND user_key = ?
-        `).get(id, userKey);
-        if (!row || TERMINAL_STATES.has(row.state)) {
-            return null;
-        }
-
-        const sequence = Number(row.last_event_sequence) + 1;
-        const now = Date.now();
-        db.prepare(`
-            INSERT INTO generation_events (job_id, sequence, event_block, created_at)
-            VALUES (?, ?, ?, ?)
-        `).run(id, sequence, String(eventBlock), now);
-        db.prepare(`
-            UPDATE generation_jobs SET last_event_sequence = ?, updated_at = ?
-            WHERE id = ? AND user_key = ?
-        `).run(sequence, now, id, userKey);
-        return sequence;
-    });
-    return append.immediate();
+    return appendGenerationEvents(id, userHandle, [eventBlock]);
 }
 
 /** Completes an already requested cancellation when its owner has stopped reporting. */
@@ -703,4 +730,6 @@ export function closeGenerationJobStore() {
     database?.close();
     database = null;
     databasePath = null;
+    eventStatementsDb = null;
+    eventStatements = null;
 }

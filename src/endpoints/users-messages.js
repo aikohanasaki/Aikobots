@@ -1,7 +1,7 @@
+import { createRequire } from 'node:module';
 import { promises as fsPromises } from 'node:fs';
 
 import express from 'express';
-import showdown from 'showdown';
 import storage from 'node-persist';
 
 import { getAllUserHandles, requireAdminMiddleware, requireLoginMiddleware, toKey } from '../users.js';
@@ -16,16 +16,24 @@ import {
 const THREAD_ID = USER_ADMIN_THREAD_ID;
 const MESSAGE_LIMIT = 4000;
 
-const markdownConverter = new showdown.Converter({
-    emoji: true,
-    literalMidWordUnderscores: true,
-    parseImgDimensions: true,
-    tables: true,
-    underline: true,
-    simpleLineBreaks: true,
-    strikethrough: true,
-    disableForced4SpacesIndentedSublists: true,
-});
+const requireModule = createRequire(import.meta.url);
+let markdownConverterInstance = null;
+function getMarkdownConverter() {
+    if (!markdownConverterInstance) {
+        const showdown = requireModule('showdown');
+        markdownConverterInstance = new showdown.Converter({
+            emoji: true,
+            literalMidWordUnderscores: true,
+            parseImgDimensions: true,
+            tables: true,
+            underline: true,
+            simpleLineBreaks: true,
+            strikethrough: true,
+            disableForced4SpacesIndentedSublists: true,
+        });
+    }
+    return markdownConverterInstance;
+}
 
 export const router = express.Router();
 
@@ -60,7 +68,7 @@ function escapeHtml(value) {
 }
 
 function renderMessageHtml(body) {
-    return markdownConverter.makeHtml(escapeHtml(body)).trim();
+    return getMarkdownConverter().makeHtml(escapeHtml(body)).trim();
 }
 
 function buildMessagePreview(body) {

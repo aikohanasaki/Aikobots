@@ -1,7 +1,14 @@
 import path from 'node:path';
 import fs from 'node:fs';
 
-import vectra from 'vectra';
+let vectraPromise = null;
+async function getVectra() {
+    vectraPromise ??= import('vectra').then(m => m.default).catch((error) => {
+        vectraPromise = null;
+        throw error;
+    });
+    return await vectraPromise;
+}
 import express from 'express';
 import sanitize from 'sanitize-filename';
 
@@ -253,6 +260,7 @@ function getModelScope(sourceSettings) {
 async function getIndex(directories, collectionId, source, sourceSettings) {
     const model = getModelScope(sourceSettings);
     const pathToFile = path.join(directories.vectors, sanitize(source), sanitize(collectionId), sanitize(model));
+    const vectra = await getVectra();
     const store = new vectra.LocalIndex(pathToFile);
 
     if (!await store.isIndexCreated()) {

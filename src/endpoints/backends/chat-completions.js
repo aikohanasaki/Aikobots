@@ -2521,7 +2521,7 @@ async function prepareServerCoreChat(directories, messages, promptContext) {
 
 /** Reads and validates one authoritative SQLite source snapshot. */
 async function snapshotServerGenerationSource(request, preparation) {
-    const promptContext = structuredClone(preparation.promptContext);
+    const promptContext = preparation.promptContext;
     const logicalChat = await resolveLogicalChatReference(request.user.directories, preparation.source.chatRef);
     if (logicalChat.storageMode !== 'sqlite' || !logicalChat.storageHealthy || !logicalChat.header) {
         throw Object.assign(new Error('Generation requires SQLite chat storage.'), { status: 409, code: 'generation_source_unavailable' });
@@ -2553,7 +2553,7 @@ async function prepareServerGenerationBody(request, preparation, snapshot) {
     }
     delete promptContext.generationSource;
     return {
-        ...structuredClone(preparation.providerRequest),
+        ...preparation.providerRequest,
         prompt_context: promptContext,
     };
 }
@@ -2751,7 +2751,7 @@ async function readPromptInspectionSnapshotForKey(key) {
             return null;
         }
 
-        return clonePromptInspectionSnapshot(parsedSnapshot);
+        return parsedSnapshot;
     } catch (error) {
         if (error?.code === 'ENOENT' || error instanceof SyntaxError) {
             return null;
@@ -2768,7 +2768,7 @@ async function writePromptInspectionSnapshotForKey(key, snapshot) {
 
     const outputPath = getPromptInspectionSnapshotPathForKey(key);
     await fsPromises.mkdir(path.dirname(outputPath), { recursive: true });
-    await writeFileAtomic(outputPath, JSON.stringify(clonePromptInspectionSnapshot(snapshot), null, 4));
+    await writeFileAtomic(outputPath, JSON.stringify(snapshot));
 }
 
 function buildPromptSnapshotKey(username, chatScope, mesId, swipeId) {
@@ -2934,6 +2934,7 @@ function createPromptInspectionSnapshot(request, assembled, promptInspectionInfo
     const model = request?.body?.prompt_context?.model ?? request?.body?.model ?? null;
     const source = request?.body?.prompt_context?.chatCompletionSource ?? request?.body?.chat_completion_source ?? null;
 
+    const willRewriteSystemMessagesForO1 = shouldRewriteSystemMessagesForO1Model(model, source);
     return {
         key: promptInspectionInfo.key,
         username: promptInspectionInfo.username,
@@ -2944,14 +2945,14 @@ function createPromptInspectionSnapshot(request, assembled, promptInspectionInfo
         type: request?.body?.prompt_context?.type ?? request?.body?.type ?? null,
         source,
         model,
-        assembly: structuredClone(assembled),
-        worldInfo: structuredClone(assembled?.worldInfo || null),
-        itemization: structuredClone(assembled?.itemization || null),
+        assembly: willRewriteSystemMessagesForO1 ? structuredClone(assembled) : assembled,
+        worldInfo: assembled?.worldInfo || null,
+        itemization: assembled?.itemization || null,
         dispatchMetadata: {
             source,
             model,
             custom_prompt_post_processing: request?.body?.custom_prompt_post_processing ?? null,
-            willRewriteSystemMessagesForO1: shouldRewriteSystemMessagesForO1Model(model, source),
+            willRewriteSystemMessagesForO1,
         },
     };
 }
@@ -4805,10 +4806,10 @@ export function normalizeGenerationPreparation(value) {
             generationType,
             expectedRevision,
             anchorMessageUuid,
-            chatRef: structuredClone(chatRef),
+            chatRef,
         },
-        providerRequest: structuredClone(providerRequest),
-        promptContext: structuredClone(promptContext),
+        providerRequest,
+        promptContext,
     };
 }
 
