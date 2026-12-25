@@ -80,7 +80,7 @@ Storage work must prioritize:
 
 - Driver: `better-sqlite3` 12.x.
 - Runtime floor: Node.js 20.
-- Connection lifetime: short-lived, normally one connection per storage operation.
+- Connection lifetime: short-lived, normally one connection per storage operation, or reused within a single locked save/append request via `withScopedSqliteConnections()` and closed deterministically when the scope exits (no lingering handles between requests).
 - Journal mode: WAL.
 - Durability: `synchronous = FULL`.
 - SQLite lock wait: `busy_timeout = 10000`.

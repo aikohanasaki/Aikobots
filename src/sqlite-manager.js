@@ -2,11 +2,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import Database from 'better-sqlite3';
 
 const SQLITE_BUSY_TIMEOUT_MS = 10_000;
 const SQLITE_STORAGE_VERSION = '20260915.1';
 const MAX_OPERATION_RECEIPTS = 4096;
+const MAX_CACHED_STATEMENTS = 64;
+
+/** @type {AsyncLocalStorage<Map<string, { adapter: NativeDatabaseAdapter, readonly: boolean }>>} */
+const scopedConnections = new AsyncLocalStorage();
+/** Scopes that have ended but can still be inherited by timers started inside them. */
+const finishedScopes = new WeakSet();
+
+/**
+ * Runs an async operation in a scope where repeated loadDb() calls for the same
+ * SQLite file reuse one open connection and close it cleanly when the scope exits.
+ * @template T
+ * @param {() => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+export async function withScopedSqliteConnections(operation) {
+    const existingScope = scopedConnections.getStore();
+    if (existingScope && !finishedScopes.has(existingScope)) {
+        return await operation();
+    }
+
+    const scope = new Map();
+    return await scopedConnections.run(scope, async () => {
+        try {
+            return await operation();
+        } finally {
+            finishedScopes.add(scope);
+            for (const entry of scope.values()) {
+                entry.adapter.forceClose();
+            }
+            scope.clear();
+        }
+    });
+}
 
 function getPersistedMessageUuid(message) {
     return typeof message?.aikobots_message_uuid === 'string' && message.aikobots_message_uuid
@@ -74,6 +108,9 @@ class NativeStatementAdapter {
 class NativeDatabaseAdapter {
     constructor(filePath, { initialize = false, journalMode = 'WAL', readonly = false } = {}) {
         this.filePath = filePath;
+        this.readonly = readonly;
+        this.scoped = false;
+        this.statementCache = new Map();
         this.database = new Database(filePath, { readonly, fileMustExist: readonly });
         this.database.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
         this.database.pragma('synchronous = FULL');
@@ -113,6 +150,7 @@ class NativeDatabaseAdapter {
         INSERT INTO metadata (key, value) VALUES ('storage_version', '${SQLITE_STORAGE_VERSION}');
             `);
         } else if (!readonly) {
+            // Checked on every open: a file can be replaced by an older copy while the server runs.
             this.upgradeSchema();
         }
     }
@@ -200,13 +238,24 @@ class NativeDatabaseAdapter {
         return values.length || columns.length ? [{ columns, values }] : [];
     }
 
+    getCachedStatement(sql) {
+        let stmt = this.statementCache.get(sql);
+        if (!stmt) {
+            stmt = this.database.prepare(sql);
+            if (this.statementCache.size < MAX_CACHED_STATEMENTS) {
+                this.statementCache.set(sql, stmt);
+            }
+        }
+        return stmt;
+    }
+
     run(sql, parameters = undefined) {
         if (parameters === undefined) {
             this.database.exec(sql);
             return this;
         }
 
-        this.database.prepare(sql).run(...getBindParameters(parameters));
+        this.getCachedStatement(sql).run(...getBindParameters(parameters));
         return this;
     }
 
@@ -224,6 +273,15 @@ class NativeDatabaseAdapter {
     }
 
     close() {
+        if (this.scoped) {
+            return;
+        }
+        this.forceClose();
+    }
+
+    forceClose() {
+        this.scoped = false;
+        this.statementCache.clear();
         if (this.database.open) {
             this.database.close();
         }
@@ -238,9 +296,27 @@ class NativeDatabaseAdapter {
  */
 export async function loadDb(filePath, { readonly = false } = {}) {
     const resolvedPath = path.resolve(filePath);
+    const inheritedScope = scopedConnections.getStore();
+    const scope = inheritedScope && !finishedScopes.has(inheritedScope) ? inheritedScope : null;
+    if (scope) {
+        const existing = scope.get(resolvedPath);
+        if (existing && existing.adapter.database.open) {
+            if (!existing.readonly || readonly) {
+                return existing.adapter;
+            }
+            scope.delete(resolvedPath);
+            existing.adapter.forceClose();
+        }
+    }
+
     const initialize = !readonly && !fs.existsSync(resolvedPath);
     if (!readonly) fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    return new NativeDatabaseAdapter(resolvedPath, { initialize, readonly });
+    const adapter = new NativeDatabaseAdapter(resolvedPath, { initialize, readonly });
+    if (scope) {
+        adapter.scoped = true;
+        scope.set(resolvedPath, { adapter, readonly });
+    }
+    return adapter;
 }
 
 /**
@@ -384,18 +460,21 @@ function setMessagesWithoutTransaction(db, messages) {
  * @returns {any[]}
  */
 export function getMessages(db) {
-    const res = db.exec('SELECT id, order_index, content FROM messages ORDER BY order_index ASC');
-    if (res.length === 0) return [];
-    const messages = res[0].values.map(row => {
-        const id = Number(row[0]);
-        const orderIndex = Number(row[1]);
-        const message = JSON.parse(row[2]);
+    const rows = db.database
+        ? db.getCachedStatement('SELECT id, order_index, content FROM messages ORDER BY order_index ASC').all()
+        : (db.exec('SELECT id, order_index, content FROM messages ORDER BY order_index ASC')[0]?.values ?? [])
+            .map(row => ({ id: row[0], order_index: row[1], content: row[2] }));
+    if (rows.length === 0) return [];
+    const messages = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const message = JSON.parse(row.content);
         if (message && typeof message === 'object') {
-            message.id = id;
-            message.order_index = orderIndex;
+            message.id = Number(row.id);
+            message.order_index = Number(row.order_index);
         }
-        return message;
-    });
+        messages[i] = message;
+    }
     return messages;
 }
 
@@ -405,15 +484,19 @@ export function getMessages(db) {
  * @returns {any|null}
  */
 export function getChatHeader(db) {
-    const res = db.exec('SELECT id, order_index, content FROM messages WHERE order_index = 0');
-    if (res.length === 0 || res[0].values.length === 0) return null;
-    const row = res[0].values[0];
-    const id = Number(row[0]);
-    const orderIndex = Number(row[1]);
-    const message = JSON.parse(row[2]);
+    const row = db.database
+        ? db.getCachedStatement('SELECT id, order_index, content FROM messages WHERE order_index = 0').get()
+        : (() => {
+            const res = db.exec('SELECT id, order_index, content FROM messages WHERE order_index = 0');
+            if (res.length === 0 || res[0].values.length === 0) return null;
+            const values = res[0].values[0];
+            return { id: values[0], order_index: values[1], content: values[2] };
+        })();
+    if (!row) return null;
+    const message = JSON.parse(row.content);
     if (message && typeof message === 'object') {
-        message.id = id;
-        message.order_index = orderIndex;
+        message.id = Number(row.id);
+        message.order_index = Number(row.order_index);
     }
     return message;
 }
