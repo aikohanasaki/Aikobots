@@ -1,4 +1,5 @@
 import path from 'node:path';
+import process from 'node:process';
 import { promises as fsPromises } from 'node:fs';
 
 import writeFileAtomic from 'write-file-atomic';
@@ -350,6 +351,12 @@ export async function filterDueUserStorageCheckEvaluation(userHandle, evaluation
  * @returns {Promise<{ warnings: object[], adminAlertError: Error|null }>}
  */
 async function runDueUserStorageCheckEvaluation(user, evaluation, options = {}) {
+    const incomingWarnings = evaluation?.warnings || [];
+    const incomingAdminAlerts = evaluation?.adminAlerts || [];
+    if (incomingWarnings.length === 0 && incomingAdminAlerts.length === 0) {
+        return { warnings: [], adminAlertError: null };
+    }
+
     const statePath = options.statePath || getStorageCheckStatePath();
     const dateKey = getStorageCheckDateKey(options.now);
     let adminAlertError = null;
@@ -358,10 +365,14 @@ async function runDueUserStorageCheckEvaluation(user, evaluation, options = {}) 
         const state = await readStorageCheckState(statePath);
         const warningCodeMap = getUserCodeMap(state, 'emitted', user.handle);
         const adminCodeMap = getUserCodeMap(state, 'adminEmitted', user.handle);
-        const warningDueCodes = getDueStorageCheckCodes(evaluation.warnings || [], warningCodeMap, dateKey);
-        const adminDueCodes = getDueStorageCheckCodes(evaluation.adminAlerts || [], adminCodeMap, dateKey);
-        const warnings = filterItemsByDueCodes(evaluation.warnings || [], warningDueCodes);
-        const adminAlerts = filterItemsByDueCodes(evaluation.adminAlerts || [], adminDueCodes);
+        const warningDueCodes = getDueStorageCheckCodes(incomingWarnings, warningCodeMap, dateKey);
+        const adminDueCodes = getDueStorageCheckCodes(incomingAdminAlerts, adminCodeMap, dateKey);
+        const warnings = filterItemsByDueCodes(incomingWarnings, warningDueCodes);
+        const adminAlerts = filterItemsByDueCodes(incomingAdminAlerts, adminDueCodes);
+
+        if (warnings.length === 0 && adminAlerts.length === 0) {
+            return { warnings: [], adminAlertError: null };
+        }
 
         await lock.run(async () => {
             markStorageCheckCodesEmitted(warnings, warningCodeMap, dateKey);
@@ -381,6 +392,112 @@ async function runDueUserStorageCheckEvaluation(user, evaluation, options = {}) 
     });
 }
 
+const STORAGE_SIZE_CACHE_TTL_MS = 60_000;
+const MAX_STORAGE_SIZE_CACHE_ENTRIES = 2048;
+const IS_WINDOWS = process.platform === 'win32';
+/** @type {Map<string, { expiresAt: number, value: any }>} */
+const storageSizeCache = new Map();
+
+function normalizePathKey(targetPath) {
+    const resolved = path.resolve(targetPath);
+    return IS_WINDOWS ? resolved.toLowerCase() : resolved;
+}
+
+function getCachedStorageSize(key) {
+    const entry = storageSizeCache.get(key);
+    if (!entry) {
+        return undefined;
+    }
+    if (Date.now() >= entry.expiresAt) {
+        storageSizeCache.delete(key);
+        return undefined;
+    }
+    return entry.value;
+}
+
+function setCachedStorageSize(key, value) {
+    if (storageSizeCache.size >= MAX_STORAGE_SIZE_CACHE_ENTRIES) {
+        storageSizeCache.delete(storageSizeCache.keys().next().value);
+    }
+    storageSizeCache.set(key, { expiresAt: Date.now() + STORAGE_SIZE_CACHE_TTL_MS, value });
+}
+
+function isSubpathOf(parentPath, childPath) {
+    const rel = path.relative(parentPath, childPath);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function scanRootWithSubdirectories(rootPath, trackedDirs) {
+    const resolvedRoot = path.resolve(rootPath);
+    const totals = new Map();
+    for (const dir of trackedDirs) {
+        totals.set(normalizePathKey(dir), 0);
+    }
+    let rootTotal = 0;
+
+    const walk = async (dirPath, activeBuckets) => {
+        let entries;
+        try {
+            entries = await fsPromises.readdir(dirPath, { withFileTypes: true });
+        } catch (error) {
+            if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+                return;
+            }
+            throw error;
+        }
+
+        for (const entry of entries) {
+            if (entry.isSymbolicLink()) {
+                continue;
+            }
+            const entryPath = path.join(dirPath, entry.name);
+            let stats;
+            try {
+                stats = await fsPromises.lstat(entryPath);
+            } catch (error) {
+                if (error?.code === 'ENOENT') {
+                    continue;
+                }
+                throw error;
+            }
+            if (stats.isSymbolicLink()) {
+                continue;
+            }
+            if (stats.isDirectory()) {
+                const entryKey = normalizePathKey(entryPath);
+                const nextBuckets = activeBuckets.slice();
+                if (totals.has(entryKey) && !nextBuckets.includes(entryKey)) {
+                    nextBuckets.push(entryKey);
+                }
+                await walk(entryPath, nextBuckets);
+            } else if (stats.isFile()) {
+                const size = stats.size;
+                rootTotal += size;
+                for (const bucket of activeBuckets) {
+                    totals.set(bucket, totals.get(bucket) + size);
+                }
+            }
+        }
+    };
+
+    try {
+        const rootStats = await fsPromises.lstat(resolvedRoot);
+        if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
+            rootTotal = rootStats.isFile() ? rootStats.size : 0;
+        } else {
+            const rootKey = normalizePathKey(resolvedRoot);
+            const initialBuckets = totals.has(rootKey) ? [rootKey] : [];
+            await walk(resolvedRoot, initialBuckets);
+        }
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            throw error;
+        }
+    }
+
+    return { rootTotal, totals };
+}
+
 /**
  * Gets aggregate storage sizes used by the user storage check.
  * @param {import('./users.js').UserDirectoryList} directories User directories.
@@ -388,21 +505,53 @@ async function runDueUserStorageCheckEvaluation(user, evaluation, options = {}) 
  * @returns {Promise<{ rootBytes: number, chatBytes: number, imageBytes: number, characterBytes: number, sharedCharacterBytes: number }>}
  */
 export async function getUserStorageCheckSizes(directories, options = {}) {
-    const sharedCharactersDirectory = options.sharedCharactersDirectory || getSharedCharactersDirectory();
-    const [rootBytes, chatsBytes, groupChatsBytes, imageBytes, characterBytes, sharedCharacterBytes] = await Promise.all([
-        getRecursiveDirectorySize(directories.root),
-        getRecursiveDirectorySize(directories.chats),
-        getRecursiveDirectorySize(directories.groupChats),
-        getRecursiveDirectorySize(directories.userImages),
-        getRecursiveDirectorySize(directories.characters),
-        getRecursiveDirectorySize(sharedCharactersDirectory),
+    const sharedCharactersDirectory = path.resolve(options.sharedCharactersDirectory || getSharedCharactersDirectory());
+    const useCache = !options.sharedCharactersDirectory;
+    const rootResolved = path.resolve(directories.root);
+
+    let sharedCharacterBytes = useCache ? getCachedStorageSize(`shared:${sharedCharactersDirectory}`) : undefined;
+    if (sharedCharacterBytes === undefined) {
+        sharedCharacterBytes = await getRecursiveDirectorySize(sharedCharactersDirectory);
+        if (useCache) {
+            setCachedStorageSize(`shared:${sharedCharactersDirectory}`, sharedCharacterBytes);
+        }
+    }
+
+    const userCacheKey = `user:${rootResolved}`;
+    const cachedUserSizes = useCache ? getCachedStorageSize(userCacheKey) : undefined;
+    if (cachedUserSizes) {
+        return { ...cachedUserSizes, sharedCharacterBytes };
+    }
+
+    const chatsResolved = path.resolve(directories.chats);
+    const groupChatsResolved = path.resolve(directories.groupChats);
+    const imagesResolved = path.resolve(directories.userImages);
+    const charactersResolved = path.resolve(directories.characters);
+
+    const subdirs = [chatsResolved, groupChatsResolved, imagesResolved, charactersResolved];
+    const insideRoot = subdirs.filter(dir => isSubpathOf(rootResolved, dir));
+    const outsideRoot = subdirs.filter(dir => !isSubpathOf(rootResolved, dir));
+
+    const [{ rootTotal, totals }, ...outsideSizes] = await Promise.all([
+        scanRootWithSubdirectories(rootResolved, insideRoot),
+        ...outsideRoot.map(dir => getRecursiveDirectorySize(dir)),
     ]);
 
+    outsideRoot.forEach((dir, index) => totals.set(normalizePathKey(dir), outsideSizes[index]));
+
+    const userSizes = {
+        rootBytes: rootTotal,
+        chatBytes: (totals.get(normalizePathKey(chatsResolved)) || 0) + (totals.get(normalizePathKey(groupChatsResolved)) || 0),
+        imageBytes: totals.get(normalizePathKey(imagesResolved)) || 0,
+        characterBytes: totals.get(normalizePathKey(charactersResolved)) || 0,
+    };
+
+    if (useCache) {
+        setCachedStorageSize(userCacheKey, userSizes);
+    }
+
     return {
-        rootBytes,
-        chatBytes: chatsBytes + groupChatsBytes,
-        imageBytes,
-        characterBytes,
+        ...userSizes,
         sharedCharacterBytes,
     };
 }
