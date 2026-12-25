@@ -4,27 +4,37 @@ import { Response } from 'node-fetch';
 import { streamGoogleInteraction } from '../src/google-interactions.js';
 import { createGoogleGenerationFetch, parseRetryAfterHeader } from '../src/google-generation-retry.js';
 
-test('shares five retries across Google API calls and honors backoff and Retry-After', async () => {
+test('shares five retries across Google API calls and honors Retry-After exactly', async () => {
     const statuses = [503, 400, 503, 503, 503, 503, 503];
+    const delays = ['90', '0', '2.5', '10', '1'];
     const waits = [];
     const progress = [];
     const send = createGoogleGenerationFetch(5, new AbortController().signal, (attempt, limit) => {
         progress.push(attempt);
         assert.equal(limit, 5);
     }, {
-        fetchImpl: async () => new Response(null, { status: statuses.shift(), headers: { 'Retry-After': '10' } }),
+        fetchImpl: async () => new Response(null, { status: statuses.shift(), headers: { 'Retry-After': delays[progress.length] ?? '0' } }),
         wait: async ms => { waits.push(ms); },
     });
     assert.equal((await send('interactions')).status, 400);
     await assert.rejects(send('generateContent'), { code: 'GOOGLE_503_EXHAUSTED', upstreamStatus: 503 });
     assert.deepEqual(statuses, []);
     assert.deepEqual(progress, [1, 2, 3, 4, 5]);
-    for (const [i, ms] of waits.entries()) {
-        const base = 2000 * 2 ** i;
-        assert.ok(ms >= Math.max(base, 10000) && ms < Math.max(base, 10000) + base / 4);
-    }
+    assert.deepEqual(waits, [90_000, 2500, 10_000, 1000]);
     const future = new Date(Date.now() + 60000).toUTCString();
     assert.ok(parseRetryAfterHeader(future) > 58000);
+});
+
+test('keeps exponential backoff jittered below 60 seconds without Retry-After', async t => {
+    const waits = [];
+    const send = createGoogleGenerationFetch(7, new AbortController().signal, () => {}, {
+        wait: async ms => { waits.push(ms); },
+    });
+    const random = t.mock.method(Math, 'random', () => 0);
+    for (let i = 0; i < 6; i++) await send.retry();
+    random.mock.mockImplementation(() => 0.99999);
+    await send.retry();
+    assert.deepEqual(waits, [2000, 4000, 8000, 16_000, 32_000, 48_000, 59_999]);
 });
 
 test('falls back to normal backoff for malformed or unrepresentable Retry-After values', async () => {

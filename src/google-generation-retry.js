@@ -21,9 +21,12 @@ export function createGoogleGenerationFetch(limit, signal, onRetry, { fetchImpl 
     const retry = async (retryAfter) => {
         signal.throwIfAborted();
         if (attempt >= limit) return false;
-        const backoff = 2000 * 2 ** attempt;
-        const minimum = Math.max(backoff, parseRetryAfterHeader(retryAfter) || 0);
-        let remaining = minimum + Math.floor(Math.random() * backoff / 4);
+        let remaining = parseRetryAfterHeader(retryAfter);
+        if (remaining === null) {
+            // Leave room for 25% jitter under the 60-second ceiling.
+            const backoff = Math.min(2000 * 2 ** attempt, 48_000);
+            remaining = backoff + Math.floor(Math.random() * backoff / 4);
+        }
         onRetry(++attempt, limit);
         // Node timers above 2^31-1 ms fire immediately. Split exceptionally long provider waits.
         while (remaining > 0) {
