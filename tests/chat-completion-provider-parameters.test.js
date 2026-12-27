@@ -625,7 +625,8 @@ it.each([false, true])('retains sanitized provider errors (stream=%s)', async st
     expect(output).not.toContain('omitted-example');
 });
 
-it('dispatches eligible detached Gemini work in background and retrieves the same Flex interaction', async () => {
+/** Run the detached dispatcher with a real job sink and read back its durable output. */
+async function runDetachedGemini(stream, retryLimit) {
     const { GenerationJobResponse } = await import('../src/generation-job-response.js');
     const store = await import('../src/generation-job-store.js');
     const root = mkdtempSync(path.join(os.tmpdir(), 'google-detached-'));
@@ -636,29 +637,79 @@ it('dispatches eligible detached Gemini work in background and retrieves the sam
         const userHandle = 'test-user';
         store.createGenerationJob({ id, userHandle, requestFingerprint: 'test' });
         store.markGenerationJobRunning(id, userHandle);
-        const sink = new GenerationJobResponse(id, userHandle, false);
-        const accepted = { id: 'synthetic-id', status: 'in_progress' };
-        fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify(accepted)))
-            .mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ ...accepted, status: 'completed',
-                steps: [{ type: 'model_output', content: [{ type: 'text', text: 'reply' }] }] })));
+        const sink = new GenerationJobResponse(id, userHandle, stream);
         await generate({
             socket: sink.socket, user: { profile: { handle: userHandle }, directories: {} },
             body: {
                 chat_completion_source: 'makersuite', model: 'gemini-4-neon', google_api_mode: 'stateful',
-                service_tier: 'flex', stream: false, temperature: 1, max_tokens: 100, stop: [],
+                service_tier: 'flex', stream, google_503_retries: retryLimit, temperature: 1, max_tokens: 100, stop: [],
                 prompt_context: { promptInspection: { chatScope: 'synthetic', mesId: 1, swipeId: 0 } },
                 messages: [{ role: 'user', content: 'synthetic' }],
             },
         }, sink);
-        expect(fetchMock).toHaveBeenCalledTimes(2);
-        expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ store: true, background: true, service_tier: 'flex' });
-        expect(fetchMock.mock.calls[1][1].method).toBe('GET');
-        expect(store.getGenerationJob(id, userHandle)).toMatchObject({
-            state: 'completed', google: { mode: 'background' }, result: { choices: [{ message: { content: 'reply' } }] },
-        });
+        return store.getGenerationEventsAfter(id, userHandle, 0);
     } finally {
         store.closeGenerationJobStore();
         globalThis.DATA_ROOT = previous;
         rmSync(root, { recursive: true, force: true });
+    }
+}
+
+it('dispatches eligible detached Gemini work in background and retrieves the same Flex interaction', async () => {
+    const accepted = { id: 'synthetic-id', status: 'in_progress' };
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify(accepted)))
+        .mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ ...accepted, status: 'completed',
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: 'reply' }] }] })));
+    const { job } = await runDetachedGemini(false);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ store: true, background: true, service_tier: 'flex' });
+    expect(fetchMock.mock.calls[1][1].method).toBe('GET');
+    expect(job).toMatchObject({
+        state: 'completed', google: { mode: 'background' }, result: { choices: [{ message: { content: 'reply' } }] },
+    });
+});
+
+it('keeps a consumed retry when legacy fallback succeeds immediately', async () => {
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response('{}', { status: 503, headers: { 'Retry-After': '0' } }))
+        .mockResolvedValueOnce(new nodeFetch.Response('{"error":{"message":"Interactions not supported"}}', { status: 400 }))
+        .mockResolvedValueOnce(success(false));
+    const { job } = await runDetachedGemini(false, 1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(job).toMatchObject({
+        google: { mode: 'legacy' }, googleRetry: { attempt: 1, limit: 1 },
+        result: { choices: [{ message: { content: 'OK' } }] },
+    });
+});
+
+it('never falls back to legacy generation after an uncertain submission', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('Synthetic disconnect'));
+    const { job } = await runDetachedGemini(false, 2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(job).toMatchObject({ state: 'deferred', google: { managed: true } });
+});
+
+it.each([
+    [false, 1, 1], [true, 1, 1], [false, 2, 1], [true, 2, 1], [false, 1, 0], [false, 0, 0],
+])('shares retries through legacy fallback (stream=%s, limit=%i, consumed=%i)', async (stream, limit, consumed) => {
+    const unavailable = () => new nodeFetch.Response('{}', { status: 503, headers: { 'Retry-After': '0' } });
+    if (consumed) fetchMock.mockResolvedValueOnce(unavailable());
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response('{"error":{"message":"Interactions not supported"}}', { status: 400 }))
+        .mockImplementation(async () => unavailable());
+    const { job, events } = await runDetachedGemini(stream, limit);
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls).toHaveLength(limit + 2);
+    expect(urls.slice(0, consumed + 1).every(url => url.endsWith('/interactions'))).toBe(true);
+    expect(urls.slice(consumed + 1).every(url => url.includes(stream ? ':streamGenerateContent' : ':generateContent'))).toBe(true);
+    expect(job.google).toMatchObject({ managed: false, mode: 'legacy' });
+    const failure = { upstream_status: 503, retry_count: limit, retryable: false };
+    if (stream) {
+        const data = events.map(event => JSON.parse(event.eventBlock.slice(6)));
+        expect(data.flatMap(block => block.x_sillytavern?.googleRetry ?? [])).toEqual(
+            Array.from({ length: limit }, (_, index) => ({ attempt: index + 1, limit })),
+        );
+        expect(data.at(-1).error).toMatchObject(failure);
+    } else {
+        expect(job.googleRetry).toEqual(limit ? { attempt: limit, limit } : null);
+        expect(job.result.error).toMatchObject(failure);
     }
 });

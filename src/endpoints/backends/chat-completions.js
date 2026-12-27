@@ -1468,7 +1468,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
         bindAbortControllerToRequestSocket(request, controller);
 
         if (!useVertexAi) request.activeSessionOperation?.signal?.throwIfAborted();
-        const fetchGoogle = useVertexAi ? fetch : createGoogleGenerationFetch(retryLimit, controller.signal, onRetry);
+        let fetchGoogle = useVertexAi ? fetch : createGoogleGenerationFetch(retryLimit, controller.signal, onRetry);
         const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
         const responseType = (stream ? 'streamGenerateContent' : 'generateContent');
 
@@ -1587,7 +1587,9 @@ async function sendMakerSuiteRequest(request, onRetry) {
                     metadata: request.googleMetadata,
                     cacheUsage: tokens => updatePromptInspectionSnapshotCacheUsage(request.googleMetadata.promptSnapshotKey, { cachedInputTokens: tokens }),
                 });
-                if (outcome !== 'legacy') return { kind: 'managed' };
+                if (outcome?.kind !== 'legacy') return { kind: 'managed' };
+                request.googleRetryCount = outcome.attempt;
+                fetchGoogle = createGoogleGenerationFetch(retryLimit, controller.signal, onRetry, { initialAttempt: outcome.attempt });
             }
             options.body = JSON.stringify(finalBody);
             let result = background ? null : await fetchGoogle(interactionsUrl, options);

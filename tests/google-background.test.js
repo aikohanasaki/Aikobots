@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { Response } from 'node-fetch';
 import { runGoogleJob, missingGoogleParts } from '../src/google-background.js';
 import { beginGoogleJob, checkpointGoogleJob, claimGoogleJob, closeGenerationJobStore, createGenerationJob,
@@ -29,6 +30,7 @@ beforeEach(() => {
 });
 afterEach(() => {
     jest.restoreAllMocks();
+    jest.useRealTimers();
     closeGenerationJobStore();
     rmSync(globalThis.DATA_ROOT, { recursive: true, force: true });
     globalThis.DATA_ROOT = previousRoot;
@@ -95,6 +97,110 @@ it('keeps Flex on explicit foreground fallback and never exposes raw inputs', as
 });
 
 const unavailable = () => new Response('{"error":{}}', { status: 503, headers: { 'Retry-After': '0' } });
+
+/** Make native GET deadlines follow the same clock as the job watchdog. */
+function useJobClock() {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    jest.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(), ms);
+        return controller.signal;
+    });
+}
+
+/** Reach stream resumption with a committed output prefix. */
+function interruptedStream() {
+    useJobClock();
+    return jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', step: { type: 'model_output' }, index: 0 },
+        { event_type: 'step.delta', index: 0, delta: { text: 'Hel' }, event_id: 'a' },
+    )).mockResolvedValueOnce(json(created));
+}
+
+/** Simulate an open HTTP response whose body remains bound to the actual fetch signal. */
+async function openResumedStream() {
+    const body = new PassThrough();
+    const fetchImpl = interruptedStream().mockImplementationOnce(async (_, { signal }) => {
+        signal.addEventListener('abort', () => body.destroy(signal.reason), { once: true });
+        return new Response(body);
+    });
+    const task = runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchImpl.mock.calls[2][0]).toContain('?stream=true&last_event_id=a');
+    return { body, task, fetchImpl };
+}
+
+it('keeps resumed output alive through active and silent periods beyond 30 seconds', async () => {
+    const { body, task, fetchImpl } = await openResumedStream();
+    for (const text of ['l', 'o']) {
+        await jest.advanceTimersByTimeAsync(16000);
+        body.write('data: ' + JSON.stringify({ event_type: 'step.delta', index: 0, delta: { text }, event_id: text }) + '\n\n');
+    }
+    await jest.advanceTimersByTimeAsync(31000);
+    expect(current().state).toBe('running');
+    body.end('data: ' + JSON.stringify({ event_type: 'interaction.completed', interaction: completed }) + '\n\n');
+    await task;
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(current()).toMatchObject({ state: 'completed', lastEventSequence: 4 });
+    const { events } = getGenerationEventsAfter(id, handle, 0);
+    expect(events.slice(0, -1).map(e => JSON.parse(e.eventBlock.slice(6)).candidates[0].content.parts[0].text)).toEqual(['Hel', 'l', 'o']);
+    expect(events.at(-1).eventBlock).toBe('data: [DONE]');
+});
+
+it('gives each resumed GET its own header deadline and pauses after a stalled retry', async () => {
+    const fetchImpl = interruptedStream()
+        .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(unavailable()), 20000)))
+        .mockImplementationOnce((_, { signal }) => new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }));
+    const task = runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl, retryLimit: 2 });
+    await jest.advanceTimersByTimeAsync(49999);
+    expect(current()).toMatchObject({ state: 'running', googleRetry: { attempt: 1, limit: 2 } });
+    expect(fetchImpl.mock.calls[2][1].signal.aborted).toBe(false);
+    expect(fetchImpl.mock.calls[3][1].signal.aborted).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await task;
+    expect(current().state).toBe('deferred');
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+});
+
+it('keeps the 30-second deadline on a stalled ordinary GET body', async () => {
+    useJobClock();
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created))
+        .mockImplementationOnce(async (_, { signal }) => ({
+            ok: true, json: () => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+        }));
+    const task = runGoogleJob({ ...options, fetchImpl });
+    await jest.advanceTimersByTimeAsync(29999);
+    expect(current().state).toBe('running');
+    await jest.advanceTimersByTimeAsync(1);
+    await task;
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(current().state).toBe('deferred');
+});
+
+it.each(['Stop', 'takeover', 'deadline'])('still aborts the resumed body on %s', async reason => {
+    const { body, task, fetchImpl } = await openResumedStream();
+    if (reason === 'Stop') {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        fetchImpl.mockResolvedValueOnce(json({})).mockResolvedValueOnce(json({ ...created, status: 'cancelled' }));
+    } else if (reason === 'takeover') {
+        expect(claimGoogleJob(id, handle, current().updatedAt)).toMatchObject({ cursor: 'a' });
+    } else {
+        jest.setSystemTime(Date.now() + 30 * 60_000);
+    }
+    await jest.advanceTimersByTimeAsync(250);
+    await task;
+    expect(body.destroyed).toBe(true);
+    if (reason === 'Stop') {
+        expect(fetchImpl.mock.calls[3][0]).toMatch(/test-id\/cancel$/);
+        expect(current().state).toBe('cancelled');
+    } else {
+        expect(fetchImpl).toHaveBeenCalledTimes(3);
+        expect(current()).toMatchObject({ state: reason === 'takeover' ? 'running' : 'deferred', lastEventSequence: 1 });
+    }
+});
 
 it('shares the configured 503 budget across submission and lookup without replaying an accepted prompt', async () => {
     const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(created))

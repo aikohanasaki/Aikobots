@@ -67,7 +67,10 @@ async function* googleEvents(response) {
     }
 }
 
-/** Run a text-only stored interaction, or recover its exact ID without access to the original prompt. */
+/**
+ * Run a text-only stored interaction, or recover its exact ID without access to the original prompt.
+ * Only a committed legacy fallback returns { kind: 'legacy', attempt } to continue the retry budget.
+ */
 export async function runGoogleJob({ id, handle, key, version, body, headers, secretId, metadata, conversation,
     existing, manual = false, fetchImpl = fetch, retryLimit = 0, cacheUsage }) {
     let job = existing || beginGoogleJob(id, handle, {
@@ -97,12 +100,22 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         save({ googleRetry }, job.stream ? [block({ x_sillytavern: { googleRetry } })] : []);
     }, {
         initialAttempt: job.googleRetry?.attempt ?? 0,
-        fetchImpl: url => {
+        fetchImpl: async (url, { resumeStream }) => {
             const lease = owner();
             if (!lease || lease.stop) throw new Error('Generation stopped.');
-            return fetchImpl(url, {
-                method: 'GET', headers: auth, redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
-            });
+            const options = { method: 'GET', headers: auth, redirect: 'error' };
+            if (!resumeStream) {
+                return fetchImpl(url, { ...options, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) });
+            }
+            // Bound each attempt through headers only. The job still owns the live stream.
+            const headersDeadline = new AbortController();
+            const signal = AbortSignal.any([controller.signal, headersDeadline.signal]);
+            const timer = setTimeout(() => headersDeadline.abort(), 30000);
+            try {
+                return await fetchImpl(url, { ...options, signal });
+            } finally {
+                clearTimeout(timer);
+            }
         },
     });
     const handingOff = () => generationShutdown.draining && !manual && job.mode === 'background' && !!job.interactionId;
@@ -124,7 +137,10 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             }
         } catch { controller.abort(); }
     }, 250);
-    const lookup = (suffix = '') => fetchGoogle(base + '/' + encodeURIComponent(job.interactionId) + suffix);
+    const lookup = (cursor) => {
+        const suffix = cursor ? '?stream=true&last_event_id=' + encodeURIComponent(cursor) : '';
+        return fetchGoogle(base + '/' + encodeURIComponent(job.interactionId) + suffix, { resumeStream: Boolean(cursor) });
+    };
     /** Persist the ID even when Stop races the creation acknowledgement. */
     function accept(interaction, mode) {
         if (!validId(interaction?.id) || (job.interactionId && interaction.id !== job.interactionId)
@@ -272,8 +288,9 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 continue;
             }
             if ([400,404,501].includes(response.status) && /interactions?[^.]{0,80}(?:not supported|unsupported|not found)/i.test(message)) {
+                const attempt = job.googleRetry?.attempt ?? 0;
                 save({}, [], 'fallback');
-                return 'legacy';
+                return { kind: 'legacy', attempt };
             }
             if (response.status === 503) {
                 if (await retryCreation(response)) continue;
@@ -306,7 +323,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                     const interaction = await response.json();
                     if (finish(interaction)) return;
                     if (!manual && job.stream && job.mode === 'background' && job.cursor && !job.noResume) {
-                        const resumed = await lookup('?stream=true&last_event_id=' + encodeURIComponent(job.cursor));
+                        const resumed = await lookup(job.cursor);
                         if (resumed.ok && await consume(resumed, job.mode)) return;
                         if (!resumed.ok) {
                             resumed.body?.destroy();

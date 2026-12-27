@@ -22,6 +22,11 @@ test('active preparation and non-queue tasks still block memory preparation', ()
 });
 
 test('memory preparation permits owned operations but preserves recovery for unowned work', async () => {
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const syncStart = script.indexOf('export function isChatSynchronized(');
+    const syncEnd = script.indexOf('\n}', syncStart);
+    assert.ok(syncStart >= 0 && syncEnd > syncStart);
+    const syncDeclaration = script.slice(syncStart, syncEnd + 2).replace(/^export /, '');
     const source = fs.readFileSync(new URL('../public/scripts/stmb.js', import.meta.url), 'utf8');
     const start = source.indexOf('async function initiateMemoryCreation(');
     const end = source.indexOf('function getStmbCanonicalEntryNumber(', start);
@@ -37,6 +42,8 @@ test('memory preparation permits owned operations but preserves recovery for uno
         const stores = { 'current-chat': jobs };
         if (owner === 'otherChat') stores['other-chat'] = { runningJobs: [{ payload: { operationId: 'active-operation' } }], queue: [] };
         const context = vm.createContext({
+            recovery: null,
+            getActiveChatRevisionKey: () => 'current-chat',
             memoryPreparationInProgress: false,
             getStmbOperations: async () => ({ operations: [{ id: 'active-operation' }] }),
             getStmbChatKey: () => 'current-chat',
@@ -55,6 +62,7 @@ test('memory preparation permits owned operations but preserves recovery for uno
             shouldBlockStmbMemoryPreparation,
             executeMemoryCreationFromRange: async () => { prepared++; return { queued: true }; },
         });
+        vm.runInContext(syncDeclaration, context);
         vm.runInContext(source.slice(reviewStart, reviewEnd).replace('export ', ''), context);
         const initiate = vm.runInContext(source.slice(start, end) + '; initiateMemoryCreation', context);
         const options = { range: { sceneStart: 10, sceneEnd: 20 }, sceneContext: { chatRef: {} } };
@@ -70,19 +78,29 @@ test('memory preparation permits owned operations but preserves recovery for uno
         }
         assert.match(notices[0], /Finish or cancel all running or queued jobs for this chat in Memory Books Jobs/);
         assert.match(notices[0], /Then retry Pending Memory Books operations/);
-        await vm.runInContext('reviewStmbOperations({ auto: true })', context);
-        assert.equal(notices.length, 1, 'automatic review must stay quiet while busy');
-        context.hasActiveStmbJobs = () => false;
-        context.hasActiveStmbTasks = () => true;
-        await vm.runInContext('reviewStmbOperations()', context);
-        assert.equal(notices.length, 2, 'active tasks must also explain blocked recovery');
-        context.hasActiveStmbTasks = () => false;
         let recovered = 0;
         context.resolveStmbOperation = async () => { recovered++; return { operations: [] }; };
         context.isSceneContextCurrent = () => true;
         context.refreshMemoryBoundaryUi = () => {};
+        await vm.runInContext('reviewStmbOperations({ auto: true })', context);
+        assert.equal(recovered, 0, 'active jobs must block automatic recovery');
+        assert.equal(notices.length, 1, 'automatic review must stay quiet while busy');
+        context.hasActiveStmbJobs = () => false;
+        context.hasActiveStmbTasks = () => true;
         await vm.runInContext('reviewStmbOperations()', context);
-        assert.equal(recovered, 1, 'recovery must resume once jobs and tasks finish');
+        assert.equal(recovered, 0, 'active tasks must block manual recovery');
+        assert.equal(notices.length, 2, 'active tasks must also explain blocked recovery');
+        context.hasActiveStmbTasks = () => false;
+        context.recovery = { key: 'current-chat' };
+        await vm.runInContext('reviewStmbOperations({ auto: true })', context);
+        assert.equal(recovered, 0, 'pending chat recovery must block automatic review');
+        assert.equal(notices.length, 2, 'automatic review must stay quiet while unsynchronized');
+        context.recovery = null;
+        await vm.runInContext('reviewStmbOperations({ auto: true })', context);
+        assert.equal(recovered, 1, 'automatic review must run once when the chat is synchronized again');
+        assert.equal(notices.length, 2);
+        await vm.runInContext('reviewStmbOperations()', context);
+        assert.equal(recovered, 2, 'manual recovery must resume once jobs and tasks finish');
         assert.equal(notices.length, 2);
     }
 });

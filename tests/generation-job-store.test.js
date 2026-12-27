@@ -7,6 +7,8 @@ import { spawn } from 'node:child_process';
 
 import {
     appendGenerationEvent,
+    beginGoogleJob,
+    checkpointGoogleJob,
     claimScheduledGenerationJob,
     closeGenerationJobStore,
     createGenerationJob,
@@ -129,6 +131,37 @@ describe('generation job store', () => {
         expect(observer.job.googleRetry).toEqual({ attempt: 1, limit: 3 });
         expect(observer.job.result).toBeNull();
         expect(getGenerationJob('retry', 'bob')).toBeNull();
+    });
+
+    it.each([false, true])('keeps the slot and retry progress across legacy fallback (stream=%s)', async stream => {
+        const id = 'fallback', handle = 'alice';
+        createGenerationJob({ id, userHandle: handle, requestFingerprint: 'test' });
+        const limits = { maxConcurrentGlobal: 2, reservedFirstGenerationSlots: 1, secondaryPriorityAgeMs: 60_000 };
+        expect(claimScheduledGenerationJob(id, handle, limits).claimed).toBe(true);
+        const job = beginGoogleJob(id, handle, { stream });
+        const googleRetry = { attempt: 1, limit: 3 };
+        const blocks = stream ? [`data: ${JSON.stringify({ x_sillytavern: { googleRetry } })}`] : [];
+        const saved = checkpointGoogleJob(id, handle, job, { googleRetry }, blocks);
+        expect(checkpointGoogleJob(id, handle, saved, {}, [], 'fallback')).toBe(true);
+        const observer = await claimFromChildProcess(id, handle, limits);
+        expect(observer.claimed).toBe(false);
+        expect(observer.job).toMatchObject({
+            id, state: 'running', slotType: 'reserved', googleRetry: stream ? null : googleRetry,
+        });
+        expect(observer.job.google).toBeUndefined();
+        expect(getGenerationEventsAfter(id, handle, 0).events.map(event => event.eventBlock)).toEqual(blocks);
+    });
+
+    it('rejects legacy fallback by an obsolete owner or after Stop', () => {
+        const id = 'fallback', handle = 'alice';
+        createGenerationJob({ id, userHandle: handle, requestFingerprint: 'test' });
+        markGenerationJobRunning(id, handle);
+        const job = beginGoogleJob(id, handle, { stream: false });
+        const saved = checkpointGoogleJob(id, handle, job, { epoch: job.epoch + 1 });
+        expect(checkpointGoogleJob(id, handle, job, {}, [], 'fallback')).toBe(false);
+        requestGenerationCancellation(id, handle, 'user_stop');
+        expect(checkpointGoogleJob(id, handle, saved, {}, [], 'fallback')).toBe(false);
+        expect(getGenerationJob(id, handle)).toMatchObject({ state: 'cancel_requested', google: { managed: true } });
     });
 
     it('rejects a missing user handle instead of sharing an ownership key', () => {

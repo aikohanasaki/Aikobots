@@ -778,7 +778,9 @@ export function checkpointGoogleJob(id, handle, job, changes = {}, blocks = [], 
             state = row.state;
         }
         if (state === 'fallback') {
+            const retry = current.googleRetry;
             writeGoogleCheckpoint(db, row, null, 'running');
+            if (!current.stream && retry) setGenerationGoogleRetry(id, handle, retry.attempt, retry.limit);
             return true;
         }
         const next = { ...current, ...changes };
