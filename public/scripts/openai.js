@@ -1410,6 +1410,10 @@ function applyAssemblyResponseMetadata(headers, requestId, type) {
 }
 
 function applyTimedWorldInfoResponseData(data, requestId) {
+    const status = data?.x_sillytavern?.googleStatus;
+    if (status === 'incomplete') toastr.warning(t`Google reached the output limit. Use Continue for more.`);
+    if (status === 'requires_continuation') toastr.warning(t`Partial reply. Use Continue for more.`);
+    if (status === 'requires_action') toastr.warning(t`Google requires additional input.`);
     const promptSnapshotKey = data?.x_sillytavern?.promptSnapshotKey;
     const promptTokenCount = Number(data?.x_sillytavern?.promptTokenCount);
     const hasPromptTokenCount = Number.isFinite(promptTokenCount) && promptTokenCount >= 0;
@@ -3178,10 +3182,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         if (!usesDetachedGeneration) {
             return;
         }
-        if (signal.reason?.generationParked === true) {
-            return;
-        }
-        void cancelGeneration();
+        if (!signal.reason?.generationParked) void cancelGeneration();
     };
     signal.addEventListener('abort', onAbort, { once: true });
     const googleRetry = createGoogleRetryNotice();
@@ -3245,7 +3246,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
             created.state = recoveredJob.state || resumedGeneration.state;
         }
         if (signal.aborted) {
-            if (usesDetachedGeneration && signal.reason?.generationParked !== true) void cancelGeneration();
+            if (usesDetachedGeneration && !signal.reason?.generationParked) void cancelGeneration();
             signal.throwIfAborted();
         }
         if (usesDetachedGeneration && generationRecovery) {
@@ -3335,6 +3336,11 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                 },
                 allowSwipe: parsed => supportsMultiSwipe && Array.isArray(parsed?.choices) && parsed?.choices?.[0]?.index > 0,
                 handleChunkError: parsed => {
+                    if (parsed?.x_sillytavern?.googleStatus === 'deferred') {
+                        return Object.assign(new Error(t`Recovery paused. Google may still be generating and billing.`), {
+                            generationRecoveryAvailable: true, generationId,
+                        });
+                    }
                     try {
                         tryParseStreamingError(response, JSON.stringify(parsed));
                         return null;
@@ -3519,12 +3525,14 @@ async function createDetachedGeneration(url, generationId, request, recovery = n
     } catch (error) {
         if (!captured) throw error;
         if (signal?.reason?.generationParked !== true) {
-            // Missing confirmation does not prove rejection; only an explicit abort or mismatch cancels.
             const recoveryPending = !signal?.aborted
-                    && !['START_ID_MISMATCH', 'START_REVISION_MISMATCH'].includes(error.generationCancellationCode);
+                && !['START_ID_MISMATCH', 'START_REVISION_MISMATCH'].includes(error.generationCancellationCode);
             if (!recoveryPending) {
                 pendingGenerationAdmissions.delete(generationId);
-                void cancelGenerationWithConfirmation(generationId, { getHeaders: getRequestHeaders });
+                void cancelGenerationWithConfirmation(generationId, {
+                    getHeaders: getRequestHeaders,
+                    intent: signal?.reason?.generationCancellationCode === 'USER_STOP' ? 'user_stop' : 'automatic_abort',
+                });
             }
             const diagnostic = reportGenerationCancellation(generationId, signal?.aborted ? signal.reason : {
                 generationCancellationCode: error.generationCancellationCode || 'START_CONNECTION',
@@ -3603,6 +3611,9 @@ async function waitForGenerationResult(generationId, signal, onRetry, onActivity
                 const error = generationResponseError(result);
                 if (error.retryable || result.status === 409) {
                     const job = await readGenerationStatus(generationId, signal);
+                    if (job.state === 'deferred') throw Object.assign(new Error(t`Recovery paused. Google may still be generating and billing.`), {
+                        generationRecoveryAvailable: true, generationId, retryable: false,
+                    });
                     if (['failed', 'cancelled'].includes(job.state)) return result;
                 }
                 throw error;

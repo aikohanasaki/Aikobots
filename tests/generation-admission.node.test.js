@@ -96,7 +96,7 @@ test('Stop during admission backoff prevents another start request', async () =>
     let requests = 0;
     Object.assign(context, {
         uuidv4: () => 'nonce', getRequestHeaders: () => ({}),
-        generationRetryDelay: async () => { controller.abort(); },
+        generationRetryDelay: async () => { controller.abort(Object.assign(new Error(), { name: 'AbortError', generationCancellationCode: 'USER_STOP' })); },
         cancelGenerationWithConfirmation: async () => true,
         fetch: async () => { requests++; throw new TypeError('synthetic network failure'); },
     });
@@ -393,7 +393,7 @@ test('Stop aborts admission immediately without waiting for cancellation, and fa
         cancelGenerationWithConfirmation: () => { cancellations++; return new Promise(() => {}); },
         fetch: async (url, options) => {
             requests.push({ url, body: options.body });
-            if (requests.length === 1) { controller.abort(); throw new Error('Connection lost'); }
+            if (requests.length === 1) { controller.abort({ generationCancellationCode: 'USER_STOP' }); throw new Error('Connection lost'); }
             return Response.json({ id: 'job', snapshot_admitted: true, accepted_revision: 3 });
         },
     });
@@ -697,6 +697,7 @@ test('recovery discovery cannot resume a job with pending or confirmed cancellat
     const id = 'synthetic-cancelled-job';
     const context = vm.createContext({
         Set,
+        isActiveSessionLocked: false,
         listPendingGenerationCancellations: () => [id],
         cancelGenerationWithConfirmation: async () => false,
         getRequestHeaders: () => ({}),

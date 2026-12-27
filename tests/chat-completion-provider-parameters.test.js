@@ -624,3 +624,41 @@ it.each([false, true])('retains sanitized provider errors (stream=%s)', async st
     expect(output).toContain('body omitted');
     expect(output).not.toContain('omitted-example');
 });
+
+it('dispatches eligible detached Gemini work in background and retrieves the same Flex interaction', async () => {
+    const { GenerationJobResponse } = await import('../src/generation-job-response.js');
+    const store = await import('../src/generation-job-store.js');
+    const root = mkdtempSync(path.join(os.tmpdir(), 'google-detached-'));
+    const previous = globalThis.DATA_ROOT;
+    globalThis.DATA_ROOT = root;
+    try {
+        const id = 'synthetic-job';
+        const userHandle = 'test-user';
+        store.createGenerationJob({ id, userHandle, requestFingerprint: 'test' });
+        store.markGenerationJobRunning(id, userHandle);
+        const sink = new GenerationJobResponse(id, userHandle, false);
+        const accepted = { id: 'synthetic-id', status: 'in_progress' };
+        fetchMock.mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify(accepted)))
+            .mockResolvedValueOnce(new nodeFetch.Response(JSON.stringify({ ...accepted, status: 'completed',
+                steps: [{ type: 'model_output', content: [{ type: 'text', text: 'reply' }] }] })));
+        await generate({
+            socket: sink.socket, user: { profile: { handle: userHandle }, directories: {} },
+            body: {
+                chat_completion_source: 'makersuite', model: 'gemini-4-neon', google_api_mode: 'stateful',
+                service_tier: 'flex', stream: false, temperature: 1, max_tokens: 100, stop: [],
+                prompt_context: { promptInspection: { chatScope: 'synthetic', mesId: 1, swipeId: 0 } },
+                messages: [{ role: 'user', content: 'synthetic' }],
+            },
+        }, sink);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ store: true, background: true, service_tier: 'flex' });
+        expect(fetchMock.mock.calls[1][1].method).toBe('GET');
+        expect(store.getGenerationJob(id, userHandle)).toMatchObject({
+            state: 'completed', google: { mode: 'background' }, result: { choices: [{ message: { content: 'reply' } }] },
+        });
+    } finally {
+        store.closeGenerationJobStore();
+        globalThis.DATA_ROOT = previous;
+        rmSync(root, { recursive: true, force: true });
+    }
+});

@@ -1,0 +1,272 @@
+import { afterEach, beforeEach, expect, it, jest } from '@jest/globals';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Response } from 'node-fetch';
+import { runGoogleJob, missingGoogleParts } from '../src/google-background.js';
+import { beginGoogleJob, checkpointGoogleJob, claimGoogleJob, closeGenerationJobStore, createGenerationJob,
+    getGenerationEventsAfter, getGenerationJob, listActiveGenerationJobs, markGenerationJobRunning, pendingGoogleJobs,
+    requestGenerationCancellation } from '../src/generation-job-store.js';
+
+const id = 'job', handle = 'alice';
+const options = { id, handle, key: 'dummy', version: 'v1beta', body: { model: 'test', store: true, service_tier: 'flex' } };
+const created = { id: 'test-id', status: 'in_progress' };
+const completed = { ...created, status: 'completed', steps: [
+    { type: 'user_input', content: [{ type: 'text', text: 'synthetic-private' }] },
+    { type: 'model_output', content: [{ type: 'text', text: 'Hello' }] },
+] };
+const json = value => new Response(JSON.stringify(value));
+const stream = (...events) => new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+const current = () => getGenerationJob(id, handle);
+const previousRoot = globalThis.DATA_ROOT;
+
+beforeEach(() => {
+    globalThis.DATA_ROOT = mkdtempSync(join(tmpdir(), 'google-job-'));
+    createGenerationJob({ id, userHandle: handle, requestFingerprint: 'test' });
+    markGenerationJobRunning(id, handle);
+});
+afterEach(() => {
+    jest.restoreAllMocks();
+    closeGenerationJobStore();
+    rmSync(globalThis.DATA_ROOT, { recursive: true, force: true });
+    globalThis.DATA_ROOT = previousRoot;
+});
+
+it('ignores automatic aborts only after a checkpoint exists', () => {
+    beginGoogleJob(id, handle, { stream: true });
+    expect(requestGenerationCancellation(id, handle, 'automatic_abort')).toMatchObject({ ignored: true });
+    expect(current()).toMatchObject({ state: 'running', cancelRequestedAt: null, google: { managed: true } });
+    expect(requestGenerationCancellation(id, handle, 'user_stop').state).toBe('cancel_requested');
+});
+
+it('finishes a foreground fallback during shutdown', async () => {
+    const { generationShutdown } = await import('../src/generation-drain.js');
+    const fetchImpl = jest.fn().mockResolvedValueOnce(new Response('{"error":{"message":"background is not supported"}}', { status: 400 }))
+        .mockImplementationOnce(async () => {
+            generationShutdown.draining = true;
+            return json(created);
+        }).mockResolvedValueOnce(json(completed));
+    try {
+        await runGoogleJob({ ...options, fetchImpl });
+        expect(current()).toMatchObject({ state: 'completed', google: { managed: true, mode: 'foreground' } });
+    } finally { generationShutdown.draining = false; }
+});
+
+it('recovers a disconnected stream from the same ID and publishes the exact suffix once', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', step: { type: 'model_output' }, index: 0 },
+        { event_type: 'step.delta', index: 0, delta: { text: 'Hel' }, event_id: 'abc' },
+    )).mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls[1][0]).toMatch(/interactions\/test-id$/);
+    expect(fetchImpl.mock.calls[1][1].method).toBe('GET');
+    expect(current().state).toBe('completed');
+    const events = getGenerationEventsAfter(id, handle, 0).events;
+    expect(events.map(e => e.eventBlock)).toEqual([expect.stringContaining('"Hel"'), expect.stringContaining('"lo"'), 'data: [DONE]']);
+    expect(JSON.stringify(events).includes('synthetic-private')).toBe(false);
+});
+
+it('resumes with the committed opaque cursor and ignores a replayed delta', async () => {
+    const delta = { event_type: 'step.delta', index: 0, delta: { text: 'Hel' }, event_id: 'a/b' };
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', step: { type: 'model_output' }, index: 0 }, delta,
+    )).mockResolvedValueOnce(json(created)).mockResolvedValueOnce(stream(delta,
+        { ...delta, delta: { text: 'lo' }, event_id: 'c' },
+        { event_type: 'interaction.completed', interaction: { ...created, status: 'completed' } }));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl });
+    expect(fetchImpl.mock.calls[2][0]).toContain('last_event_id=a%2Fb');
+    expect(current()).toMatchObject({ state: 'completed', lastEventSequence: 3 });
+});
+
+it('keeps Flex on explicit foreground fallback and never exposes raw inputs', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(new Response('{"error":{"message":"background is not supported"}}', { status: 400 }))
+        .mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, o]) => JSON.parse(o.body))).toEqual([
+        { ...options.body, background: true }, { ...options.body, background: false },
+    ]);
+    expect(current().google.mode).toBe('foreground');
+    expect(JSON.stringify(current()).includes('synthetic-private')).toBe(false);
+});
+
+const unavailable = () => new Response('{"error":{}}', { status: 503, headers: { 'Retry-After': '0' } });
+
+it('shares the configured 503 budget across submission and lookup without replaying an accepted prompt', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(created))
+        .mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, retryLimit: 2, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST', 'GET', 'GET']);
+    expect(current()).toMatchObject({ state: 'deferred', googleRetry: { attempt: 2, limit: 2 } });
+});
+
+it.each([500, 502, 503])('does not independently retry lookup HTTP %i when retries are disabled', async status => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created)).mockResolvedValueOnce(new Response(null, { status }))
+        .mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, retryLimit: 0, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(current().state).toBe('deferred');
+});
+
+it('retains the remaining lookup retry budget across worker takeover', async () => {
+    const { generationShutdown } = await import('../src/generation-drain.js');
+    const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockImplementationOnce(async () => {
+        generationShutdown.draining = true;
+        return json(created);
+    }).mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(completed));
+    try {
+        await runGoogleJob({ ...options, retryLimit: 2, fetchImpl });
+    } finally { generationShutdown.draining = false; }
+    const existing = claimGoogleJob(id, handle, Date.now() - 45000);
+    await runGoogleJob({ id, handle, key: options.key, existing, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST', 'GET', 'GET']);
+    expect(current().state).toBe('completed');
+});
+
+it('shares submission retries with explicit 503 stream failures before acceptance', async () => {
+    const failure = stream({ event_type: 'error', error: { code: 'service_unavailable' } });
+    const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(failure);
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, retryLimit: 1, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(current()).toMatchObject({ state: 'failed', result: { error: { code: 'GOOGLE_STREAM_UNAVAILABLE', retry_count: 1 } } });
+});
+
+it('interrupts the creation retry timer on Stop without resubmitting or leaving an uncertain job', async () => {
+    const response = unavailable();
+    response.headers.set('Retry-After', '60');
+    const fetchImpl = jest.fn().mockResolvedValueOnce(response);
+    const task = runGoogleJob({ ...options, retryLimit: 3, fetchImpl });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(current().googleRetry).toEqual({ attempt: 1, limit: 3 });
+    requestGenerationCancellation(id, handle, 'user_stop');
+    await task;
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current().state).toBe('cancelled');
+});
+
+it.each([500, 503])('does not repeat cancellation or verification after HTTP %i', async status => {
+    const fetchImpl = jest.fn().mockImplementationOnce(async () => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        return json(created);
+    }).mockResolvedValueOnce(json({})).mockResolvedValueOnce(new Response(null, { status }));
+    await runGoogleJob({ ...options, retryLimit: 3, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST', 'GET']);
+    expect(current()).toMatchObject({ state: 'deferred', google: { status: 'unverified' } });
+});
+
+it('never repeats a 499 with no ID', async () => {
+    const fetchImpl = jest.fn().mockResolvedValue(new Response('', { status: 499 }));
+    await runGoogleJob({ ...options, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current().state).toBe('deferred');
+});
+
+it.each(['requires_action','incomplete','requires_continuation','failed','cancelled'])('never chains %s', async status => {
+    const complete = jest.fn();
+    await runGoogleJob({ ...options, conversation: { complete }, fetchImpl: async () => json({ ...completed, status }) });
+    expect(complete).not.toHaveBeenCalled();
+    expect(current().google.status).toBe(status);
+});
+
+it('cancels a late ID only after user Stop and verifies termination', async () => {
+    const fetchImpl = jest.fn().mockImplementationOnce(async () => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        return json(created);
+    }).mockResolvedValueOnce(json({})).mockResolvedValueOnce(json({ ...created, status: 'cancelled' }));
+    await runGoogleJob({ ...options, fetchImpl });
+    expect(fetchImpl.mock.calls[1][0]).toMatch(/test-id\/cancel$/);
+    expect(fetchImpl.mock.calls[2][1].method).toBe('GET');
+    expect(current()).toMatchObject({ state: 'cancelled', google: { status: 'cancelled' } });
+});
+
+it('fences obsolete owners, rolls back failed event batches and preserves deadlines', () => {
+    let now = Date.now();
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const first = beginGoogleJob(id, handle, { stream: true });
+    expect(() => checkpointGoogleJob(id, handle, first, { cursor: 'bad' }, ['partial', null])).toThrow();
+    expect(current().lastEventSequence).toBe(0);
+    const saved = checkpointGoogleJob(id, handle, first, { interactionId: 'test-id', cursor: 'opaque' }, ['text']);
+    now += 46000;
+    expect(claimGoogleJob(id, 'other', now - 45000)).toBeNull();
+    const next = claimGoogleJob(id, handle, now - 45000);
+    expect(next.cursor).toBe('opaque');
+    expect(claimGoogleJob(id, handle, now - 45000)).toBeNull();
+    expect(checkpointGoogleJob(id, handle, saved, {}, ['duplicate'])).toBe(false);
+    expect(current().lastEventSequence).toBe(1);
+    now = first.deadline;
+    expect(pendingGoogleJobs(now)).toEqual([]);
+    expect(current()).toMatchObject({ state: 'deferred', slotType: null });
+    expect(listActiveGenerationJobs(handle)[0].google.expires).toBe(first.expires);
+    expect(claimGoogleJob(id, handle, now, true).expires).toBe(first.expires);
+    now = first.expires;
+    pendingGoogleJobs(now);
+    expect(current().google.status).toBe('expired');
+    expect(claimGoogleJob(id, handle, now, true)).toBeNull();
+});
+
+it('refuses ambiguous output and preserves exact Unicode and thought boundaries', () => {
+    expect(missingGoogleParts([{ text: '猫 ' }], [{ text: '猫 犬' }])).toEqual([{ text: '犬' }]);
+    expect(missingGoogleParts([{ text: '猫 ', thought: true }], [{ text: '猫 犬' }])).toBeNull();
+    expect(missingGoogleParts([{ text: '猫 ' }], [{ text: '猫' }])).toBeNull();
+});
+
+
+it('hands off a delayed ID during shutdown and retrieves without resubmitting or cancelling', async () => {
+    const { generationShutdown } = await import('../src/generation-drain.js');
+    const fetchImpl = jest.fn().mockImplementationOnce(async () => {
+        generationShutdown.draining = true;
+        return json(created);
+    });
+    try {
+        await runGoogleJob({ ...options, fetchImpl });
+        expect(fetchImpl).toHaveBeenCalledTimes(1);
+    } finally { generationShutdown.draining = false; }
+    const existing = claimGoogleJob(id, handle, Date.now() - 45000);
+    expect(existing.interactionId).toBe(created.id);
+    fetchImpl.mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ id, handle, key: options.key, existing, fetchImpl });
+    expect(fetchImpl.mock.calls[1][1].method).toBe('GET');
+    expect(current().state).toBe('completed');
+});
+
+it('defers a lost response and allows one manual check without extending either deadline', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created)).mockResolvedValueOnce(new Response('', { status: 403 }));
+    await runGoogleJob({ ...options, fetchImpl });
+    const expiry = current().google.expires;
+    expect(current().state).toBe('deferred');
+    expect(pendingGoogleJobs(Date.now())).toEqual([]);
+    const existing = claimGoogleJob(id, handle, Date.now(), true);
+    expect(claimGoogleJob(id, handle, Date.now(), true)).toBeNull();
+    fetchImpl.mockResolvedValueOnce(json(created));
+    await runGoogleJob({ id, handle, key: options.key, existing, manual: true, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(current()).toMatchObject({ state: 'deferred', google: { expires: expiry } });
+    const check = claimGoogleJob(id, handle, Date.now(), true);
+    await runGoogleJob({ id, handle, key: 'rotated', existing: check, manual: true, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(current().google.status).toBe('unavailable');
+});
+
+it('allows exactly one of twelve replacement processes to take the same stale lease', async () => {
+    const first = beginGoogleJob(id, handle, { stream: true });
+    const saved = checkpointGoogleJob(id, handle, first, { interactionId: created.id, cursor: 'a' });
+    const cutoff = current().updatedAt;
+    const moduleUrl = new URL('../src/generation-job-store.js', import.meta.url).href;
+    const program = `
+        globalThis.DATA_ROOT = process.env.SYNTHETIC_ROOT;
+        const store = await import(${JSON.stringify(moduleUrl)});
+        const job = store.claimGoogleJob('job', 'alice', ${cutoff});
+        process.stdout.write(job ? 'won' : 'lost');
+        store.closeGenerationJobStore();
+    `;
+    const claims = await Promise.all(Array.from({ length: 12 }, () => promisify(execFile)(
+        process.execPath, ['--input-type=module', '-e', program],
+        { env: { ...process.env, SYNTHETIC_ROOT: globalThis.DATA_ROOT }, windowsHide: true },
+    )));
+    expect(claims.filter(result => result.stdout === 'won')).toHaveLength(1);
+    expect(checkpointGoogleJob(id, handle, saved, {}, ['stale'])).toBe(false);
+}, 30000);

@@ -1,3 +1,4 @@
+import { activeSessionDelivery } from './active-session-status.js';
 import { t, translate } from './i18n.js';
 import { DOMPurify, Bowser } from '../lib.js';
 
@@ -706,7 +707,7 @@ async function refreshPageFromPullGesture() {
         return;
     }
 
-    location.reload();
+    if (!activeSessionDelivery.signal.aborted) location.reload();
 }
 
 /**

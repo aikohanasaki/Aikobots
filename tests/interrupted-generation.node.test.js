@@ -958,11 +958,16 @@ test('session takeover parks streaming and polling without cancelling or clearin
             streamingProcessor: streaming ? processor : null, abortController: new AbortController(),
             ensureActiveSessionLockModal: () => ({}), chatSaveDirty: true, getActiveChatRevisionKey: () => 'source',
             updateActiveSessionReadOnlyControls() {}, activeSessionVerifyTimer: null, recoveryPopup: null,
-            stopActiveSessionHeartbeat() {}, is_send_press: true, isActiveSessionLocked: false,
+            stopActiveSessionHeartbeat() {}, stopWorkspaceGenerationRefresh() {}, cancelTtsPlay() {},
+            activeSessionDelivery: new AbortController(),
+            is_send_press: true, isActiveSessionLocked: false,
             ACTIVE_SESSION_LOCK_MESSAGE: 'Read-only', translate: value => value,
             usesDetachedGeneration: true, generationId: 'job', getRequestHeaders: () => ({}),
             cancelGenerationWithConfirmation: () => calls.push('cancel'),
         });
+        context.document.head = { append() {} };
+        context.document.createElement = () => ({});
+        context.document.querySelectorAll = () => [];
         const listener = openai.slice(openai.indexOf('const cancelGeneration = () =>'), openai.indexOf('const googleRetry = createGoogleRetryNotice()'));
         assert.ok(listener.includes("signal.addEventListener('abort'"));
         vm.runInContext([

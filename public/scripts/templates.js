@@ -1,3 +1,4 @@
+import { activeSessionDelivery } from './active-session-status.js';
 import { DOMPurify, Handlebars } from '../lib.js';
 import { getBundledExtensionTemplate } from './builtin-extension-registry.js';
 import { applyLocale, translate } from './i18n.js';
@@ -23,6 +24,7 @@ function getBundledTemplate(pathToTemplate) {
  * @returns {string} Response text
  */
 function getUrlSync(url) {
+    activeSessionDelivery.signal.throwIfAborted();
     console.debug('Loading URL synchronously', url);
     const request = new XMLHttpRequest();
     request.open('GET', url, false); // `false` makes the request synchronous
@@ -42,7 +44,13 @@ function getUrlSync(url) {
  */
 function getUrlAsync(url) {
     return new Promise((resolve, reject) => {
+        const signal = activeSessionDelivery.signal;
+        signal.throwIfAborted();
         const request = new XMLHttpRequest();
+        const abort = () => request.abort();
+        signal.addEventListener('abort', abort, { once: true });
+        request.onabort = () => reject(signal.reason);
+        request.onloadend = () => signal.removeEventListener('abort', abort);
         request.open('GET', url, true);
         request.onload = () => {
             if (request.status >= 200 && request.status < 300) {

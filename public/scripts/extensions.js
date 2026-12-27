@@ -1,6 +1,6 @@
 import { DOMPurify, Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, CLIENT_VERSION, CHAT_SAVE_RESULT, isChatSynchronized } from '../script.js';
+import { isActiveSessionLocked, eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, CLIENT_VERSION, CHAT_SAVE_RESULT, isChatSynchronized } from '../script.js';
 import { getBuiltinExtensionManifests, getBuiltinExtensions, loadBuiltinExtension, loadBuiltinExtensionResources } from './builtin-extension-registry.js';
 import { showLoader } from './loader.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
@@ -348,7 +348,7 @@ export async function enableExtension(name, reload = true) {
     stateChanged = true;
     await saveSettings();
     if (reload) {
-        location.reload();
+        if (!isActiveSessionLocked) location.reload();
     } else {
         requiresReload = true;
     }
@@ -364,7 +364,7 @@ export async function disableExtension(name, reload = true) {
     stateChanged = true;
     await saveSettings();
     if (reload) {
-        location.reload();
+        if (!isActiveSessionLocked) location.reload();
     } else {
         requiresReload = true;
     }
@@ -977,7 +977,7 @@ async function showExtensionsDetails() {
     }
     if (requiresReload) {
         showLoader();
-        location.reload();
+        if (!isActiveSessionLocked) location.reload();
     }
 }
 
@@ -1187,7 +1187,7 @@ export async function deleteExtension(extensionName) {
     }
 
     toastr.success(t`Extension ${extensionName} deleted`);
-    delay(1000).then(() => location.reload());
+    delay(1000).then(() => { if (!isActiveSessionLocked) location.reload(); });
 }
 
 /**

@@ -72,13 +72,48 @@ export async function openGenerationJobs() {
                 addText(row, job.id, 'code');
                 const state = job.state === 'queued' ? t`Queued`
                     : job.state === 'running' ? t`Running` : t`Cancellation requested`;
-                addText(row, state);
+                addText(row, job.state === 'deferred' ? t`Recovery paused. Google may still be generating and billing.`
+                    : job.state === 'failed' ? t`Generation failed.` : state);
+                if (job.google) {
+                    const modes = { pending: t`Google: awaiting acceptance`, foreground: t`Google: foreground`,
+                        background: t`Google: background`, legacy: t`Google: legacy` };
+                    addText(row, modes[job.google.mode]);
+                    if (job.google.status === 'recovering') addText(row, t`Recovering response`);
+                    if (job.google.status === 'expired') addText(row, t`Google recovery expired.`);
+                    if (job.google.status === 'unverified') addText(row, t`Google has not confirmed cancellation. Check My Generation Jobs.`);
+                    if (job.google.status === 'requires_action') addText(row, t`Google requires additional input.`);
+                    if (job.google.expires) addText(row, t`Recovery time left: ${age(job.google.expires, serverTime)}`);
+                }
+                if (job.state === 'deferred') {
+                    const check = document.createElement('button');
+                    check.type = 'button';
+                    check.className = 'menu_button';
+                    check.textContent = t`Check for response`;
+                    check.addEventListener('click', async () => {
+                        check.disabled = true;
+                        try {
+                            const result = await fetch(`/api/backends/chat-completions/generations/${job.id}/check`, {
+                                method: 'POST', headers: getRequestHeaders(), signal: AbortSignal.timeout(35000),
+                            });
+                            if (!result.ok) throw new Error();
+                            await load();
+                        } catch { notice.textContent = t`Could not refresh generation jobs. Try Refresh again.`; }
+                        finally { check.disabled = false; }
+                    });
+                    row.append(check);
+                }
                 addText(row, t`Time since requested: ${age(serverTime, job.createdAt)}`);
                 addText(row, t`Last activity: ${age(serverTime, job.updatedAt)} ago`);
-                if (serverTime - job.updatedAt >= staleAfterMs) {
+                if (['running','queued'].includes(job.state) && serverTime - job.updatedAt >= staleAfterMs) {
                     addText(row, t`No recent activity — may be stalled. Missing activity does not prove the job has stopped.`);
                 }
-                if (job.state === 'cancel_requested') {
+                if (job.state === 'failed') {
+                    content.append(row);
+                    continue;
+                }
+                if (job.state === 'cancel_requested' && job.google?.managed) {
+                    addText(row, t`Google has not confirmed cancellation. Check My Generation Jobs.`);
+                } else if (job.state === 'cancel_requested') {
                     addText(row, t`Cancellation requested. Stalled-worker cleanup may take about a minute. Refresh to check.`);
                 } else {
                     const cancel = document.createElement('button');
@@ -90,8 +125,8 @@ export async function openGenerationJobs() {
                         try {
                             const confirmed = await Popup.show.confirm(t`Cancel generation?`, t`Stop this generation? Unfinished output may be lost. Saved chat messages will not be deleted.`);
                             if (confirmed !== POPUP_RESULT.AFFIRMATIVE) return;
-                            const acknowledged = await cancelGenerationWithConfirmation(job.id, { getHeaders: getRequestHeaders });
-                            if (acknowledged) await load();
+                            const acknowledged = await cancelGenerationWithConfirmation(job.id, { getHeaders: getRequestHeaders, t, intent: 'user_stop' });
+                            if (acknowledged || job.google?.managed) await load();
                             else notice.textContent = t`Cancellation could not be confirmed. Refresh before retrying.`;
                         } finally {
                             root.querySelectorAll('button').forEach(button => { button.disabled = false; });

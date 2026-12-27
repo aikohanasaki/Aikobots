@@ -71,7 +71,7 @@ import { diskCache } from './endpoints/characters.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { refreshDefaultContentCharacterIndex } from './character-submissions.js';
 import { drainGenerationTasks } from './generation-drain.js';
-import { cleanupPromptInspectionSnapshots } from './endpoints/backends/chat-completions.js';
+import { cleanupPromptInspectionSnapshots, startGoogleRecovery } from './endpoints/backends/chat-completions.js';
 import { cleanupStmbConsolidationReceipts } from './stmb-consolidation-commit.js';
 import { withLorebookManagementTransaction } from './lorebook-repository.js';
 
@@ -303,16 +303,14 @@ async function preSetupTasks() {
 
     const pluginsDirectory = path.join(serverDirectory, 'plugins');
     const cleanupPlugins = await loadPlugins(app, pluginsDirectory);
+    startGoogleRecovery();
     const consoleTitle = process.title;
 
     let isExiting = false;
     const exitProcess = async (drainGenerations = false) => {
         if (isExiting) return;
         isExiting = true;
-        await stopAccountStatsWorker();
-        if (drainGenerations) {
-            await drainGenerationTasks();
-        }
+        await Promise.all([stopAccountStatsWorker(), drainGenerations && drainGenerationTasks()]);
         await statsOnExit();
         if (typeof cleanupPlugins === 'function') {
             await cleanupPlugins();

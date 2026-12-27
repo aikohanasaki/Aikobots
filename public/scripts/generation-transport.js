@@ -34,7 +34,8 @@ export async function fetchGenerationResponse(url, options = {}, { fetchImpl = f
         return new Response([204, 205, 304].includes(response.status) ? null : body, {
             status: response.status, statusText: response.statusText, headers: response.headers,
         });
-    } catch {
+    } catch (error) {
+        if (error?.generationParked) throw error;
         options.signal?.throwIfAborted();
         // A stalled error body cannot turn a definitive access/conflict rejection into a retry.
         if (response && !response.ok && !generationResponseError(response).retryable) {

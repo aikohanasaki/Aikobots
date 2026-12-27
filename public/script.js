@@ -174,7 +174,7 @@ import {
     createTimeout,
 } from './scripts/utils.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS, IGNORE_SYMBOL, inject_ids, MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, OVERSWIPE_BEHAVIOR, SCROLL_BEHAVIOR, SWIPE_DIRECTION, SWIPE_SOURCE, SWIPE_STATE } from './scripts/constants.js';
-import { ACTIVE_SESSION_STATUS_ACTION, getActiveSessionStatusAction } from './scripts/active-session-status.js';
+import { activeSessionDelivery, ACTIVE_SESSION_STATUS_ACTION, getActiveSessionStatusAction } from './scripts/active-session-status.js';
 import { beginMobileBackgroundAudioGeneration } from './scripts/mobile-background-audio.js';
 import {
     AIKOBOTS_MESSAGE_UUID_KEY,
@@ -3161,7 +3161,7 @@ async function cancelWorkspaceRecovery(recovery) {
     if (!recovery?.generationId) {
         return;
     }
-    void cancelGenerationWithConfirmation(recovery.generationId, { getHeaders: getRequestHeaders });
+    void cancelGenerationWithConfirmation(recovery.generationId, { getHeaders: getRequestHeaders, t, intent: 'user_stop' });
     if (streamingProcessor?.generator?.generationId === recovery.generationId) {
         streamingProcessor.onStopStreaming('USER_STOP');
         await foregroundGenerationPromise?.catch(() => null);
@@ -3231,6 +3231,10 @@ function createWorkspaceStatus(recovery) {
         status.classList.add('generating');
         icon.className = 'fa-solid fa-spinner fa-spin';
         text.textContent = recovery.state === 'queued' ? translate('Queued') : translate('Generating');
+    } else if (recovery.state === 'deferred') {
+        status.classList.add('failed');
+        icon.className = 'fa-solid fa-clock';
+        text.textContent = t`Recovery paused. Google may still be generating and billing.`;
     } else if (recovery.state === 'completed') {
         status.classList.add('completed');
         icon.className = 'icon-supported fa-solid fa-circle-check';
@@ -3332,6 +3336,7 @@ function renderChatWorkspaceTabs() {
 }
 
 async function refreshWorkspaceGenerationStatesNow() {
+    if (isActiveSessionLocked) return;
     for (const id of listPendingGenerationCancellations()) {
         void cancelGenerationWithConfirmation(id, { getHeaders: getRequestHeaders });
     }
@@ -3406,7 +3411,7 @@ function clearWorkspaceGenerationRefreshTimer() {
 /** Schedules one adaptive recovery refresh after the previous request has settled. */
 function scheduleWorkspaceGenerationRefresh({ immediate = false } = {}) {
     clearWorkspaceGenerationRefreshTimer();
-    if (workspaceGenerationRefreshPaused || document.hidden) {
+    if (isActiveSessionLocked || workspaceGenerationRefreshPaused || document.hidden) {
         return;
     }
     const delay = immediate ? 0 : getChatWorkspaceRecoveryRefreshDelay({
@@ -3428,6 +3433,7 @@ function stopWorkspaceGenerationRefresh() {
 }
 
 function startWorkspaceGenerationRefresh({ immediate = false } = {}) {
+    if (isActiveSessionLocked) return;
     workspaceGenerationRefreshPaused = false;
     scheduleWorkspaceGenerationRefresh({ immediate });
 }
@@ -4229,6 +4235,11 @@ export function getRequestHeaders({ omitContentType = false } = {}) {
 }
 
 $.ajaxPrefilter((options, originalOptions, xhr) => {
+    const signal = activeSessionDelivery.signal;
+    if (signal.aborted) return xhr.abort();
+    const abort = () => xhr.abort();
+    signal.addEventListener('abort', abort, { once: true });
+    xhr.always(() => signal.removeEventListener('abort', abort));
     xhr.setRequestHeader('X-CSRF-Token', token);
     xhr.setRequestHeader('X-Tab-Session-Id', tabSessionId);
     xhr.setRequestHeader('X-Client-Install-Id', clientInstallId);
@@ -4302,6 +4313,7 @@ function updateActiveSessionReadOnlyControls() {
 }
 
 function setActiveSessionLocked(locked) {
+    if (isActiveSessionLocked) return;
     isActiveSessionLocked = Boolean(locked);
     document.body?.classList.toggle('active-session-read-only', isActiveSessionLocked);
     const modal = ensureActiveSessionLockModal();
@@ -4319,6 +4331,14 @@ function setActiveSessionLocked(locked) {
         if (is_send_press) {
             parkGenerationDelivery({ discardEphemeralMessage: true });
         }
+        stopWorkspaceGenerationRefresh();
+        const policy = document.createElement('meta');
+        policy.httpEquiv = 'Content-Security-Policy';
+        policy.content = 'default-src \'none\'; style-src \'unsafe-inline\'; form-action \'none\'';
+        document.head.append(policy);
+        activeSessionDelivery.abort(Object.assign(new Error('Generation delivery parked.'), { generationParked: true, retryable: false }));
+        cancelTtsPlay();
+        for (const media of document.querySelectorAll('audio, video')) media.pause();
         toastr.warning(ACTIVE_SESSION_LOCK_MESSAGE, translate('Read-only session'), { preventDuplicates: true });
     } else {
         setTimeout(() => { void resumePendingGenerationForCurrentChat(); }, 0);
@@ -4380,8 +4400,12 @@ function withTabSessionHeader(input, init) {
 
 window.fetch = async (...args) => {
     const [input, init] = withTabSessionHeader(args[0], args[1]);
-    const response = await nativeFetch(input, init);
+    const signal = activeSessionDelivery.signal;
+    signal.throwIfAborted();
+    const caller = init?.signal ?? (input instanceof Request ? input.signal : null);
+    const response = await nativeFetch(input, { ...init, signal: caller ? AbortSignal.any([caller, signal]) : signal });
     await handleActiveSessionResponse(response);
+    signal.throwIfAborted();
     return response;
 };
 
@@ -4405,7 +4429,9 @@ $(document).ajaxError((_event, jqXHR) => {
 });
 
 async function postActiveSession(endpoint) {
+    activeSessionDelivery.signal.throwIfAborted();
     return await nativeFetch(`/api/active-session/${endpoint}`, {
+        signal: activeSessionDelivery.signal,
         method: 'POST',
         headers: getRequestHeaders(),
     });
@@ -4422,6 +4448,7 @@ async function claimActiveSessionIfUnowned(status) {
     }
 
     const claimedStatus = await response.json();
+    if (isActiveSessionLocked) return false;
     setActiveSessionLocked(!claimedStatus.active);
     if (claimedStatus.active) {
         startActiveSessionHeartbeat();
@@ -4440,6 +4467,7 @@ async function readActiveSessionStatus() {
 
 /** Applies an authoritative active-session status without treating transport failures as ownership conflicts. */
 async function reconcileActiveSessionStatus(status) {
+    if (isActiveSessionLocked) return false;
     const action = getActiveSessionStatusAction(status);
 
     if (action === ACTIVE_SESSION_STATUS_ACTION.RETRY) {
@@ -4464,6 +4492,7 @@ async function reconcileActiveSessionStatus(status) {
 }
 
 async function recoverOrLockActiveSession() {
+    if (isActiveSessionLocked) return false;
     return await reconcileActiveSessionStatus(await readActiveSessionStatus());
 }
 
@@ -4515,6 +4544,7 @@ async function activateActiveSessionOnBoot() {
     }
 
     const status = await response.json();
+    if (isActiveSessionLocked) return false;
     setActiveSessionLocked(!status.active);
     if (status.active) {
         startActiveSessionHeartbeat();
@@ -4524,6 +4554,7 @@ async function activateActiveSessionOnBoot() {
 }
 
 async function forceTakeOverActiveSessionForWrite() {
+    if (isActiveSessionLocked) return false;
     try {
         const response = await postActiveSession('take-over');
         if (!response.ok) {
@@ -4533,6 +4564,7 @@ async function forceTakeOverActiveSessionForWrite() {
         }
 
         const status = await response.json();
+        if (isActiveSessionLocked) return false;
         setActiveSessionLocked(!status.active);
         if (status.active) {
             startActiveSessionHeartbeat();
@@ -4722,6 +4754,7 @@ async function firstLoadInit() {
     }
 
     await initActiveTabSession();
+    if (isActiveSessionLocked) return;
 
     showLoader();
     registerPromptManagerMigration();
@@ -5555,7 +5588,8 @@ export async function getCharacters() {
                 await selectCharacterById(newCharacterId, { switchMenu: false });
             } else {
                 await Popup.show.text(t`ERROR: The active character is no longer available.`, t`The page will be refreshed to prevent data loss. Press "OK" to continue.`);
-                return location.reload();
+                if (!isActiveSessionLocked) return location.reload();
+                return;
             }
         }
 
@@ -10445,7 +10479,7 @@ class StreamingProcessor {
 
     async onErrorStreaming(error = null) {
         const preserveDetachedGeneration = Boolean(this.generator?.generationId);
-        const parkedDetachedGeneration = error?.generationParked === true;
+        const parkedDetachedGeneration = error?.generationParked === true || this.abortController.signal.reason?.generationParked === true;
         this.detachedRecoveryPending = preserveDetachedGeneration;
         this.detachedRecoveryParked = parkedDetachedGeneration;
         if (preserveDetachedGeneration && !parkedDetachedGeneration && this.generator?.generationId) {
@@ -10492,9 +10526,9 @@ class StreamingProcessor {
     }
 
     onStopStreaming(reason = 'APPLICATION_ABORT') {
-        this.clearGenerationRecovery();
+        const preserve = this.generator?.generationId && reason !== 'USER_STOP';
         this.abortController.abort(Object.assign(new Error('Generation stopped.'), { name: 'AbortError', generationCancellationCode: reason }));
-        this.isFinished = true;
+        this.isFinished = !preserve;
     }
 
     /**
@@ -12230,6 +12264,7 @@ async function acknowledgeGenerationRecovery(generationId, { supersedeFailures =
 
 /** Reads the authenticated user's content-free unresolved generation index. */
 async function getServerGenerationRecoveries() {
+    if (isActiveSessionLocked) return null;
     const cancelling = new Set(listPendingGenerationCancellations());
     for (const id of cancelling) void cancelGenerationWithConfirmation(id, { getHeaders: getRequestHeaders });
     try {
@@ -12490,10 +12525,16 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
     });
     pausedGenerationRecoveries.set(generationId, notice);
     if (!notice) return;
-    const current = () => pausedGenerationRecoveries.get(generationId) === notice;
+    const current = () => !isActiveSessionLocked && pausedGenerationRecoveries.get(generationId) === notice;
+    let deferred = false;
     const retry = notice.find('.toast-message');
     retry.attr({ 'aria-live': 'polite', 'aria-atomic': 'true', tabindex: 0, role: 'button' }).on('click.generationRecovery', () => {
-        if (current()) void resumePendingGenerationForCurrentChat({ retry: true, generationId });
+        if (!current()) return;
+        if (deferred) {
+            void fetch(`/api/backends/chat-completions/generations/${generationId}/check`, {
+                method: 'POST', headers: getRequestHeaders(), signal: AbortSignal.timeout(35000),
+            }).then(refreshStatus).catch(() => toastr.warning(t`Could not refresh generation jobs. Try Refresh again.`));
+        } else void resumePendingGenerationForCurrentChat({ retry: true, generationId });
     }).on('keydown.generationRecovery', event => {
         if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
             event.preventDefault();
@@ -12517,7 +12558,7 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                 ? await Popup.show.confirm(t`Discard response?`, t`You will no longer be able to recover this reply.`)
                 : await Popup.show.confirm(t`Cancel generation?`, t`Stop this generation? Unfinished output may be lost. Saved chat messages will not be deleted.`);
             if (confirmed !== POPUP_RESULT.AFFIRMATIVE || !current() || isActiveSessionLocked) return;
-            if (!await cancelGenerationWithConfirmation(generationId, { getHeaders: getRequestHeaders })) {
+            if (!await cancelGenerationWithConfirmation(generationId, { getHeaders: getRequestHeaders, t, intent: completed ? 'discard' : 'user_stop' })) {
                 toastr.warning(t`Cancellation could not be confirmed. Refresh before retrying.`);
                 return;
             }
@@ -12547,7 +12588,12 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                 return;
             }
             let message;
+            deferred = job.state === 'deferred';
             switch (job.state) {
+                case 'deferred':
+                    message = job.google?.status === 'unverified' ? t`Google has not confirmed cancellation. Check My Generation Jobs.`
+                        : t`Recovery paused. Google may still be generating and billing.` + ' ' + t`Check for response`;
+                    break;
                 case 'queued':
                 case 'running':
                     message = t`Connection interrupted. Your response is still pending. Tap to reconnect.`;
@@ -12564,6 +12610,10 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                 default:
                     return;
             }
+            if (job.google?.status === 'expired') message = t`Google recovery expired.`;
+            if (job.google?.status === 'requires_action') message = t`Google requires additional input.`;
+            if (job.google?.mode === 'background') message += ' ' + t`Google: background`;
+            if (job.google?.mode === 'foreground') message += ' ' + t`Google: foreground`;
             if (retry.text() !== message) retry.text(message);
             completed = ['completed', 'failed'].includes(job.state);
             abandon.textContent = completed ? t`Discard response` : t`Cancel`;
@@ -12571,7 +12621,7 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
             if (job.state === 'cancel_requested' || job.state === 'failed') {
                 retry.off('.generationRecovery').removeAttr('tabindex').attr('role', 'status');
             }
-            if (!completed) setTimeout(refreshStatus, 3000);
+            if (!completed && !deferred) setTimeout(refreshStatus, 3000);
         } catch {
             // Delivery failure cannot establish whether the provider job stopped.
         }
@@ -12614,6 +12664,10 @@ async function resumePendingGenerationForCurrentChat({ retry = false, refreshed 
             return;
         }
         if (pending.state === 'cancelled') return;
+        if (pending.state === 'deferred') {
+            pauseGenerationRecovery(pending.generationId);
+            return;
+        }
 
         const anchorMessage = chat.at(-1);
         const targetMessage = pending.swipeTarget && chat[pending.swipeTarget.messageId];
@@ -12695,7 +12749,7 @@ export async function Generate(type, options = {}, dryRun = false) {
                 const attempt = options.composerSendAttempt;
                 restoreRejectedSendDraft(attempt.messageText, attempt.attachmentDraft, attempt.chatIdentity, attempt);
             }
-            if (error?.generationParked === true) {
+            if (error?.generationParked === true || options.signal.reason?.generationParked === true) {
                 deferTemporaryGenerationAttempt(temporaryGenerationAttempt, foregroundGenerationId);
                 return { generationParked: true };
             }
@@ -14428,7 +14482,7 @@ export async function renameCharacter(name = null, { silent = false, renameChats
         else toastr.error(t`Something went wrong. The page will be reloaded.`, t`Rename Character`);
 
         console.log('Renaming character error:', error);
-        location.reload();
+        if (!isActiveSessionLocked) location.reload();
         return false;
     }
 
@@ -14769,7 +14823,7 @@ export async function saveChat({ chatName, withMetadata, mesId, force = false, f
 
         if (!forceSaveConfirmed) {
             console.warn('Chat integrity check failed, and user did not confirm the overwrite. Reloading the page.');
-            window.location.reload();
+            if (!isActiveSessionLocked) window.location.reload();
             return CHAT_SAVE_RESULT.FAILED;
         }
 
@@ -15306,6 +15360,7 @@ async function doOnboarding(avatarId) {
 }
 
 function reloadLoop() {
+    if (isActiveSessionLocked) return;
     const MAX_RELOADS = 5;
     let reloads = Number(sessionStorage.getItem('reloads') || 0);
     if (reloads < MAX_RELOADS) {
@@ -21643,8 +21698,8 @@ export async function swipe(event, direction, { source, repeated, message = chat
             await endSwipe();
             return;
         }
-        if (isStreamingEnabled() && streamingProcessor) {
-            streamingProcessor.onStopStreaming('USER_STOP');
+        if (isStreamingEnabled() && streamingProcessor && !streamingProcessor.isFinished) {
+            streamingProcessor.onStopStreaming('APPLICATION_ABORT');
         }
 
         if (source !== SWIPE_SOURCE.DELETE && source !== SWIPE_SOURCE.BACK) {
@@ -22460,7 +22515,7 @@ function addDebugFunctions() {
     registerDebugFunction('forceOnboarding', 'Force onboarding', 'Forces the onboarding process to restart.', async () => {
         firstRun = true;
         await saveSettings();
-        location.reload();
+        if (!isActiveSessionLocked) location.reload();
     });
 
     registerDebugFunction('backfillTokenCounts', 'Backfill token counters',

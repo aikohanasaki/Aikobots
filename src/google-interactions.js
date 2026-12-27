@@ -83,6 +83,11 @@ export function fromGoogleInteraction(interaction) {
     };
 }
 
+/** Recognize Google's explicit stream equivalent of HTTP 503. */
+export function isGoogleUnavailable(failure) {
+    return failure?.code === 'service_unavailable' || Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE';
+}
+
 /** Translate Interactions SSE events to the existing Google SSE contract. */
 export function streamGoogleInteraction(fetchResponse, onComplete, retryOptions) {
     const output = async function* () {
@@ -112,7 +117,7 @@ export function streamGoogleInteraction(fetchResponse, onComplete, retryOptions)
                     const failure = event.error ?? event.interaction?.error;
                     const error = new Error('Google Interactions stream failed.');
                     error.generatedOutput = generatedOutput;
-                    if (failure?.code === 'service_unavailable' || Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE') error.upstreamStatus = 503;
+                    if (isGoogleUnavailable(failure)) error.upstreamStatus = 503;
                     throw error;
                 }
                 if (event.event_type === 'step.start') {

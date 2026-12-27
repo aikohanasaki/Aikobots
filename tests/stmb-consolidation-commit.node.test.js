@@ -271,8 +271,11 @@ test('protected targets never create payload recovery records', async t => {
 test('only listing consolidation recovery bypasses the active-session mutation gate', () => {
     const source = fs.readFileSync(new URL('../src/middleware/activeSessionLock.js', import.meta.url), 'utf8');
     const start = source.indexOf('const READ_ONLY_POST_ROUTES');
-    const end = source.indexOf('function isForcePushChatSaveRoute', start);
+    const end = source.indexOf('export const activeSessionRouter', start);
     const isReadOnly = vm.runInNewContext(source.slice(start, end) + '; isReadOnlyRoute');
+    for (const path of ['/api/backends/chat-completions/generations/job/cancel', '/api/chats/save', '/api/chats/group/save']) {
+        assert.equal(isReadOnly({ method: 'POST', path, body: { force: true, force_push: true, save_mode: 'loaded_range' } }), false);
+    }
     for (const action of ['list', 'review', 'accept', 'resume', 'complete', 'dismiss', '', null]) {
         assert.equal(isReadOnly({ method: 'POST', path: '/api/stmb/consolidation-recovery', body: { action } }), action === 'list');
     }

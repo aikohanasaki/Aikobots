@@ -16,8 +16,8 @@ export function parseRetryAfterHeader(value) {
 }
 
 /** Creates one cancellable 503 retry budget shared by a generation's Google API calls. */
-export function createGoogleGenerationFetch(limit, signal, onRetry, { fetchImpl = fetch, wait = delay } = {}) {
-    let attempt = 0;
+export function createGoogleGenerationFetch(limit, signal, onRetry, { fetchImpl = fetch, wait = delay, initialAttempt = 0 } = {}) {
+    let attempt = initialAttempt;
     const retry = async (retryAfter) => {
         signal.throwIfAborted();
         if (attempt >= limit) return false;

@@ -107,3 +107,15 @@ test('cancellation requires confirmation, targets one job, and refreshes authori
     assert.match(state.text(), /outdated/);
     assert.equal(state.buttons('Refresh')[0].disabled, false);
 });
+
+test('deferred Google work is visible without occupying a slot or automatically checking Google', async () => {
+    const state = setup([{ id: 'deferred-job', state: 'deferred', createdAt: 0, updatedAt: 0,
+        google: { mode: 'background', status: 'deferred', expires: 160000 } }]);
+    await state.open();
+    assert.match(state.text(), /Concurrent slots occupied: 0/);
+    assert.match(state.text(), /Google: background/);
+    assert.match(state.text(), /Recovery time left: 0 h 1 min 0 s/);
+    assert.equal(state.buttons('Check for response').length, 1);
+    assert.equal(state.buttons('Cancel').length, 1);
+    assert.deepEqual(state.calls, ['load']);
+});

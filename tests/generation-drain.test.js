@@ -9,13 +9,18 @@ it('drains owned generation work and rejects new work after shutdown starts', as
     const startLateGeneration = jest.fn(() => Promise.resolve());
 
     expect(startTrackedGenerationTask(startActiveGeneration)).toBeInstanceOf(Promise);
+    jest.useFakeTimers();
     const drain = drainGenerationTasks();
     expect(startTrackedGenerationTask(startLateGeneration)).toBeNull();
 
     let drained = false;
     void drain.then(() => { drained = true; });
-    await Promise.resolve();
-    expect(drained).toBe(false);
+    try {
+        await jest.advanceTimersByTimeAsync(26000);
+        expect(drained).toBe(false);
+    } finally {
+        jest.useRealTimers();
+    }
 
     finishGeneration();
     await drain;

@@ -11,7 +11,6 @@ const READ_ONLY_POST_ROUTES = [
     /^\/api\/backgrounds\/all$/,
     /^\/api\/backups\/chat\/(?:list|download)$/,
     /^\/api\/backends\/chat-completions\/(?:status|bias)$/,
-    /^\/api\/backends\/chat-completions\/generations\/[^/]+\/cancel$/,
     /^\/api\/characters\/(?:all|get|chats|export|repush-blacklist\/list|distribution-policy)$/,
     /^\/api\/chats\/(?:get|group\/get|search|find-messages|read-selected-messages|orphaned|recent|export)$/,
     /^\/api\/extra\/classify(?:\/labels)?$/,
@@ -43,14 +42,6 @@ function isReadOnlyRoute(request) {
     if (request.path === '/api/stmb/consolidation-recovery' && request.body?.action === 'list') return true;
 
     return READ_ONLY_POST_ROUTES.some(pattern => pattern.test(request.path));
-}
-
-function isForcePushChatSaveRoute(request) {
-    return request.method === 'POST'
-        && /^\/api\/chats\/(?:save|group\/save)$/.test(request.path)
-        && request.body?.force === true
-        && request.body?.force_push === true
-        && request.body?.save_mode === 'loaded_range';
 }
 
 export const activeSessionRouter = express.Router();
@@ -144,7 +135,7 @@ activeSessionRouter.post('/release', async (request, response) => {
 });
 
 export async function activeSessionLockMiddleware(request, response, next) {
-    if (isReadOnlyRoute(request) || isForcePushChatSaveRoute(request)) {
+    if (isReadOnlyRoute(request)) {
         return next();
     }
 

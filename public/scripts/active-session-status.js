@@ -1,3 +1,6 @@
+/** One document stays suspended until a fresh page loads. */
+export const activeSessionDelivery = new AbortController();
+
 export const ACTIVE_SESSION_STATUS_ACTION = Object.freeze({
     ACTIVE: 'active',
     CLAIM: 'claim',

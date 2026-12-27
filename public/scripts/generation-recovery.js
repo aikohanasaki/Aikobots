@@ -82,7 +82,7 @@ export function normalizePendingGeneration(value, now = Date.now()) {
             ? Number(value.forceChid)
             : null,
         swipeTarget,
-        ...(['queued', 'running', 'completed', 'failed', 'cancelled'].includes(value.state) ? { state: value.state } : {}),
+        ...(['queued', 'running', 'deferred', 'cancel_requested', 'completed', 'failed', 'cancelled'].includes(value.state) ? { state: value.state } : {}),
     };
 }
 
@@ -225,7 +225,10 @@ export function listPendingGenerationCancellations(storage = getDefaultStorage()
         const records = JSON.parse(storage?.getItem(CANCELLATION_KEY) || '[]');
         for (const record of Array.isArray(records) ? records : []) {
             if (UUID_PATTERN.test(record?.id) && Number.isFinite(record?.createdAt)) {
+                const previous = cancellationIntents.get(record.id);
+                if (previous?.intent === 'user_stop' && record.intent !== 'user_stop') continue;
                 cancellationIntents.set(record.id, {
+                    intent: ['user_stop', 'discard'].includes(record.intent) ? record.intent : 'automatic_abort',
                     createdAt: record.createdAt,
                     confirmed: cancellationIntents.get(record.id)?.confirmed === true || record.confirmed === true,
                 });
@@ -250,24 +253,43 @@ function persistCancellationIntents(storage) {
 }
 
 /** Retains cancellation and recovery until the server confirms a durable cancellation or terminal state. */
-export function cancelGenerationWithConfirmation(generationId, { getHeaders, fetchImpl = fetch, storage = getDefaultStorage(), reason, t, notify } = {}) {
+export function cancelGenerationWithConfirmation(generationId, { getHeaders, fetchImpl = fetch, storage = getDefaultStorage(), reason, t, notify, intent } = {}) {
     if (!UUID_PATTERN.test(generationId)) return Promise.resolve(false);
     pendingGenerationAdmissions.delete(generationId);
     if (reason !== undefined) reportGenerationCancellation(generationId, reason, { t, notify });
     listPendingGenerationCancellations(storage);
-    if (cancellationIntents.get(generationId)?.confirmed) return Promise.resolve(true);
-    cancellationIntents.set(generationId, { createdAt: Date.now(), confirmed: false });
+    const previous = cancellationIntents.get(generationId);
+    intent ??= reason?.generationCancellationCode === 'USER_STOP' ? 'user_stop' : previous?.intent ?? 'automatic_abort';
+    if (previous?.intent === 'user_stop' && intent === 'automatic_abort') intent = 'user_stop';
+    if (previous?.confirmed && previous.intent === intent) return Promise.resolve(true);
+    const requestKey = generationId + '/' + intent;
+    if (cancellationRequests.has(requestKey)) return cancellationRequests.get(requestKey);
+    cancellationIntents.set(generationId, { createdAt: Date.now(), confirmed: false, intent });
     persistCancellationIntents(storage);
-    if (cancellationRequests.has(generationId)) return cancellationRequests.get(generationId);
     const request = (async () => {
         try {
             const response = await fetchImpl(`/api/backends/chat-completions/generations/${generationId}/cancel`, {
-                method: 'POST', headers: getHeaders(), signal: AbortSignal.timeout(10_000),
+                method: 'POST', headers: getHeaders(), body: JSON.stringify({ intent }), signal: AbortSignal.timeout(10_000),
             });
             if (!response.ok) return false;
             const result = await response.json();
-            if (result?.id !== generationId || !['cancelled', 'cancel_requested', 'completed', 'failed'].includes(result.state)) return false;
-            cancellationIntents.set(generationId, { createdAt: Date.now(), confirmed: true });
+            if (result?.id !== generationId || cancellationIntents.get(generationId)?.intent !== intent) return false;
+            if (result.ignored) {
+                cancellationIntents.delete(generationId);
+                persistCancellationIntents(storage);
+                return false;
+            }
+            if (result?.google?.managed && (['cancel_requested', 'deferred'].includes(result.state) || result.google.status === 'unverified')) {
+                if (t) (notify ?? toastr.warning)(t`Google has not confirmed cancellation. Check My Generation Jobs.`);
+                return false;
+            }
+            if (!['cancelled', 'cancel_requested', 'completed', 'failed'].includes(result.state)) return false;
+            if (result.google?.managed && result.state === 'cancelled' && t) {
+                if (result.google.status === 'cancelled') (notify ?? toastr.info)(t`Google confirmed cancellation.`);
+                else if (result.google.status === 'ended') (notify ?? toastr.info)(t`Google had already finished.`);
+                else (notify ?? toastr.warning)(t`Google has not confirmed cancellation. Check My Generation Jobs.`);
+            }
+            cancellationIntents.set(generationId, { createdAt: Date.now(), confirmed: true, intent });
             persistCancellationIntents(storage);
             clearPendingGeneration(generationId, storage);
             return true;
@@ -275,8 +297,8 @@ export function cancelGenerationWithConfirmation(generationId, { getHeaders, fet
             return false;
         }
     })();
-    cancellationRequests.set(generationId, request);
-    void request.finally(() => cancellationRequests.delete(generationId));
+    cancellationRequests.set(requestKey, request);
+    void request.finally(() => cancellationRequests.delete(requestKey));
     return request;
 }
 
@@ -292,8 +314,8 @@ export function reportGenerationCancellation(generationId, reason, { t, notify =
         case 'START_HTTP_408':
         case 'START_HTTP_5XX':
         case 'START_NOT_ADMITTED': message = t`Aikobots did not confirm acceptance of the generation snapshot. The job may still be running. Reload this chat to recover.`; break;
-        case 'START_REVISION_MISMATCH': message = t`The generation-start confirmation referenced a different chat revision. Cancellation requested.`; break;
-        case 'START_ID_MISMATCH': message = t`The generation-start confirmation referenced a different generation. Cancellation requested.`; break;
+        case 'START_REVISION_MISMATCH':
+        case 'START_ID_MISMATCH': message = t`Aikobots did not confirm acceptance of the generation snapshot. The job may still be running. Reload this chat to recover.`; break;
         case 'RECOVERY_ANCHOR_CHANGED': message = t`The saved recovery anchor no longer matches the last chat message. Cancellation requested.`; break;
         case 'RECOVERY_SWIPE_CHANGED': message = t`The saved recovery swipe target no longer matches its anchor message. Cancellation requested.`; break;
         case 'SESSION_LOCKED': message = t`This tab became read-only during generation. Cancellation requested.`; break;
@@ -302,7 +324,7 @@ export function reportGenerationCancellation(generationId, reason, { t, notify =
             code = 'APPLICATION_ABORT';
             message = t`The application aborted generation without a specific cancellation reason. Cancellation requested.`;
     }
-    const recoveryPending = ['START_TIMEOUT', 'START_CONNECTION', 'START_HTTP_408', 'START_HTTP_5XX', 'START_INVALID_REPLY', 'START_NOT_ADMITTED'].includes(code);
+    const recoveryPending = ['START_TIMEOUT', 'START_CONNECTION', 'START_HTTP_408', 'START_HTTP_5XX', 'START_INVALID_REPLY', 'START_NOT_ADMITTED', 'START_ID_MISMATCH', 'START_REVISION_MISMATCH'].includes(code);
     const referenceId = recoveryPending && UUID_PATTERN.test(generationId) ? generationId : '';
     const error = Object.assign(new Error(`[${code}] ${message}`), {
         generationCancellationCode: code,

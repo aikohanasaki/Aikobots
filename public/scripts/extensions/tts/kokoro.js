@@ -3,6 +3,8 @@ import { debounce_timeout } from '../../constants.js';
 import { debounceAsync, splitRecursive } from '../../utils.js';
 import { getPreviewString, saveTtsProviderSettings } from './index.js';
 
+import { activeSessionDelivery } from '../../active-session-status.js';
+
 export class KokoroTtsProvider {
     constructor() {
         this.settings = {
@@ -82,6 +84,7 @@ export class KokoroTtsProvider {
     initializeWorker() {
         return new Promise((resolve, reject) => {
             try {
+                activeSessionDelivery.signal.throwIfAborted();
                 // Terminate the existing worker if it exists
                 if (this.worker) {
                     this.worker.terminate();
@@ -92,6 +95,10 @@ export class KokoroTtsProvider {
                 this.worker = new Worker('/scripts/extensions/tts/kokoro-worker.js', { type: 'module' });
 
                 // Set up message handling
+                activeSessionDelivery.signal.addEventListener('abort', () => {
+                    this.dispose();
+                    reject(activeSessionDelivery.signal.reason);
+                }, { once: true });
                 this.worker.onmessage = this.handleWorkerMessage.bind(this);
 
                 // Initialize the worker with the current settings

@@ -1,9 +1,10 @@
-let draining = false;
+/** Shutdown detaches provider transports without recording a user Stop. */
+export const generationShutdown = { draining: false };
 const activeTasks = new Set();
 
 /** Starts and tracks generation work unless this process is already draining. */
 export function startTrackedGenerationTask(startTask) {
-    if (draining) {
+    if (generationShutdown.draining) {
         return null;
     }
 
@@ -18,6 +19,6 @@ export function startTrackedGenerationTask(startTask) {
 
 /** Stops new generation work and waits for every task already owned by this process. */
 export async function drainGenerationTasks() {
-    draining = true;
+    generationShutdown.draining = true;
     await Promise.allSettled([...activeTasks]);
 }

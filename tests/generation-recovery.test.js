@@ -182,6 +182,21 @@ describe('pending generation recovery', () => {
         })).toBe(true);
     });
 
+    it.each(['foreground', 'legacy'])('acknowledges ordinary %s cancellation without Google warnings', async mode => {
+        const id = mode === 'legacy' ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab' : 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac';
+        const notices = [];
+        const result = await cancelGenerationWithConfirmation(id, {
+            storage: createStorage(), getHeaders: () => ({}), intent: 'user_stop',
+            t: strings => strings.join(''), notify: text => notices.push(text),
+            fetchImpl: async (_, options) => {
+                expect(JSON.parse(options.body)).toEqual({ intent: 'user_stop' });
+                return Response.json({ id, state: 'cancel_requested', google: { mode, managed: false } });
+            },
+        });
+        expect(result).toBe(true);
+        expect(notices).toEqual([]);
+    });
+
     it('restores content-free cancellation intent even without a pending generation record', async () => {
         const storage = createStorage();
         const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';

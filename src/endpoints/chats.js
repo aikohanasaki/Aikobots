@@ -1282,10 +1282,6 @@ function requireChatMutationRequest(requestBody, header) {
 }
 
 async function assertChatSaveMutationAllowed(request) {
-    if (isForcePushAuthorityRequest(request.body)) {
-        return;
-    }
-
     await request.activeSessionOperation?.assertAllowed();
 }
 

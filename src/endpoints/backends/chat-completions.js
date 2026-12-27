@@ -72,6 +72,9 @@ import {
 } from '../../active-session-store.js';
 import {
     createGenerationJob,
+    markGoogleMode,
+    claimGoogleJob,
+    pendingGoogleJobs,
     claimScheduledGenerationJob,
     finalizeStaleGenerationJob,
     finishGenerationJob,
@@ -86,7 +89,9 @@ import {
     touchGenerationJob,
 } from '../../generation-job-store.js';
 import { GenerationJobResponse } from '../../generation-job-response.js';
-import { startTrackedGenerationTask } from '../../generation-drain.js';
+import { runGoogleJob } from '../../google-background.js';
+import { getAllUserHandles, getUserDirectories } from '../../users.js';
+import { generationShutdown, startTrackedGenerationTask } from '../../generation-drain.js';
 
 import { readRequestSecret, readSecret, SECRET_KEYS } from '../secrets.js';
 import {
@@ -930,7 +935,7 @@ function getLocalProviderErrorStatus(error) {
         return 504;
     }
 
-    if (networkCodes.has(code)) {
+    if (typeof error?.code === 'string' && networkCodes.has(code)) {
         return 502;
     }
 
@@ -1569,9 +1574,24 @@ async function sendMakerSuiteRequest(request, onRetry) {
                     endpoint: interactionsUrl,
                     credential: JSON.stringify(options.headers.raw()),
                 }) : null;
+            const sink = request.googleSink;
+            const background = conversation && sink && !useVertexAi && !request.body.reverse_proxy
+                && options.headers.get('x-goog-api-key') === apiKey && !options.headers.has('authorization');
+            if (background) {
+                delete finalBody.continuation_token;
+                if (serviceTier) finalBody.service_tier = serviceTier;
+                const outcome = await runGoogleJob({
+                    id: sink.id, handle: sink.userHandle, key: apiKey, version: apiVersion,
+                    secretId: request.body.secret_id?.trim?.() || null,
+                    body: finalBody, headers: options.headers, conversation, retryLimit,
+                    metadata: request.googleMetadata,
+                    cacheUsage: tokens => updatePromptInspectionSnapshotCacheUsage(request.googleMetadata.promptSnapshotKey, { cachedInputTokens: tokens }),
+                });
+                if (outcome !== 'legacy') return { kind: 'managed' };
+            }
             options.body = JSON.stringify(finalBody);
-            let result = await fetchGoogle(interactionsUrl, options);
-            if (!result.ok && finalBody.previous_interaction_id && [400, 404, 410].includes(result.status)) {
+            let result = background ? null : await fetchGoogle(interactionsUrl, options);
+            if (result && !result.ok && finalBody.previous_interaction_id && [400, 404, 410].includes(result.status)) {
                 const error = await result.clone().json().catch(() => null);
                 if (/(?:previous_interaction_id|interaction)[^.]{0,100}(?:expired|not found|does not exist)/i.test(String(error?.error?.message || ''))) {
                     conversation.reset();
@@ -1579,14 +1599,16 @@ async function sendMakerSuiteRequest(request, onRetry) {
                     result = await fetchGoogle(interactionsUrl, options);
                 }
             }
-            if (!useVertexAi && result.status === 503) {
+            if (!useVertexAi && result?.status === 503) {
                 // With retries disabled the fetch helper returns the original HTTP failure.
                 result.body?.destroy();
                 return createProviderJsonResult({
                     error: { code: 'GOOGLE_503_EXHAUSTED', upstream_status: 503, message: 'Google AI Studio is temporarily unavailable. Please try again manually.' },
                 }, { status: 503, ok: false });
             }
-            if (!result.ok) {
+            if (!result) {
+                // Background dispatch already established that Interactions is unsupported.
+            } else if (!result.ok) {
                 // Only a definitive unsupported endpoint/model/feature response can retry.
                 const error = await result.clone().json().catch(() => null);
                 const unsupported = [400, 404, 501].includes(result.status) && /(?:interactions?[^.]{0,80}(?:not supported|unsupported|not found)|(?:method|endpoint)[^.]{0,80}(?:not supported|not found)|(?:model|feature)[^.]{0,80}(?:not supported|unsupported))/i.test(String(error?.error?.message || ''));
@@ -1615,6 +1637,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
             finalBody.cacheControl = { mode: 'OFF' };
             options.body = JSON.stringify(finalBody);
         }
+        if (request.googleSink) markGoogleMode(request.googleSink.id, request.googleSink.userHandle, 'legacy');
         const generateResponse = await fetchGoogle(url, options);
 
         if (stream) {
@@ -1658,6 +1681,19 @@ async function sendMakerSuiteRequest(request, onRetry) {
             return createProviderJsonResult({
                 error: { code: error.code, message: error.message, upstream_status: error.upstreamStatus, retryable: false },
             }, { status: error.upstreamStatus, ok: false });
+        }
+        if (request.googleSink) {
+            const { id, userHandle } = request.googleSink;
+            if (getGenerationJob(id, userHandle)?.google?.managed) {
+                return createProviderJsonResult({ error: { message: 'Generation failed.' } }, { status: 502, ok: false });
+            }
+            const status = getLocalProviderErrorStatus(error);
+            const safe = {
+                name: status === 504 ? 'AbortError' : 'ProviderRequestError',
+                code: status === 502 ? error.code : undefined,
+            };
+            logChatCompletionFailure(request, 'Google generation failed', { stage: 'provider_request' }, safe);
+            return createLocalProviderErrorResult(safe, request, { fallbackMessage: 'Error communicating with Google AI Studio API.' });
         }
         console.error(`Error communicating with ${apiName} API:`, error);
         return createLocalProviderErrorResult(error, request, { fallbackMessage: `Error communicating with ${apiName} API.` });
@@ -4151,6 +4187,13 @@ export async function handleChatCompletionsGenerate(request, response) {
                 break;
             case CHAT_COMPLETION_SOURCES.MAKERSUITE:
             case CHAT_COMPLETION_SOURCES.VERTEXAI:
+                if (response instanceof GenerationJobResponse && request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.MAKERSUITE) {
+                    request.googleSink = response;
+                    markGoogleMode(response.id, response.userHandle, 'foreground');
+                    request.googleMetadata = buildXSillyTavernPayload(request, assembledTimedWorldInfo, assembledWorldInfoOverflowed,
+                        null, dispatchedPromptSnapshotKey || promptInspectionInfo?.key || null, assembledMessagesCount,
+                        assembledFirstIncludedMessageId, assembledPromptSnapshot?.itemization?.finalPromptTokens ?? null);
+                }
                 providerResult = await sendMakerSuiteRequest(request, (attempt, limit) => {
                     request.googleRetryCount = attempt;
                     if (request.body.stream) {
@@ -4184,6 +4227,10 @@ export async function handleChatCompletionsGenerate(request, response) {
                 break;
         }
 
+        if (providerResult?.kind === 'managed') {
+            cleanup();
+            return;
+        }
         if (providerResult) {
             const result = await sendProviderDispatchResult(providerResult, request, response, {
                 timedWorldInfo: assembledTimedWorldInfo,
@@ -4858,7 +4905,7 @@ export function getGenerationJobLimits(request, readConfig = getConfigValue) {
 
 /** Returns whether a nonterminal generation has stopped receiving owner heartbeats. */
 function isGenerationOwnerStale(job, now = Date.now()) {
-    return !['completed', 'cancelled', 'failed'].includes(job?.state)
+    return !['completed', 'cancelled', 'failed', 'deferred'].includes(job?.state)
         && now - Number(job?.updatedAt || 0) >= STALE_GENERATION_OWNER_MS;
 }
 
@@ -5104,8 +5151,51 @@ router.get('/generations/active', function (request, response) {
 /** Terminal jobs can replay their final events even without assembly headers. */
 function isGenerationStreamReady(job) {
     return Object.keys(job.responseHeaders || {}).length > 0
-        || ['completed', 'cancelled', 'failed'].includes(job.state);
+        || ['completed', 'cancelled', 'failed', 'deferred'].includes(job.state);
 }
+
+/** Reattach to the original account's exact interaction using only its stored key reference. */
+async function recoverGoogleJob(id, handle, manual = false) {
+    const job = claimGoogleJob(id, handle, Date.now() - STALE_GENERATION_OWNER_MS, manual);
+    if (!job) return;
+    let key;
+    try {
+        key = readSecret(getUserDirectories(handle), SECRET_KEYS.MAKERSUITE, job.secretId);
+    } catch { /* Keep the job available if the secret store is temporarily unavailable. */ }
+    await runGoogleJob({ id, handle, existing: job, key, manual });
+}
+
+/** Sweep only abandoned leases. SQLite serializes ownership across PM2 workers. */
+export function startGoogleRecovery() {
+    const sweep = async () => {
+        if (generationShutdown.draining) return;
+        const pending = pendingGoogleJobs(Date.now() - STALE_GENERATION_OWNER_MS);
+        if (!pending.length) return;
+        const users = new Map((await getAllUserHandles()).map(handle => [createHash('sha256').update(handle).digest('hex'), handle]));
+        for (const { id, userKey } of pending) {
+            const handle = users.get(userKey);
+            if (handle) startTrackedGenerationTask(() => recoverGoogleJob(id, handle))?.catch(() => {});
+        }
+    };
+    setInterval(() => sweep().catch(() => {}), STREAM_HEARTBEAT_INTERVAL_MS).unref();
+}
+
+router.post('/generations/:id/check', async (request, response) => {
+    try {
+        await assertActiveSessionOperation(request);
+        const handle = getGenerationUserHandle(request);
+        const id = request.params.id;
+        const job = getGenerationJob(id, handle);
+        if (!job) return response.sendStatus(404);
+        if (job.state !== 'deferred') return response.sendStatus(409);
+        const task = startTrackedGenerationTask(() => recoverGoogleJob(id, handle, true));
+        if (!task) return response.sendStatus(503);
+        await task;
+        return response.send({ state: getGenerationJob(id, handle)?.state });
+    } catch {
+        return response.sendStatus(503);
+    }
+});
 
 router.get('/generations/:id', function (request, response) {
     const job = getGenerationJob(request.params.id, getGenerationUserHandle(request));
@@ -5114,7 +5204,7 @@ router.get('/generations/:id', function (request, response) {
     }
     response.setHeader('Cache-Control', 'no-store');
     return response.send({
-        id: job.id, state: job.state, request_id: job.requestId, resolved_at: job.resolvedAt,
+        id: job.id, state: job.state, google: job.google, request_id: job.requestId, resolved_at: job.resolvedAt,
         streamReady: isGenerationStreamReady(job), ownerStale: isGenerationOwnerStale(job),
         recovery: job.recovery && !job.resolvedAt ? { ...job.recovery, createdAt: job.createdAt } : null,
     });
@@ -5125,6 +5215,7 @@ router.get('/generations/:id/result', function (request, response) {
     if (!job) {
         return response.sendStatus(404);
     }
+    if (job.state === 'deferred') return response.status(409).send({ state: job.state, google: job.google });
     if (!['completed', 'cancelled', 'failed'].includes(job.state)) {
         return response.status(202).send({ id: job.id, state: job.state, googleRetry: job.googleRetry });
     }
@@ -5202,6 +5293,9 @@ router.get('/generations/:id/stream', async function (request, response) {
             response.flush?.();
             lastHeartbeatAt = Date.now();
         }
+        if (page.job.state === 'deferred' && sequence >= page.job.lastEventSequence) {
+            return response.end('data: {"x_sillytavern":{"googleStatus":"deferred"}}\n\n');
+        }
         if (['completed', 'cancelled', 'failed'].includes(page.job.state)
             && sequence >= page.job.lastEventSequence) {
             return response.end();
@@ -5248,11 +5342,27 @@ router.post('/generations/:id/cancel', async function (request, response) {
     }
     try {
         await assertActiveSessionOperation(request);
-        const job = requestGenerationCancellation(request.params.id, getGenerationUserHandle(request));
+        const handle = getGenerationUserHandle(request);
+        const pending = getGenerationJob(request.params.id, handle)?.cancelRequestedAt;
+        const intent = request.body?.intent ?? 'automatic_abort';
+        if (!['user_stop', 'automatic_abort', 'discard'].includes(intent)) return response.sendStatus(400);
+        const job = requestGenerationCancellation(request.params.id, handle, intent);
+        if (job?.ignored) return response.send({ id: job.id, state: job.state, google: job.google, ignored: true });
         if (!job) {
             return response.sendStatus(404);
         }
-        return response.send({ id: job.id, state: job.state });
+        if (job.state === 'deferred' && !pending) {
+            startTrackedGenerationTask(() => recoverGoogleJob(job.id, handle, true))?.catch(() => {});
+        }
+        // Give a fast provider acknowledgement time to arrive without holding the HTTP request indefinitely.
+        let latest = job;
+        if (job.google?.managed && !pending) {
+            for (let i = 0; i < 12 && ['cancel_requested', 'deferred'].includes(latest.state); i++) {
+                await delayDetachedGeneration(250);
+                latest = getGenerationJob(job.id, handle) ?? latest;
+            }
+        }
+        return response.send({ id: latest.id, state: latest.state, google: latest.google });
     } catch (error) {
         if (isActiveSessionError(error)) {
             return sendActiveSessionRequired(response);
