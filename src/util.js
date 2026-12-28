@@ -132,12 +132,23 @@ export function getBasicAuthHeader(auth) {
     return `Basic ${encoded}`;
 }
 
+/** @type {Promise<{agent: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isLatest: boolean}> | null} */
+let cachedVersionPromise = null;
+
 /**
  * Returns the version of the running instance. Get the version from the package.json file and the git revision.
  * Also returns the agent string for the Horde API.
  * @returns {Promise<{agent: string, pkgVersion: string, gitRevision: string | null, gitBranch: string | null, commitDate: string | null, isLatest: boolean}>} Version info object
  */
-export async function getVersion() {
+export function getVersion() {
+    cachedVersionPromise ??= computeVersion().catch((error) => {
+        cachedVersionPromise = null;
+        throw error;
+    });
+    return cachedVersionPromise;
+}
+
+async function computeVersion() {
     let pkgVersion = 'UNKNOWN';
     let gitRevision = null;
     let gitBranch = null;
