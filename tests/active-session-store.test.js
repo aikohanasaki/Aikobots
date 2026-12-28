@@ -1,24 +1,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promises as fsPromises } from 'node:fs';
 
-import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 
-import { ACTIVE_SESSION_ERROR, activeSessionStore } from '../src/active-session-store.js';
+import { ACTIVE_SESSION_ERROR, activeSessionStore, closeActiveSessionStore } from '../src/active-session-store.js';
 
 const FIRST_TAB_SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const SECOND_TAB_SESSION_ID = '22222222-2222-4222-8222-222222222222';
 const USER_HANDLE = 'test-user';
 
-async function readLeaseStore(root) {
-    const storePath = path.join(root, '_active-session-leases', 'leases.json');
-    return JSON.parse(await fsPromises.readFile(storePath, 'utf8'));
-}
-
-async function writeLeaseStore(root, store) {
-    const storePath = path.join(root, '_active-session-leases', 'leases.json');
-    await fsPromises.writeFile(storePath, JSON.stringify(store, null, 2), 'utf8');
+function withLeaseDb(root, fn) {
+    const dbPath = path.join(root, '_active-session-leases', 'leases.sqlite');
+    const db = new Database(dbPath);
+    try {
+        return fn(db);
+    } finally {
+        db.close();
+    }
 }
 
 describe('active session takeover', () => {
@@ -32,10 +32,93 @@ describe('active session takeover', () => {
     });
 
     afterEach(() => {
+        closeActiveSessionStore();
         globalThis.DATA_ROOT = previousDataRoot;
         if (tempRoot) {
             fs.rmSync(tempRoot, { recursive: true, force: true });
             tempRoot = null;
+        }
+    });
+
+    it('imports unexpired leases from the old JSON store once', async () => {
+        const storeDirectory = path.join(tempRoot, '_active-session-leases');
+        const legacyPath = path.join(storeDirectory, 'leases.json');
+        const lease = (userHandle, expiresAt) => ({
+            userHandle, tabSessionId: FIRST_TAB_SESSION_ID, claimedAt: 1, lastTakeoverAt: 1, lastSeenAt: 1, expiresAt, metadata: {},
+        });
+        fs.mkdirSync(storeDirectory, { recursive: true });
+        fs.writeFileSync(legacyPath, JSON.stringify({
+            leases: { a: lease(USER_HANDLE, Date.now() + 60_000), b: lease('expired-user', Date.now() - 1) },
+            operations: {},
+        }));
+
+        await expect(activeSessionStore.assertActive(USER_HANDLE, FIRST_TAB_SESSION_ID)).resolves.toBe(true);
+        await expect(activeSessionStore.assertActive('expired-user', FIRST_TAB_SESSION_ID)).rejects.toMatchObject({ status: 423 });
+
+        await activeSessionStore.release(USER_HANDLE, FIRST_TAB_SESSION_ID);
+        closeActiveSessionStore();
+        await expect(activeSessionStore.assertActive(USER_HANDLE, FIRST_TAB_SESSION_ID)).rejects.toMatchObject({ status: 423 });
+    });
+
+    it('imports legacy flat-map leases.json files', async () => {
+        const storeDirectory = path.join(tempRoot, '_active-session-leases');
+        const legacyPath = path.join(storeDirectory, 'leases.json');
+        fs.mkdirSync(storeDirectory, { recursive: true });
+        fs.writeFileSync(legacyPath, JSON.stringify({
+            legacyKey: {
+                userHandle: USER_HANDLE,
+                browserSessionId: FIRST_TAB_SESSION_ID,
+                claimedAt: 1,
+                lastTakeoverAt: 1,
+                lastSeenAt: 1,
+                expiresAt: Date.now() + 60_000,
+                metadata: {},
+            },
+        }));
+
+        await expect(activeSessionStore.assertActive(USER_HANDLE, FIRST_TAB_SESSION_ID)).resolves.toBe(true);
+    });
+
+    it('aborts legacy migration on unexpected read errors and retries once readable', async () => {
+        const storeDirectory = path.join(tempRoot, '_active-session-leases');
+        const legacyPath = path.join(storeDirectory, 'leases.json');
+        fs.mkdirSync(legacyPath, { recursive: true });
+
+        await expect(activeSessionStore.assertActive(USER_HANDLE, FIRST_TAB_SESSION_ID)).rejects.toThrow();
+
+        fs.rmSync(legacyPath, { recursive: true, force: true });
+        fs.writeFileSync(legacyPath, JSON.stringify({
+            leases: {
+                a: {
+                    userHandle: USER_HANDLE,
+                    tabSessionId: FIRST_TAB_SESSION_ID,
+                    claimedAt: 1,
+                    lastTakeoverAt: 1,
+                    lastSeenAt: 1,
+                    expiresAt: Date.now() + 60_000,
+                    metadata: {},
+                },
+            },
+            operations: {},
+        }));
+
+        await expect(activeSessionStore.assertActive(USER_HANDLE, FIRST_TAB_SESSION_ID)).resolves.toBe(true);
+    });
+
+    it('waits for another worker that is creating the store', async () => {
+        const pragma = Database.prototype.pragma;
+        let busyReplies = 2;
+        const spy = jest.spyOn(Database.prototype, 'pragma').mockImplementation(function (source, options) {
+            if (source === 'journal_mode = WAL' && busyReplies-- > 0) {
+                throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+            }
+            return pragma.call(this, source, options);
+        });
+        try {
+            await expect(activeSessionStore.claim(USER_HANDLE, FIRST_TAB_SESSION_ID, {})).resolves.toMatchObject({ active: true });
+            expect(busyReplies).toBeLessThan(0);
+        } finally {
+            spy.mockRestore();
         }
     });
 
@@ -56,17 +139,16 @@ describe('active session takeover', () => {
         });
         await expect(activeSessionStore.assertActive(USER_HANDLE, SECOND_TAB_SESSION_ID)).resolves.toBe(true);
 
-        const store = await readLeaseStore(tempRoot);
-        expect(store.operations[operation.operationId].cancelledAt).toEqual(expect.any(Number));
+        const opRow = withLeaseDb(tempRoot, db => db.prepare('SELECT cancelled_at FROM active_operations WHERE operation_id = ?').get(operation.operationId));
+        expect(opRow.cancelled_at).toEqual(expect.any(Number));
     });
 
     it('treats expired leases as unowned so the tab can reclaim them', async () => {
         await activeSessionStore.takeOver(USER_HANDLE, FIRST_TAB_SESSION_ID, {});
 
-        const store = await readLeaseStore(tempRoot);
-        const leaseKey = Object.keys(store.leases)[0];
-        store.leases[leaseKey].expiresAt = Date.now() - 1;
-        await writeLeaseStore(tempRoot, store);
+        withLeaseDb(tempRoot, db => {
+            db.prepare('UPDATE active_leases SET expires_at = ?').run(Date.now() - 1);
+        });
 
         const expiredStatus = await activeSessionStore.heartbeat(USER_HANDLE, FIRST_TAB_SESSION_ID);
         expect(expiredStatus).toEqual({
@@ -85,18 +167,17 @@ describe('active session takeover', () => {
     it('refreshes lease expiration on heartbeat', async () => {
         await activeSessionStore.takeOver(USER_HANDLE, FIRST_TAB_SESSION_ID, {});
 
-        const store = await readLeaseStore(tempRoot);
-        const leaseKey = Object.keys(store.leases)[0];
-        store.leases[leaseKey].lastSeenAt = Date.now() - 10_000;
-        store.leases[leaseKey].expiresAt = Date.now() + 10_000;
-        await writeLeaseStore(tempRoot, store);
+        const originalLastSeenAt = Date.now() - 10_000;
+        withLeaseDb(tempRoot, db => {
+            db.prepare('UPDATE active_leases SET last_seen_at = ?, expires_at = ?').run(originalLastSeenAt, Date.now() + 10_000);
+        });
 
         const heartbeatStatus = await activeSessionStore.heartbeat(USER_HANDLE, FIRST_TAB_SESSION_ID);
         expect(heartbeatStatus.active).toBe(true);
 
-        const refreshedStore = await readLeaseStore(tempRoot);
-        expect(refreshedStore.leases[leaseKey].lastSeenAt).toBeGreaterThan(store.leases[leaseKey].lastSeenAt);
-        expect(refreshedStore.leases[leaseKey].expiresAt).toBeGreaterThan(Date.now() + 100_000);
+        const refreshedLease = withLeaseDb(tempRoot, db => db.prepare('SELECT last_seen_at, expires_at FROM active_leases LIMIT 1').get());
+        expect(refreshedLease.last_seen_at).toBeGreaterThan(originalLastSeenAt);
+        expect(refreshedLease.expires_at).toBeGreaterThan(Date.now() + 100_000);
     });
 
     it('resets the active lease and cancels in-flight operations for a user', async () => {
