@@ -233,12 +233,23 @@ it.each(['Stop', 'takeover', 'deadline'])('still aborts the resumed body on %s',
     }
 });
 
+it('retains retry progress after a managed response succeeds and the job store reopens', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, retryLimit: 3, fetchImpl });
+    closeGenerationJobStore();
+    expect(current()).toMatchObject({
+        state: 'completed', google: { managed: true, mode: 'background', status: 'completed' },
+        googleRetry: { attempt: 1, limit: 3 },
+    });
+});
+
 it('fails the job when HTTP 503 retries are exhausted before an interaction ID is assigned', async () => {
     const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(unavailable());
     await runGoogleJob({ ...options, retryLimit: 1, fetchImpl });
     expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST']);
     expect(current()).toMatchObject({
         state: 'failed',
+        googleRetry: { attempt: 1, limit: 1 },
         result: { error: { code: 'GOOGLE_503_EXHAUSTED', upstream_status: 503, retry_count: 1 } },
     });
 });
@@ -292,7 +303,7 @@ it('interrupts the creation retry timer on Stop without resubmitting or leaving 
     requestGenerationCancellation(id, handle, 'user_stop');
     await task;
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(current().state).toBe('cancelled');
+    expect(current()).toMatchObject({ state: 'cancelled', googleRetry: { attempt: 1, limit: 3 } });
 });
 
 it.each(['in_progress', 'stalled'])('releases the slot after 25 seconds of %s cancellation checks', async status => {

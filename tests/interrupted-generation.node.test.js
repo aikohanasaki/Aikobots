@@ -368,10 +368,54 @@ const failedGoogleResult = {
     choices: [{ message: { content: 'Hello' } }],
 };
 
+test('separate Google thoughts qualify for the stripped fallback on a failed stream only', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const { context, processor, calls, saved } = setup({ strip: true });
+    const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', chatCompletionSource: 'makersuite' };
+    const { error, x_sillytavern } = failedGoogleResult;
+    const responseContent = { parts: [{ thought: true, text: 'Synthetic thought' }] };
+    const frames = [{ candidates: [{ content: responseContent }] }, { x_sillytavern }, { error }];
+    Object.assign(context, {
+        oai_settings: { show_thoughts: false }, translate: text => text,
+        beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
+        recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
+        applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {}, checkModerationError() {},
+        getRequestHeaders: () => ({}), getEventSourceStream: () => new TransformStream(),
+        createResumableGenerationResponse: () => ({ body: ReadableStream.from(frames.map(frame => ({ data: JSON.stringify(frame) }))) }),
+        parseChatCompletionLogprobs: () => null,
+        // Even if a failed result included separate thoughts, it would lack the required answer.
+        waitForGenerationResult: async () => Response.json({
+            error, x_sillytavern, choices: [{ message: { content: '' } }], responseContent,
+        }, { status: 502 }),
+    });
+    context.toastr.error = message => assert.equal(message, error.message);
+    vm.runInContext([
+        declaration(source, 'export async function consumeChatCompletionStream('),
+        declaration(openai, 'export const chat_completion_sources ='),
+        declaration(openai, 'function isTimeoutErrorCode('), declaration(openai, 'function isGoogle503('),
+        declaration(openai, 'function formatProviderErrorMessage('), declaration(openai, 'export function tryParseStreamingError('),
+        declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'function attachOpenAIResponseMetadataOwner('),
+        declaration(openai, 'export function getStreamingReply('), declaration(openai, 'async function sendOpenAIRequest('),
+    ].join('\n'), context);
+    const replay = stream => context.sendOpenAIRequest('normal', [], processor.abortController.signal, {
+        generationRecovery: { ...recovery, stream },
+    });
+    await assert.rejects(replay(false), { message: error.message });
+    processor.generator = await replay(true);
+    const text = await processor.generate();
+    assert.equal(processor.interrupted, true);
+    await processor.onFinishStreaming(0, text);
+    assert.equal(saved().mes, fallback);
+    assert.equal(saved().extra.reasoning, undefined);
+    assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload'].includes(call)), ['append', 'ack']);
+});
+
 test('a failed Google result saves the unfinished answer before acknowledgement and skips automatic follow-ups', async () => {
-    for (const outcome of ['saved', 'failed', 'filtered']) {
+    for (const outcome of ['saved', 'failed', 'filtered', 'inline reasoning']) {
         const saveFails = outcome === 'failed';
-        const env = setup({ saveFails });
+        const inline = outcome === 'inline reasoning';
+        const env = setup({ saveFails, strip: inline });
+        const result = inline ? { ...failedGoogleResult, choices: [{ message: { content: '<think>Synthetic thought' } }] } : failedGoogleResult;
         const { context, calls } = env;
         const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', stream: false,
             chatCompletionSource: 'makersuite', outputMessageUuid: 'output', hasPartialReply: true };
@@ -379,7 +423,7 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
             oai_settings: {}, chat_completion_sources: { MAKERSUITE: 'makersuite' },
             beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
             recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
-            waitForGenerationResult: async () => Response.json(failedGoogleResult, { status: 502 }),
+            waitForGenerationResult: async () => Response.json(result, { status: 502 }),
             applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {}, checkModerationError() {},
             main_api: 'openai', streamingProcessor: null, generationRecoveryContext: recovery, originalType: 'normal',
             type: 'normal', jsonSchema: null, extractTitleFromData: () => '', extractReasoningFromData: () => '',
@@ -408,7 +452,7 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
             continue;
         }
         await context.onSuccess(data);
-        assert.equal(env.saved().mes, saveFails ? '' : 'Hello');
+        assert.equal(env.saved().mes, saveFails ? '' : inline ? fallback : 'Hello');
         assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload'].includes(call)), saveFails ? ['append', 'reload'] : ['append', 'ack']);
     }
 });

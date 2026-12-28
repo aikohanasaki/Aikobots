@@ -747,7 +747,7 @@ function writeGoogleCheckpoint(db, row, job, state, blocks = [], result = null) 
             .run(row.id, ++sequence, block, now);
     }
     const terminal = TERMINAL_STATES.has(state);
-    const stored = terminal ? { mode: job.mode, status: job.status } : job;
+    const stored = terminal ? { mode: job.mode, status: job.status, googleRetry: job.googleRetry } : job;
     db.prepare(`UPDATE generation_jobs SET google_job = ?, state = ?, last_event_sequence = ?, updated_at = ?,
         slot_type = CASE WHEN ? THEN NULL ELSE slot_type END, finished_at = ?,
         resolved_at = CASE WHEN ? THEN ? ELSE resolved_at END, result_json = COALESCE(?, result_json)

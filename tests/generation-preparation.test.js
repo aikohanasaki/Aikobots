@@ -180,7 +180,7 @@ describe('server-first generation preparation', () => {
         ['normal', 'insert', 'failed'],
     ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed') => {
         const { request, preparation, filePath, options } = await makeSource();
-        const { router } = await import('../src/endpoints/chats.js');
+        const { appendSqliteMessage, router } = await import('../src/endpoints/chats.js');
         const route = router.stack.find(layer => layer.route?.path === '/generation-recovery').route.stack[0].handle;
         const id = options.id;
         const alternate = type === 'continue' || type === 'swipe';
@@ -196,7 +196,7 @@ describe('server-first generation preparation', () => {
         const later = { aikobots_message_uuid: '44444444-4444-4444-8444-444444444444', mes: 'later' };
         const db = await loadDb(filePath);
         const missing = action === 'append';
-        setMessages(db, [{ is_group_chat_header: true, chat_metadata: {}, chat_revision: 3 }, ...(missing ? [] : [anchor]), later]);
+        setMessages(db, [{ is_group_chat_header: true, chat_metadata: {}, chat_revision: 3 }, ...(missing ? [] : [anchor])]);
         db.close();
         const chatId = 'missing-chat';
         createGenerationJob({ ...options, recovery: {
@@ -217,6 +217,7 @@ describe('server-first generation preparation', () => {
                     steps: [{ type: 'model_output', content: [{ type: 'text', text: reply }] }] }),
             });
             const job = getGenerationJob(id, 'alice');
+            expect(job.state).toBe('failed');
             expect(job.recovery.hasPartialReply).toBe(true);
             expect(JSON.stringify(job.recovery)).not.toContain(reply);
             const response = new MockResponse();
@@ -226,27 +227,39 @@ describe('server-first generation preparation', () => {
         } else {
             finishGenerationJob(id, 'alice', 'completed');
         }
-        const decide = async (action, revision = 3) => {
+        const saveSessionId = '11111111-1111-4111-8111-111111111111';
+        await appendSqliteMessage({
+            filePath, saveSessionId, displayCount: 1,
+            requestBody: { message: later, base_revision: 3, save_session_id: saveSessionId },
+        });
+        const decide = async (action, revision) => {
             const response = new MockResponse();
             await route({ ...request, body: {
-                generation_id: id, chat_id: chatId, group_id: '1', action, base_revision: revision,
-                save_session_id: '11111111-1111-4111-8111-111111111111', texts: [reply], name: 'Example',
+                generation_id: id, chat_id: chatId, group_id: '1', action,
+                ...(action === 'preview' ? {} : { base_revision: revision, save_session_id: saveSessionId }),
+                ...(['preview', 'discard'].includes(action) ? {} : { texts: [reply], name: 'Example' }),
             } }, response);
             return response;
         };
-        expect((await decide('preview')).body).toMatchObject({ anchor: missing ? null : 'before', can_swipe: alternate });
-        if (missing) expect((await decide('insert')).statusCode).toBe(400);
-        expect((await decide('discard', 2)).statusCode).toBe(409);
+        const preview = await decide('preview');
+        expect(preview.statusCode).toBe(200);
+        expect(preview.body).toMatchObject({
+            chat_revision: 4, anchor: missing ? null : 'before', can_insert: !missing && !alternate, can_swipe: alternate,
+        });
+        const revision = preview.body.chat_revision;
+        if (missing) expect((await decide('insert', revision)).statusCode).toBe(400);
+        expect((await decide('discard', 3)).statusCode).toBe(409);
         expect(getGenerationJob(id, 'alice').resolvedAt).toBeNull();
-        const results = await Promise.all([decide(action), decide(action)]);
+        const results = await Promise.all([decide(action, revision), decide(action, revision)]);
         expect(results.map(response => response.statusCode)).toEqual([200, 200]);
         expect(getGenerationJob(id, 'alice').resolvedAt).toBeTruthy();
-        expect((await decide('append', 4)).body.resolved).toBe(true);
+        expect((await decide('append', revision + 1)).body.resolved).toBe(true);
         const saved = await loadDb(filePath);
         const messages = getMessages(saved).slice(1);
         saved.close();
         const expected = { insert: ['before', ' reply', 'later'], append: ['later', ' reply'], discard: ['before', 'later'], swipe: ['before', 'later'] };
         expect(messages.map(message => message.mes)).toEqual(expected[action]);
+        expect(messages.find(message => message.mes === 'later')).toMatchObject(later);
         if (type === 'continue') expect(messages[0]).toMatchObject({ swipe_id: 0, swipes: ['before', 'before reply'] });
         if (type === 'swipe') {
             expect(messages[0]).toMatchObject({ swipe_id: 1, swipes: ['first', 'before', ' reply'] });
