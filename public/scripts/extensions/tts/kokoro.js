@@ -96,8 +96,7 @@ export class KokoroTtsProvider {
 
                 // Set up message handling
                 activeSessionDelivery.signal.addEventListener('abort', () => {
-                    this.dispose();
-                    reject(activeSessionDelivery.signal.reason);
+                    this.dispose(activeSessionDelivery.signal.reason);
                 }, { once: true });
                 this.worker.onmessage = this.handleWorkerMessage.bind(this);
 
@@ -350,11 +349,15 @@ export class KokoroTtsProvider {
         }
     }
 
-    dispose() {
+    dispose(reason = new DOMException('Kokoro worker disposed', 'AbortError')) {
         // Clean up the worker when the provider is disposed
         if (this.worker) {
             this.worker.terminate();
             this.worker = null;
         }
+        for (const request of this.pendingRequests.values()) {
+            request.reject(reason);
+        }
+        this.pendingRequests.clear();
     }
 }

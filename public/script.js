@@ -12533,7 +12533,10 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
         if (deferred) {
             void fetch(`/api/backends/chat-completions/generations/${generationId}/check`, {
                 method: 'POST', headers: getRequestHeaders(), signal: AbortSignal.timeout(35000),
-            }).then(refreshStatus).catch(() => toastr.warning(t`Could not refresh generation jobs. Try Refresh again.`));
+            }).then(response => {
+                if (!response.ok) throw new Error();
+                return refreshStatus();
+            }).catch(() => toastr.warning(t`Could not refresh generation jobs. Try Refresh again.`));
         } else void resumePendingGenerationForCurrentChat({ retry: true, generationId });
     }).on('keydown.generationRecovery', event => {
         if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {

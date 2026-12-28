@@ -564,6 +564,7 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
 test('recovery toasts report server status without mutating jobs and preserve accessible retry', async () => {
     const fallback = 'Connection lost. The server may still be generating. Tap to reconnect.';
     const cases = [
+        ['deferred', 'Recovery paused. Google may still be generating and billing. Check for response', true],
         ['queued', 'Connection interrupted. Your response is still pending. Tap to reconnect.', true],
         ['running', 'Connection interrupted. Your response is still pending. Tap to reconnect.', true],
         ['completed', 'Your response is ready. Tap to recover it.', true],
@@ -617,6 +618,10 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             renderChatWorkspaceTabs() {}, POPUP_RESULT: { AFFIRMATIVE: 1 }, Popup: { show: { confirm: async () => 0 } },
             cancelGenerationWithConfirmation: async id => { calls.push(id); return true; },
             toastr: { warning(text, _title, options) {
+                if (!options) {
+                    calls.push(text);
+                    return;
+                }
                 onHidden = options.onHidden;
                 message = text;
                 assert.equal(options.timeOut, 0);
@@ -664,6 +669,21 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         assert.equal(context.pausedGenerationRecoveries.has('job'), true);
         assert.equal(attrs.role, retryable ? 'button' : 'status');
         assert.equal(attrs.tabindex, retryable ? 0 : undefined);
+        if (state === 'deferred') {
+            context.AbortSignal = AbortSignal;
+            for (const statusCode of [500, 429, 503, 200]) {
+                calls.length = 0;
+                context.fetch = async (url, options) => {
+                    calls.push(options.method, url);
+                    return new Response(null, { status: statusCode });
+                };
+                notice.trigger('click');
+                await new Promise(resolve => setImmediate(resolve));
+                assert.deepEqual(calls, ['POST', '/api/backends/chat-completions/generations/job/check',
+                    statusCode === 200 ? 'lookup' : 'Could not refresh generation jobs. Try Refresh again.']);
+            }
+            continue;
+        }
         notice.trigger('click');
         for (const key of ['Enter', ' ']) handlers.get('keydown.generationRecovery')?.({
             target: notice, currentTarget: notice, key, preventDefault() { calls.push('prevent'); },

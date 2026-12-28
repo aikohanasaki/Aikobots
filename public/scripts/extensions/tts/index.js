@@ -355,7 +355,11 @@ window['tts_preview'] = function (id) {
         audio.play();
     }
     else {
-        ttsProvider.previewTtsVoice(id);
+        Promise.resolve(ttsProvider.previewTtsVoice(id)).catch(error => {
+            if (!error?.generationParked && error?.name !== 'AbortError') {
+                console.error(error);
+            }
+        });
     }
 };
 
