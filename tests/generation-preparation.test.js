@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import * as nodeFetch from 'node-fetch';
 
-import { createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, requestGenerationCancellation } from '../src/generation-job-store.js';
+import { createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, markGenerationJobRunning, requestGenerationCancellation } from '../src/generation-job-store.js';
 import { setConfigFilePath } from '../src/util.js';
 import { getMessages, loadDb, setMessages } from '../src/sqlite-manager.js';
 
@@ -177,7 +177,8 @@ describe('server-first generation preparation', () => {
     it.each([
         ['normal', 'insert'], ['regenerate', 'insert'], ['continue', 'swipe'], ['swipe', 'swipe'],
         ['normal', 'append'], ['normal', 'discard'],
-    ])('serializes %s conflict decisions for %s and preserves later messages', async (type, action) => {
+        ['normal', 'insert', 'failed'],
+    ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed') => {
         const { request, preparation, filePath, options } = await makeSource();
         const { router } = await import('../src/endpoints/chats.js');
         const route = router.stack.find(layer => layer.route?.path === '/generation-recovery').route.stack[0].handle;
@@ -200,16 +201,36 @@ describe('server-first generation preparation', () => {
         const chatId = 'missing-chat';
         createGenerationJob({ ...options, recovery: {
             type, chatIdentity: { chatId, groupId: '1', characterAvatar: 'example.png' },
+            stream: false,
             anchorMessageUuid: anchor.aikobots_message_uuid, createdAt: Date.now(), startedAt: Date.now(),
             outputMessageUuid: alternate ? '' : '77777777-7777-4777-8777-777777777777',
             swipeTarget: type === 'swipe' ? { messageId: 0, swipeId: 1, previousSwipeId: 0, swipeUuid: '88888888-8888-4888-8888-888888888888' } : null,
         } });
-        finishGenerationJob(id, 'alice', 'completed');
+        let reply = ' reply';
+        if (status === 'failed') {
+            const { runGoogleJob } = await import('../src/google-background.js');
+            const { router } = await import('../src/endpoints/backends/chat-completions.js');
+            const result = router.stack.find(layer => layer.route?.path === '/generations/:id/result').route.stack[0].handle;
+            markGenerationJobRunning(id, 'alice');
+            await runGoogleJob({ id, handle: 'alice', key: 'dummy', version: 'v1beta', body: { model: 'test' },
+                fetchImpl: async () => Response.json({ id: 'synthetic-id', status,
+                    steps: [{ type: 'model_output', content: [{ type: 'text', text: reply }] }] }),
+            });
+            const job = getGenerationJob(id, 'alice');
+            expect(job.recovery.hasPartialReply).toBe(true);
+            expect(JSON.stringify(job.recovery)).not.toContain(reply);
+            const response = new MockResponse();
+            await result({ ...request, params: { id } }, response);
+            expect(response.statusCode).toBe(502);
+            reply = response.body.choices[0].message.content;
+        } else {
+            finishGenerationJob(id, 'alice', 'completed');
+        }
         const decide = async (action, revision = 3) => {
             const response = new MockResponse();
             await route({ ...request, body: {
                 generation_id: id, chat_id: chatId, group_id: '1', action, base_revision: revision,
-                save_session_id: '11111111-1111-4111-8111-111111111111', texts: [' reply'], name: 'Example',
+                save_session_id: '11111111-1111-4111-8111-111111111111', texts: [reply], name: 'Example',
             } }, response);
             return response;
         };

@@ -180,6 +180,10 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         if (status !== 'completed') blocks.push(block({ x_sillytavern: { googleStatus: status } }));
         if (!success) blocks.push(block(failed));
         const result = { ...(success ? reply : failed), x_sillytavern: { ...job.metadata, googleStatus: status } };
+        // Keep only the translated answer alongside the error, never input, thoughts or tool steps.
+        if (!job.stream && status === 'failed' && reply.choices[0].message.content.trim()) {
+            result.choices = reply.choices;
+        }
         save({ status }, job.stream ? [...blocks, done] : [], success ? 'completed' : 'failed', job.stream ? null : result);
         const tokens = interaction.usage?.total_cached_tokens;
         if (success && Number.isSafeInteger(tokens) && cacheUsage && job.metadata?.promptSnapshotKey) {

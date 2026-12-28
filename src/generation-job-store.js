@@ -123,15 +123,22 @@ function serializeJob(row) {
         return null;
     }
 
+    const result = parseJson(row.result_json);
+    const recovery = parseJson(row.recovery_json);
+    const googleStatus = googleJobStatus(row);
+    if (recovery && row.state === 'failed' && googleStatus.google?.managed && googleStatus.google.status === 'failed'
+        && result?.choices?.[0]?.message?.content) {
+        recovery.hasPartialReply = true;
+    }
     return {
         id: row.id,
         state: row.state,
         requestId: row.request_id || null,
         responseHeaders: parseJson(row.response_headers_json, {}),
-        result: parseJson(row.result_json),
+        result,
         googleRetry: parseJson(row.google_retry_json) ?? parseJson(row.google_job)?.googleRetry ?? null,
-        ...googleJobStatus(row),
-        recovery: parseJson(row.recovery_json),
+        ...googleStatus,
+        recovery,
         resolvedAt: row.resolved_at || null,
         cancelRequestedAt: row.cancel_requested_at || null,
         createdAt: row.created_at,

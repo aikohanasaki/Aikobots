@@ -245,6 +245,7 @@ describe('pending generation recovery', () => {
 
     it('treats failed and cancelled jobs as terminal, but keeps completed output recoverable', () => {
         expect(isTerminalGenerationRecovery({ state: 'failed' })).toBe(true);
+        expect(isTerminalGenerationRecovery({ state: 'failed', hasPartialReply: true })).toBe(false);
         expect(isTerminalGenerationRecovery({ state: 'cancelled' })).toBe(true);
         expect(isTerminalGenerationRecovery({ state: 'completed' })).toBe(false);
         expect(isTerminalGenerationRecovery({ state: 'running' })).toBe(false);
@@ -261,7 +262,8 @@ describe('pending generation recovery', () => {
             chatIdentity: { ...success.chatIdentity, chatId: 'chat-2' },
         };
 
-        expect(getSupersededFailedGenerationIds(success, [sameChatFailure, newerFailure, otherChatFailure]))
+        const partial = { ...sameChatFailure, generationId: 'partial', hasPartialReply: true };
+        expect(getSupersededFailedGenerationIds(success, [sameChatFailure, newerFailure, otherChatFailure, partial]))
             .toEqual(['old-failure']);
     });
 

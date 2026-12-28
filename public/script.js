@@ -3197,7 +3197,7 @@ async function closeChatWorkspaceTab(tab) {
             }
             discardCurrentChat = parkResult.parked;
         }
-    } else if (recovery?.state === 'failed' && !isCurrentWorkspaceTab(tab)) {
+    } else if (recovery?.state === 'failed' && !recovery.hasPartialReply && !isCurrentWorkspaceTab(tab)) {
         await acknowledgeGenerationRecovery(recovery.generationId);
     }
 
@@ -3212,7 +3212,7 @@ async function closeChatWorkspaceTab(tab) {
             if (discardCurrentChat) recoverParkedStream();
             return;
         }
-        if (wasSynchronized && recovery?.state === 'failed') await acknowledgeGenerationRecovery(recovery.generationId);
+        if (wasSynchronized && recovery?.state === 'failed' && !recovery.hasPartialReply) await acknowledgeGenerationRecovery(recovery.generationId);
     }
     removeChatWorkspaceTab(tab.key);
     renderChatWorkspaceTabs();
@@ -11980,8 +11980,9 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
 
         let messageChunk = '';
 
-        // if an error was returned in data (textgenwebui), show it and throw it
-        if (data.error) {
+        // sendOpenAIRequest only returns a provider error when it verified a usable partial reply.
+        const interrupted = Boolean(generationId && data.error && data.x_sillytavern?.googleStatus === 'failed');
+        if (data.error && !interrupted) {
             unblockGeneration(type);
             consumeOpenAIResponseData(openAIRequestId);
 
@@ -11997,8 +11998,8 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
             return extractJsonFromData(data);
         }
 
-        //const getData = await response.json();
         let getMessage = extractMessageFromData(data);
+        if (interrupted) getMessage = interruptedReplyText(getMessage, isContinue && promptReasoning.prefixIncomplete);
         let title = extractTitleFromData(data);
         const responseOptions = { chatCompletionSource: data?.chatCompletionSource };
         let reasoning = extractReasoningFromData(data, responseOptions);
@@ -12012,9 +12013,8 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         const swipeReasoning = extractMultiSwipeReasoning(data, type, responseOptions);
         let replyResult = null;
 
-        if (generationId && !String(getMessage || '').trim() && !reasoning
-            && !reasoningSignature && !hasReasoningFromData(data, responseOptions)
-            && !imageUrls.length && !swipes.some(text => text?.trim()) && !ToolManager.hasToolCalls(data)) {
+        /** Leave the job unresolved if decoding or cleanup removes the entire reply. */
+        async function rejectUnreadableReply() {
             consumeOpenAIResponseData(openAIRequestId);
             pauseGenerationRecovery(generationId, { unreadable: true });
             await reloadCurrentChat({ flushPendingSave: false });
@@ -12022,12 +12022,17 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
                 generationRecoveryAvailable: true, generationId, generationResponseUnreadable: true,
             });
         }
+        if (generationId && !String(getMessage || '').trim() && !reasoning
+            && !reasoningSignature && !hasReasoningFromData(data, responseOptions)
+            && !imageUrls.length && !swipes.some(text => text?.trim()) && !ToolManager.hasToolCalls(data)) {
+            return rejectUnreadableReply();
+        }
 
         messageChunk = cleanUpMessage({
             getMessage: getMessage,
             isImpersonate: isImpersonate,
             isContinue: isContinue,
-            displayIncompleteSentences: false,
+            displayIncompleteSentences: interrupted,
         });
 
 
@@ -12043,13 +12048,14 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         }
 
         //Formating
-        const displayIncomplete = type === 'quiet' && !quietToLoud;
+        const displayIncomplete = interrupted || (type === 'quiet' && !quietToLoud);
         getMessage = cleanUpMessage({
             getMessage: getMessage,
             isImpersonate: isImpersonate,
             isContinue: isContinue,
             displayIncompleteSentences: displayIncomplete,
         });
+        if (interrupted && !getMessage.trim()) return rejectUnreadableReply();
 
         if (isImpersonate) {
             const textarea = document.getElementById('send_textarea');
@@ -12082,7 +12088,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
 
         }
 
-        if (canPerformToolCalls) {
+        if (canPerformToolCalls && !interrupted) {
             const hasToolCalls = ToolManager.hasToolCalls(data);
             const shouldDeleteMessage = type !== 'swipe' && ['', '...'].includes(getMessage) && !reasoning;
             hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
@@ -12131,7 +12137,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         }
 
         const isAborted = abortController && abortController.signal.aborted;
-        if (!isAborted && power_user.auto_swipe && generatedTextFiltered(getMessage)) {
+        if (!interrupted && !isAborted && power_user.auto_swipe && generatedTextFiltered(getMessage)) {
             is_send_press = false;
             try {
                 return await swipe(null, SWIPE_DIRECTION.RIGHT, {
@@ -12148,7 +12154,7 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
 
         streamingProcessor = null;
 
-        if (type === 'quiet' || !transferGenerationToAutoContinue(messageChunk, isImpersonate)) {
+        if (interrupted || type === 'quiet' || !transferGenerationToAutoContinue(messageChunk, isImpersonate)) {
             unblockGeneration(type);
         }
 
@@ -12347,9 +12353,17 @@ async function findGenerationRecoveryForCurrentChat() {
         }
     }
     // An already reported empty failure must not hide a later reply, including partial output.
-    const pending = candidates.sort((a, b) => Number(a.state === 'failed') - Number(b.state === 'failed') || a.createdAt - b.createdAt)
+    const emptyFailure = job => job.state === 'failed' && !job.hasPartialReply;
+    const pending = candidates.sort((a, b) => Number(emptyFailure(a)) - Number(emptyFailure(b)) || a.createdAt - b.createdAt)
         .find(job => pausedGenerationRecoveries.get(job.generationId) !== false && !listPendingGenerationCancellations().includes(job.generationId));
     return pending ? savePendingGeneration(pending) ?? pending : null;
+}
+
+/** Apply the same reasoning preferences to interrupted answers during replay and placement. */
+function interruptedReplyText(text, prefixIncomplete = false) {
+    const prepared = prepareInterruptedResponse(text, { prefixIncomplete });
+    return !prepared.text.trim() && prepared.receivedReasoning
+        ? t`Only reasoning tokens were returned. No response text was generated.` : prepared.text;
 }
 
 /** Require a placement or confirmed discard. Never interpret Escape as a decision. */
@@ -12412,7 +12426,7 @@ async function resolveGenerationConflict(pending) {
     const { generationId, chatIdentity, type } = pending;
     const current = () => !isActiveSessionLocked && !streamingProcessor && !is_send_press
         && isSameGenerationRecoveryChatIdentity(chatIdentity, getGenerationRecoveryChatIdentity());
-    if (pending.state === 'failed') {
+    if (pending.state === 'failed' && !pending.hasPartialReply) {
         toastr.error(t`Generation failed.`);
         return;
     }
@@ -12420,7 +12434,7 @@ async function resolveGenerationConflict(pending) {
         pauseGenerationRecovery(generationId);
         return;
     }
-    if (pending.state !== 'completed' || hasActiveMessageEditSession()) {
+    if ((pending.state !== 'completed' && !pending.hasPartialReply) || hasActiveMessageEditSession()) {
         setTimeout(() => { if (current()) void resumePendingGenerationForCurrentChat(); }, 3000);
         return;
     }
@@ -12454,7 +12468,8 @@ async function resolveGenerationConflict(pending) {
                     : [extractMessageFromData(data, 'openai'), ...(data?.choices?.slice(1) || [])
                         .map(choice => extractMessageFromData({ choices: [choice] }, 'openai'))];
                 texts = replies.map(reply => cleanUpMessage({
-                    getMessage: reply, isContinue: type === 'continue', displayIncompleteSentences: true,
+                    getMessage: pending.hasPartialReply ? interruptedReplyText(reply) : reply,
+                    isContinue: type === 'continue', displayIncompleteSentences: true,
                     includeUserPromptBias: false, preserveLeadingWhitespace: type === 'continue',
                     speakerName: chatIdentity.groupId ? speaker.name : name2,
                 }));
@@ -12609,6 +12624,7 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                     break;
                 case 'failed':
                     message = t`Generation failed.`;
+                    if (job.recovery?.hasPartialReply) message += ' ' + t`Your response is ready. Tap to recover it.`;
                     break;
                 default:
                     return;
@@ -12621,7 +12637,7 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
             completed = ['completed', 'failed'].includes(job.state);
             abandon.textContent = completed ? t`Discard response` : t`Cancel`;
             abandon.hidden = job.state === 'cancel_requested';
-            if (job.state === 'cancel_requested' || job.state === 'failed') {
+            if (job.state === 'cancel_requested' || (job.state === 'failed' && !job.recovery?.hasPartialReply)) {
                 retry.off('.generationRecovery').removeAttr('tabindex').attr('role', 'status');
             }
             if (!completed && !deferred) setTimeout(refreshStatus, 3000);

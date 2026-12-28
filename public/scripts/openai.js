@@ -3439,6 +3439,11 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
         checkModerationError(data);
 
         if (data.error) {
+            if (usesDetachedGeneration && generationRecovery && !jsonSchema && isFailedGooglePartial(response, data)
+                && (!chatCompletionSource || chatCompletionSource === chat_completion_sources.MAKERSUITE)) {
+                toastr.warning(t`Partial reply. Use Continue for more.`, t`Generation failed.`);
+                return attachOpenAIResponseMetadataOwner(data, requestId);
+            }
             const message = formatProviderErrorMessage(data.error, response.statusText || t`Unknown error`);
             toastr.error(message, t`API returned an error`);
             const error = new Error(message);
@@ -3574,13 +3579,22 @@ function inferResponseSource(data) {
     return chat_completion_sources.OPENAI;
 }
 
-/** Read only completed output. Preview must never submit, cancel, or run tools. */
+/** Only a terminal Google failure with a translated answer can be saved from an error response. */
+function isFailedGooglePartial(response, data) {
+    const text = data?.choices?.[0]?.message?.content;
+    return response.status === 502 && data?.x_sillytavern?.googleStatus === 'failed' && Boolean(data.error)
+        && typeof text === 'string' && Boolean(text.trim());
+}
+
+/** Read stored output only. Preview must never submit, cancel, or run tools. */
 export async function readRecoveredGeneration(record, signal) {
     const url = `/api/backends/chat-completions/generations/${record.generationId}`;
     if (!record.stream) {
         const response = await fetchGenerationResponse(`${url}/result`, { headers: getRequestHeaders(), signal, cache: 'no-store' });
-        if (response.status !== 200) throw new Error('Recovery result unavailable');
-        return { data: await readGenerationJson(response) };
+        const data = await readGenerationJson(response);
+        const available = record.hasPartialReply ? isFailedGooglePartial(response, data) : response.status === 200;
+        if (!available) throw new Error('Recovery result unavailable');
+        return { data };
     }
 
     const response = createResumableGenerationResponse({

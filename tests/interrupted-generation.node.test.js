@@ -363,6 +363,56 @@ test('non-streaming recovery uses its saved provider and transport under a strea
     assert.equal(fresh.replyOrigin.model, 'synthetic-model');
 });
 
+const failedGoogleResult = {
+    error: { message: 'Generation failed.' }, x_sillytavern: { googleStatus: 'failed' },
+    choices: [{ message: { content: 'Hello' } }],
+};
+
+test('a failed Google result saves the unfinished answer before acknowledgement and skips automatic follow-ups', async () => {
+    for (const outcome of ['saved', 'failed', 'filtered']) {
+        const saveFails = outcome === 'failed';
+        const env = setup({ saveFails });
+        const { context, calls } = env;
+        const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', stream: false,
+            chatCompletionSource: 'makersuite', outputMessageUuid: 'output', hasPartialReply: true };
+        Object.assign(context, {
+            oai_settings: {}, chat_completion_sources: { MAKERSUITE: 'makersuite' },
+            beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
+            recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
+            waitForGenerationResult: async () => Response.json(failedGoogleResult, { status: 502 }),
+            applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {}, checkModerationError() {},
+            main_api: 'openai', streamingProcessor: null, generationRecoveryContext: recovery, originalType: 'normal',
+            type: 'normal', jsonSchema: null, extractTitleFromData: () => '', extractReasoningFromData: () => '',
+            extractReasoningSignatureFromData: () => null, extractImagesFromData: () => [], extractMultiSwipeReasoning: () => [],
+            isImpersonate: false, isContinue: false, canPerformToolCalls: true, temporaryGenerationAttempt: null,
+            swipeTarget: null, abortController: null, transferGenerationToAutoContinue: () => assert.fail('auto-continue'),
+            saveReply: async ({ getMessage, messageUuid }) => {
+                assert.equal(messageUuid, recovery.outputMessageUuid);
+                context.chat[0].mes = getMessage;
+                return { type: 'normal', messageId: 0, getMessage, mutation: 'append' };
+            },
+        });
+        const start = script.indexOf('    async function onSuccess(data) {');
+        vm.runInContext([
+            declaration(script, 'function interruptedReplyText('),
+            declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'function attachOpenAIResponseMetadataOwner('),
+            declaration(openai, 'async function sendOpenAIRequest('), declaration(script, 'export function extractMessageFromData('),
+            declaration(script, 'function extractMultiSwipes('),
+            script.slice(start, script.indexOf('    /**\n     * Exception handler for finishGenerating', start)),
+        ].join('\n'), context);
+        const data = await context.sendOpenAIRequest('normal', [], new AbortController().signal, { generationRecovery: recovery });
+        if (outcome === 'filtered') {
+            context.getRegexedString = () => '';
+            await assert.rejects(context.onSuccess(data), error => error.generationResponseUnreadable);
+            assert.ok(!calls.includes('append') && !calls.includes('ack'));
+            continue;
+        }
+        await context.onSuccess(data);
+        assert.equal(env.saved().mes, saveFails ? '' : 'Hello');
+        assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload'].includes(call)), saveFails ? ['append', 'reload'] : ['append', 'ack']);
+    }
+});
+
 test('recovered replies persist request attribution in message and swipe metadata across profile changes', async () => {
     for (const stream of [true, false]) {
         for (const active of ['makersuite', 'custom']) {
@@ -571,6 +621,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         ['cancel_requested', 'Generation cancellation is pending.', false],
         ['cancelled', fallback, false],
         ['failed', 'Generation failed.', false],
+        ['partial', 'Generation failed. Your response is ready. Tap to recover it.', true],
         ['unknown', fallback, true],
         ['offline', fallback, true],
         ['404', fallback, true],
@@ -589,7 +640,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         const abandon = { addEventListener(name, fn) { this[name] = fn; } };
         const label = {};
         let refresh;
-        let serverState = state;
+        let serverState = state === 'partial' ? 'failed' : state;
         let resolveStatus;
         const status = new Promise(resolve => { resolveStatus = resolve; });
         const notice = {
@@ -642,7 +693,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
                 return { ok: !['404', '503'].includes(state), json: async () => {
                     if (state === 'invalid-json') throw new SyntaxError('synthetic JSON');
                     return { id: state === 'wrong-id' ? 'other-job' : 'job',
-                        recovery: { chatIdentity: { chatId: 'synthetic-chat' } },
+                        recovery: { chatIdentity: { chatId: 'synthetic-chat' }, hasPartialReply: state === 'partial' },
                         state: ['cleared', 'replaced'].includes(state) ? 'completed' : serverState };
                 } };
             },
@@ -781,6 +832,7 @@ test('an empty Google 503 shows once without offering to discard or obscuring an
         vm.runInContext([
             declaration(source, 'export async function consumeChatCompletionStream('),
             declaration(openai, 'function isGoogle503('), declaration(openai, 'function formatProviderErrorMessage('),
+            declaration(openai, 'function isFailedGooglePartial('),
             declaration(openai, 'export function tryParseStreamingError('), declaration(openai, 'async function sendOpenAIRequest('),
             script.slice(onError, script.indexOf('\n}', onError)),
             declaration(script, 'function isGenerationRecoveryApplied('), declaration(script, 'async function findGenerationRecoveryForCurrentChat('),
@@ -878,6 +930,25 @@ function setupRecoveryConflict() {
     const pending = { generationId: 'job', state: 'completed', chatIdentity: {} };
     return { context, pending, replies: () => replies };
 }
+
+test('changed-chat recovery previews only a verified failed Google answer from HTTP 502', async () => {
+    const { context, pending, replies } = setupRecoveryConflict();
+    Object.assign(pending, { state: 'failed', stream: false, hasPartialReply: true });
+    Object.assign(context, {
+        readGenerationJson: response => response.json(),
+        fetchGenerationResponse: async url => url.endsWith('/result')
+            ? Response.json(failedGoogleResult, { status: 502 }) : Response.json({}),
+    });
+    vm.runInContext([declaration(script, 'function interruptedReplyText('),
+        declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'export async function readRecoveredGeneration('),
+        declaration(script, 'export function extractMessageFromData(')].join('\n'), context);
+    await context.resolveGenerationConflict(pending);
+    assert.deepEqual(replies(), ['Hello']);
+    for (const data of [{ ...failedGoogleResult, x_sillytavern: {} }, { ...failedGoogleResult, choices: [] }]) {
+        context.fetchGenerationResponse = async () => Response.json(data, { status: 502 });
+        await assert.rejects(context.readRecoveredGeneration(pending), /unavailable/);
+    }
+});
 
 test('conflict recovery retries unreadable or incomplete output and only discards empty output after confirmation', async () => {
     const { context, pending } = setupRecoveryConflict();

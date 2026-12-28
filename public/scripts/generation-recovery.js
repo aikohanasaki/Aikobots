@@ -75,6 +75,7 @@ export function normalizePendingGeneration(value, now = Date.now()) {
         startedAt: Number.isFinite(Number(value.startedAt)) ? Number(value.startedAt) : createdAt,
         stream: value.stream !== false,
         canMultiSwipe: Boolean(value.canMultiSwipe),
+        ...(value.state === 'failed' && value.hasPartialReply === true ? { hasPartialReply: true } : {}),
         ...(typeof value.chatCompletionSource === 'string' && /^[a-z_]+$/.test(value.chatCompletionSource) ? { chatCompletionSource: value.chatCompletionSource } : {}),
         ...(value.model === null || (typeof value.model === 'string' && value.model.length <= 1024) ? { model: value.model } : {}),
         serverRequestId: typeof value.serverRequestId === 'string' ? value.serverRequestId : '',
@@ -103,7 +104,7 @@ export function isSameGenerationRecoveryChatIdentity(recoveryIdentity, currentId
 
 /** Returns whether a recovery job has reached a terminal state with no output left to apply. */
 export function isTerminalGenerationRecovery(record) {
-    return record?.state === 'failed' || record?.state === 'cancelled';
+    return (record?.state === 'failed' && !record.hasPartialReply) || record?.state === 'cancelled';
 }
 
 /** Finds older failed recoveries superseded by a successful chat mutation. */
@@ -113,6 +114,7 @@ export function getSupersededFailedGenerationIds(successfulRecovery, recoveries 
     }
     return recoveries
         .filter(recovery => recovery?.state === 'failed'
+            && !recovery.hasPartialReply
             && recovery.generationId !== successfulRecovery.generationId
             && Number(recovery.createdAt) <= Number(successfulRecovery.createdAt)
             && isSameGenerationRecoveryChatIdentity(recovery.chatIdentity, successfulRecovery.chatIdentity))

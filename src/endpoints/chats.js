@@ -4798,7 +4798,7 @@ async function decideGenerationRecovery(request, filePath, handle) {
     try {
         await request.activeSessionOperation?.assertAllowed();
         const job = getGenerationJob(id, handle);
-        if (!job?.recovery || job.state !== 'completed') throw new ChatMutationError(409, 'recovery_unavailable');
+        if (!job?.recovery || (job.state !== 'completed' && !job.recovery.hasPartialReply)) throw new ChatMutationError(409, 'recovery_unavailable');
         const header = getChatHeader(db);
         assertSupportedChatStorage(header);
         const revision = getChatRevision(header);

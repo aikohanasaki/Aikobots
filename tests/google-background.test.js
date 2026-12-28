@@ -96,6 +96,35 @@ it('keeps Flex on explicit foreground fallback and never exposes raw inputs', as
     expect(JSON.stringify(current()).includes('synthetic-private')).toBe(false);
 });
 
+it('retains only the failed non-streaming answer after lookup and reopening the job store', async () => {
+    const complete = jest.fn();
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created)).mockResolvedValueOnce(json({
+        ...completed, status: 'failed', error: { message: 'synthetic provider error' },
+        steps: [
+            { type: 'model_output', content: [{ type: 'text', text: 'previous answer' }] },
+            ...completed.steps,
+            { type: 'thought', summary: [{ type: 'text', text: 'synthetic thought' }] },
+            { type: 'function_call', name: 'synthetic tool' },
+        ],
+    }));
+    await runGoogleJob({ ...options, conversation: { complete }, fetchImpl });
+    closeGenerationJobStore();
+    expect(current().state).toBe('failed');
+    expect(current().result).toEqual({
+        error: { message: 'Generation failed.' }, x_sillytavern: { googleStatus: 'failed' },
+        choices: [{ message: { content: 'Hello' } }],
+    });
+    expect(complete).not.toHaveBeenCalled();
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'GET']);
+});
+
+it.each(['failed', 'cancelled'])('does not offer a thought or whitespace as a %s reply', async status => {
+    const steps = [{ type: 'thought', summary: [{ type: 'text', text: 'thought' }] },
+        { type: 'model_output', content: [{ type: 'text', text: '   ' }] }];
+    await runGoogleJob({ ...options, fetchImpl: async () => json({ ...created, status, steps }) });
+    expect(current().result).toEqual({ error: { message: 'Generation failed.' }, x_sillytavern: { googleStatus: status } });
+});
+
 const unavailable = () => new Response('{"error":{}}', { status: 503, headers: { 'Retry-After': '0' } });
 
 /** Make native GET deadlines follow the same clock as the job watchdog. */
