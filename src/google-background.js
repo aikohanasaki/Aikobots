@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { setTimeout as wait } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import fetch from 'node-fetch';
 import { createGoogleGenerationFetch } from './google-generation-retry.js';
 import { fromGoogleInteraction, isGoogleUnavailable, isGoogleInteractionsUnsupported } from './google-interactions.js';
@@ -12,6 +12,7 @@ const done = 'data: [DONE]';
 const block = value => 'data: ' + JSON.stringify(value);
 const output = parts => block({ candidates: [{ content: { parts } }] });
 const failed = { error: { message: 'Generation failed.' } };
+const stopTimeoutMs = 25000;
 
 /** Reconstruct only published model parts, ignoring application metadata and progress. */
 function savedParts(id, handle) {
@@ -72,7 +73,7 @@ async function* googleEvents(response) {
  * Only a committed legacy fallback returns { kind: 'legacy', attempt } to continue the retry budget.
  */
 export async function runGoogleJob({ id, handle, key, version, body, headers, secretId, metadata, conversation,
-    existing, manual = false, fetchImpl = fetch, retryLimit = 0, cacheUsage }) {
+    existing, manual = false, fetchImpl = fetch, wait = delay, retryLimit = 0, cacheUsage }) {
     let job = existing || beginGoogleJob(id, handle, {
         keyTag: keyTag(key, id), version, model: body.model, tier: body.service_tier, stream: body.stream,
         secretId, metadata, retryLimit,
@@ -129,7 +130,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             const lease = owner();
             stopping ||= !!lease?.stop;
             if (stopping) stoppingAt ??= Date.now();
-            if (!lease || Date.now() >= deadline || (stopping && (job.mode === 'foreground' || Date.now() - stoppingAt >= 25000))
+            if (!lease || Date.now() >= deadline || (stopping && (job.mode === 'foreground' || Date.now() - stoppingAt >= stopTimeoutMs))
                 || (!creating && (handingOff() || (stopping && !cancelling)))) controller.abort();
             if (lease && Date.now() - lastHeartbeat >= 15000) {
                 save({ heartbeat: Date.now() });
@@ -346,15 +347,20 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         if (!owner()) return;
         if (owner()?.stop && job.interactionId) {
             cancelling = true;
+            // Stop may already have aborted the lookup. Bound cancellation independently.
+            const cancelDeadline = Math.min(deadline, Date.now() + stopTimeoutMs);
             let cancelAccepted;
-            while (Date.now() < deadline && !handingOff() && owner()) {
+            while (!handingOff() && owner()) {
+                const remaining = cancelDeadline - Date.now();
+                if (remaining <= 0) break;
                 try {
                     const url = base + '/' + encodeURIComponent(job.interactionId);
-                    const opts = { headers: auth, redirect: 'error', signal: AbortSignal.timeout(Math.min(10000, Math.max(1, deadline - Date.now()))) };
+                    const opts = { headers: auth, redirect: 'error', signal: AbortSignal.timeout(Math.min(10000, remaining)) };
                     if (cancelAccepted === undefined) {
                         const cancel = await fetchImpl(url + '/cancel', { ...opts, method: 'POST' });
                         cancelAccepted = cancel.ok;
                         cancel.body?.destroy();
+                        if (Date.now() >= cancelDeadline) break;
                     }
                     const check = await fetchImpl(url, { ...opts, method: 'GET' });
                     if (check.ok) {
@@ -370,8 +376,9 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                         break;
                     }
                 } catch { break; }
-                if (manual || handingOff()) break;
-                await wait(Math.min(3000, Math.max(0, deadline - Date.now())));
+                const pause = Math.min(3000, cancelDeadline - Date.now());
+                if (manual || handingOff() || pause <= 0) break;
+                await wait(pause);
             }
         }
         if (owner() && handingOff()) {

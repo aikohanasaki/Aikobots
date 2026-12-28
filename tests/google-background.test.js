@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Response } from 'node-fetch';
 import { runGoogleJob, missingGoogleParts } from '../src/google-background.js';
-import { beginGoogleJob, checkpointGoogleJob, claimGoogleJob, closeGenerationJobStore, createGenerationJob,
+import { beginGoogleJob, checkpointGoogleJob, claimGoogleJob, claimScheduledGenerationJob, closeGenerationJobStore, createGenerationJob,
     getGenerationEventsAfter, getGenerationJob, listActiveGenerationJobs, markGenerationJobRunning, pendingGoogleJobs,
     requestGenerationCancellation } from '../src/generation-job-store.js';
 
@@ -224,6 +224,8 @@ it.each(['Stop', 'takeover', 'deadline'])('still aborts the resumed body on %s',
     expect(body.destroyed).toBe(true);
     if (reason === 'Stop') {
         expect(fetchImpl.mock.calls[3][0]).toMatch(/test-id\/cancel$/);
+        expect(fetchImpl.mock.calls[3][1].signal.aborted).toBe(false);
+        expect(fetchImpl.mock.calls[4][1].signal.aborted).toBe(false);
         expect(current().state).toBe('cancelled');
     } else {
         expect(fetchImpl).toHaveBeenCalledTimes(3);
@@ -281,6 +283,30 @@ it('interrupts the creation retry timer on Stop without resubmitting or leaving 
     await task;
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(current().state).toBe('cancelled');
+});
+
+it.each(['in_progress', 'stalled'])('releases the slot after 25 seconds of %s cancellation checks', async status => {
+    useJobClock();
+    const start = Date.now();
+    const fetchImpl = jest.fn().mockImplementationOnce(async () => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        return json(created);
+    }).mockResolvedValueOnce(json({})).mockImplementation(async (_, { signal }) => {
+        if (status === 'stalled' && Date.now() - start === 24000) {
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        }
+        return json(created);
+    });
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const task = runGoogleJob({ ...options, fetchImpl, wait });
+    await jest.advanceTimersByTimeAsync(24999);
+    expect(current().state).toBe('cancel_requested');
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST', ...Array(9).fill('GET')]);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(current()).toMatchObject({ state: 'deferred', google: { status: 'unverified' } });
+    await task;
+    createGenerationJob({ id: 'next', userHandle: handle, requestFingerprint: 'next' });
+    expect(claimScheduledGenerationJob('next', handle, {}).claimed).toBe(true);
 });
 
 it.each([500, 503])('does not repeat cancellation or verification after HTTP %i', async status => {
