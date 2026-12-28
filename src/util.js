@@ -486,18 +486,31 @@ export function generateTimestamp() {
 export function removeOldBackups(directory, prefix, limit = null) {
     const MAX_BACKUPS = limit ?? Number(getConfigValue('backups.common.numberOfBackups', 50, 'number'));
 
-    let files = fs.readdirSync(directory).filter(f => f.startsWith(prefix));
+    const files = fs.readdirSync(directory).filter(f => f.startsWith(prefix));
     if (files.length > MAX_BACKUPS) {
-        files = files.map(f => path.join(directory, f));
-        files.sort((a, b) => fs.statSync(a).mtimeMs - fs.statSync(b).mtimeMs);
+        const fileStats = [];
+        for (const file of files) {
+            const fullPath = path.join(directory, file);
+            const stat = fs.statSync(fullPath, { throwIfNoEntry: false });
+            if (stat) {
+                fileStats.push({ fullPath, mtimeMs: stat.mtimeMs });
+            }
+        }
+        fileStats.sort((a, b) => a.mtimeMs - b.mtimeMs);
 
-        while (files.length > MAX_BACKUPS) {
-            const oldest = files.shift();
+        while (fileStats.length > MAX_BACKUPS) {
+            const oldest = fileStats.shift();
             if (!oldest) {
                 break;
             }
 
-            fs.unlinkSync(oldest);
+            try {
+                fs.unlinkSync(oldest.fullPath);
+            } catch (error) {
+                if (error?.code !== 'ENOENT') {
+                    throw error;
+                }
+            }
         }
     }
 }
