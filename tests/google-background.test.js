@@ -233,6 +233,16 @@ it.each(['Stop', 'takeover', 'deadline'])('still aborts the resumed body on %s',
     }
 });
 
+it('fails the job when HTTP 503 retries are exhausted before an interaction ID is assigned', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(unavailable());
+    await runGoogleJob({ ...options, retryLimit: 1, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST']);
+    expect(current()).toMatchObject({
+        state: 'failed',
+        result: { error: { code: 'GOOGLE_503_EXHAUSTED', upstream_status: 503, retry_count: 1 } },
+    });
+});
+
 it('shares the configured 503 budget across submission and lookup without replaying an accepted prompt', async () => {
     const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(created))
         .mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(json(completed));
