@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import fetch from 'node-fetch';
 import { createGoogleGenerationFetch } from './google-generation-retry.js';
-import { fromGoogleInteraction, isGoogleUnavailable } from './google-interactions.js';
+import { fromGoogleInteraction, isGoogleUnavailable, isGoogleInteractionsUnsupported } from './google-interactions.js';
 import { beginGoogleJob, checkpointGoogleJob, getGenerationEventsAfter, googleOwnerState } from './generation-job-store.js';
 import { generationShutdown } from './generation-drain.js';
 
@@ -287,7 +287,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 reset = true;
                 continue;
             }
-            if ([400,404,501].includes(response.status) && /interactions?[^.]{0,80}(?:not supported|unsupported|not found)/i.test(message)) {
+            if (isGoogleInteractionsUnsupported(response.status, message)) {
                 const attempt = job.googleRetry?.attempt ?? 0;
                 save({}, [], 'fallback');
                 return { kind: 'legacy', attempt };

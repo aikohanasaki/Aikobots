@@ -104,7 +104,7 @@ import {
     getWebTokenizer,
 } from '../tokenizers.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
-import { requiresLegacyGoogleApi, toGoogleInteraction, fromGoogleInteraction, streamGoogleInteraction } from '../../google-interactions.js';
+import { requiresLegacyGoogleApi, toGoogleInteraction, fromGoogleInteraction, streamGoogleInteraction, isGoogleInteractionsUnsupported } from '../../google-interactions.js';
 import { prepareGoogleConversation } from '../../google-conversation-state.js';
 import { createGoogleGenerationFetch, parseRetryAfterHeader } from '../../google-generation-retry.js';
 import {
@@ -1613,7 +1613,7 @@ async function sendMakerSuiteRequest(request, onRetry) {
             } else if (!result.ok) {
                 // Only a definitive unsupported endpoint/model/feature response can retry.
                 const error = await result.clone().json().catch(() => null);
-                const unsupported = [400, 404, 501].includes(result.status) && /(?:interactions?[^.]{0,80}(?:not supported|unsupported|not found)|(?:method|endpoint)[^.]{0,80}(?:not supported|not found)|(?:model|feature)[^.]{0,80}(?:not supported|unsupported))/i.test(String(error?.error?.message || ''));
+                const unsupported = isGoogleInteractionsUnsupported(result.status, String(error?.error?.message || ''));
                 if (!unsupported) return createProviderJsonResult({ error: { message: 'Google Interactions request failed.' } }, { status: result.status, ok: false });
                 // The original Gemini body is intact; retry once through generateContent.
             } else if (stream) {

@@ -264,8 +264,26 @@ it.each([500, 503])('does not repeat cancellation or verification after HTTP %i'
     expect(current()).toMatchObject({ state: 'deferred', google: { status: 'unverified' } });
 });
 
-it('never repeats a 499 with no ID', async () => {
-    const fetchImpl = jest.fn().mockResolvedValue(new Response('', { status: 499 }));
+it.each([
+    [400, 'Model is not supported'],
+    [501, 'Endpoint not supported'],
+    [404, 'Method not found'],
+    [400, 'Feature unsupported'],
+    [400, 'Interactions not supported'],
+])('commits legacy fallback for HTTP %i %s', async (status, message) => {
+    const fetchImpl = jest.fn().mockResolvedValue(new Response(JSON.stringify({ error: { message } }), { status }));
+    await expect(runGoogleJob({ ...options, fetchImpl })).resolves.toEqual({ kind: 'legacy', attempt: 0 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current().state).toBe('running');
+    expect(current().google?.managed).toBeFalsy();
+});
+
+it.each([
+    [499, ''],
+    [499, '{"error":{"message":"Model is not supported"}}'],
+    [501, '{"error":{"message":"Request outcome unknown"}}'],
+])('defers HTTP %i with no ID and no definitive rejection (%s)', async (status, payload) => {
+    const fetchImpl = jest.fn().mockResolvedValue(new Response(payload, { status }));
     await runGoogleJob({ ...options, fetchImpl });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(current().state).toBe('deferred');

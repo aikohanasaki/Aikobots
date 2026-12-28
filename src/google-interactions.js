@@ -83,6 +83,12 @@ export function fromGoogleInteraction(interaction) {
     };
 }
 
+/** Recognize explicit Interactions rejections eligible for generateContent fallback. */
+export function isGoogleInteractionsUnsupported(status, message) {
+    return [400, 404, 501].includes(status)
+        && /(?:interactions?[^.]{0,80}(?:not supported|unsupported|not found)|(?:method|endpoint)[^.]{0,80}(?:not supported|not found)|(?:model|feature)[^.]{0,80}(?:not supported|unsupported))/i.test(message);
+}
+
 /** Recognize Google's explicit stream equivalent of HTTP 503. */
 export function isGoogleUnavailable(failure) {
     return failure?.code === 'service_unavailable' || Number(failure?.code) === 503 || failure?.status === 'UNAVAILABLE';
