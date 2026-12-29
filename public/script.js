@@ -10479,10 +10479,12 @@ class StreamingProcessor {
 
     async onErrorStreaming(error = null) {
         const preserveDetachedGeneration = Boolean(this.generator?.generationId);
+        const cancelled = preserveDetachedGeneration && error?.code === 'generation_cancelled';
         const parkedDetachedGeneration = error?.generationParked === true || this.abortController.signal.reason?.generationParked === true;
         this.detachedRecoveryPending = preserveDetachedGeneration;
         this.detachedRecoveryParked = parkedDetachedGeneration;
-        if (preserveDetachedGeneration && !parkedDetachedGeneration && this.generator?.generationId) {
+        this.detachedRecoveryCancelled = cancelled;
+        if (preserveDetachedGeneration && !parkedDetachedGeneration && !cancelled && this.generator?.generationId) {
             pauseGenerationRecovery(this.generator.generationId, {
                 unreadable: error?.generationResponseUnreadable === true,
                 emptyGoogle503: error?.google503 && this.hasNoStreamOutput(),
@@ -11869,6 +11871,10 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
                 getMessage = t`Claude refused this request.`;
                 streamingProcessor.result = getMessage;
             }
+            if (streamingProcessor?.detachedRecoveryCancelled) {
+                streamingProcessor = null;
+                return;
+            }
             if (streamingProcessor?.detachedRecoveryPending) {
                 deferTemporaryGenerationAttempt(temporaryGenerationAttempt, streamingProcessor.generator?.generationId);
                 const parkedDetachedGeneration = streamingProcessor.detachedRecoveryParked;
@@ -12311,7 +12317,7 @@ function isGenerationRecoveryApplied(record) {
 }
 
 /** Verify omitted jobs individually. Discovery is capped and can race admission. */
-async function findGenerationRecoveryForCurrentChat() {
+async function findGenerationRecoveryForCurrentChat(generationId = null) {
     const currentIdentity = getGenerationRecoveryChatIdentity();
     if (!currentIdentity.chatId) return null;
     const matches = record => isSameGenerationRecoveryChatIdentity(record.chatIdentity, currentIdentity);
@@ -12320,19 +12326,22 @@ async function findGenerationRecoveryForCurrentChat() {
         retryRecoveryDiscovery = true;
         return null;
     }
-    const candidates = recoveries.filter(matches);
+    const selected = record => (!generationId || record.generationId === generationId) && matches(record);
+    const candidates = recoveries.filter(selected);
     for (const job of candidates) pendingGenerationAdmissions.delete(job.generationId);
     const cancelling = new Set(listPendingGenerationCancellations());
-    for (const local of listPendingGenerations().filter(matches)) {
-        const id = local.generationId;
+    const locals = listPendingGenerations().filter(selected);
+    const ids = generationId ? [generationId] : locals.map(record => record.generationId);
+    for (const id of ids) {
         if (cancelling.has(id) || candidates.some(job => job.generationId === id)) continue;
-        const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${id}`, {
+        const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${encodeURIComponent(id)}`, {
             headers: getRequestHeaders(), cache: 'no-store',
         }).catch(() => null);
         if (!response?.ok) {
             // Only an in-memory admission can retry the exact original request.
-            if (response?.status === 404 && pendingGenerationAdmissions.has(id)) candidates.push(local);
-            else if (response?.status !== 404 || Date.now() - local.createdAt < 30000) retryRecoveryDiscovery = true;
+            const local = locals.find(record => record.generationId === id);
+            if (response?.status === 404 && local && pendingGenerationAdmissions.has(id)) candidates.push(local);
+            else if (response?.status !== 404 || (local && Date.now() - local.createdAt < 30000)) retryRecoveryDiscovery = true;
             continue;
         }
         const job = await response.json().catch(() => null);
@@ -12340,7 +12349,7 @@ async function findGenerationRecoveryForCurrentChat() {
             retryRecoveryDiscovery = true;
             continue;
         }
-        if (job.resolved_at > 0 || job.recovery === null) {
+        if (job.resolved_at > 0 || job.recovery === null || job.state === 'cancelled') {
             clearPendingGeneration(id);
             continue;
         }
@@ -12355,7 +12364,8 @@ async function findGenerationRecoveryForCurrentChat() {
     // An already reported empty failure must not hide a later reply, including partial output.
     const emptyFailure = job => job.state === 'failed' && !job.hasPartialReply;
     const pending = candidates.sort((a, b) => Number(emptyFailure(a)) - Number(emptyFailure(b)) || a.createdAt - b.createdAt)
-        .find(job => pausedGenerationRecoveries.get(job.generationId) !== false && !listPendingGenerationCancellations().includes(job.generationId));
+        .find(job => job.state !== 'cancelled' && pausedGenerationRecoveries.get(job.generationId) !== false
+            && !listPendingGenerationCancellations().includes(job.generationId));
     return pending ? savePendingGeneration(pending) ?? pending : null;
 }
 
@@ -12435,7 +12445,7 @@ async function resolveGenerationConflict(pending) {
         return;
     }
     if ((pending.state !== 'completed' && !pending.hasPartialReply) || hasActiveMessageEditSession()) {
-        setTimeout(() => { if (current()) void resumePendingGenerationForCurrentChat(); }, 3000);
+        setTimeout(() => { if (current()) void resumePendingGenerationForCurrentChat({ generationId }); }, 3000);
         return;
     }
     if (await flushDebouncedChatSave() !== CHAT_SAVE_RESULT.SAVED || !current() || !isChatSynchronized()) return;
@@ -12543,6 +12553,7 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
     const current = () => !isActiveSessionLocked && pausedGenerationRecoveries.get(generationId) === notice;
     let deferred = false;
     let actionable = true;
+    let refreshTimer;
     const retry = notice.find('.toast-message');
     retry.attr({ 'aria-live': 'polite', 'aria-atomic': 'true', tabindex: 0, role: 'button' }).on('click.generationRecovery', () => {
         if (!current() || !actionable) return;
@@ -12589,12 +12600,17 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
     /** Follow this paused job until it settles or its notification closes. */
     async function refreshStatus() {
         if (!current()) return;
+        if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+        const scheduleRefresh = () => { refreshTimer = setTimeout(refreshStatus, 3000); };
         try {
             const response = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${encodeURIComponent(generationId)}`, {
                 headers: getRequestHeaders(),
                 cache: 'no-store',
             });
-            if (!response.ok) return;
+            if (!response.ok) {
+                if (deferred && !actionable && response.status !== 404) scheduleRefresh();
+                return;
+            }
             const job = await response.json();
             if (job?.id !== generationId || !current()) return;
             chatLabel.textContent = job.recovery?.chatIdentity?.chatId || '';
@@ -12639,9 +12655,11 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                 && (job.state !== 'failed' || job.recovery?.hasPartialReply);
             if (actionable) retry.attr({ tabindex: 0, role: 'button' });
             else retry.removeAttr('tabindex').attr('role', 'status');
-            if (!completed && !deferred) setTimeout(refreshStatus, 3000);
+            const checking = deferred && job.google?.managed && !job.google.canCheck && job.google.status !== 'submission_unconfirmed';
+            if (!completed && (!deferred || checking)) scheduleRefresh();
         } catch {
             // Delivery failure cannot establish whether the provider job stopped.
+            if (current() && deferred && !actionable) scheduleRefresh();
         }
     }
     void refreshStatus();
@@ -12654,8 +12672,11 @@ async function resumePendingGenerationForCurrentChat({ retry = false, refreshed 
     }
 
     const recoveryTask = (async () => {
-        const pending = await findGenerationRecoveryForCurrentChat();
-        if (generationId && pending?.generationId !== generationId) return;
+        const pending = await findGenerationRecoveryForCurrentChat(generationId);
+        if (generationId && pending?.generationId !== generationId) {
+            if (pausedGenerationRecoveries.get(generationId)) toastr.warning(t`Could not refresh generation jobs. Try Refresh again.`);
+            return;
+        }
         if (!isChatSynchronized() || !pending || streamingProcessor || is_send_press || isActiveSessionLocked
             || !isSameGenerationRecoveryChatIdentity(pending.chatIdentity, getGenerationRecoveryChatIdentity())) {
             return;

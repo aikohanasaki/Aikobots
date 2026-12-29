@@ -154,10 +154,17 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             if (job.stream && job.metadata && !owner()?.stop) save({}, [block({ x_sillytavern: job.metadata })]);
         }
     }
+    /** A validated terminal status settles Stop without publishing the reply. */
+    function confirmStopped(status) {
+        if (!['cancelled', 'completed', 'failed', 'incomplete', 'requires_continuation'].includes(status)) return false;
+        save({ status: status === 'cancelled' ? 'cancelled' : 'ended' }, job.stream ? [done] : [], 'cancelled');
+        return true;
+    }
+
     /** A completed SSE envelope may still carry a partial or paused status. */
     function finish(interaction, streamed = false) {
         accept(interaction, job.mode);
-        if (owner()?.stop) return false;
+        if (owner()?.stop) return confirmStopped(interaction.status);
         const status = interaction.status;
         if (status === 'in_progress') return false;
         if (!['completed', 'incomplete', 'requires_action', 'requires_continuation', 'failed', 'cancelled'].includes(status)) {
@@ -171,7 +178,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             .filter(step => ['model_output', 'thought'].includes(step.type));
         const reply = fromGoogleInteraction({ steps, usage: interaction.usage });
         let parts = reply.responseContent.parts;
-        if (!parts.length && (streamed || status === 'requires_action')) parts = saved;
+        if (!parts.length && (streamed || status === 'requires_action' || status === 'failed')) parts = saved;
         const suffix = missingGoogleParts(saved, parts);
         if (!suffix || parts.some(part => typeof part.text !== 'string')) {
             defer('mismatch');
@@ -196,6 +203,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         // Stream replay reads the validated parts from events, even when the final SSE envelope omitted them.
         const hasPartialReply = job.stream && status === 'failed' && parts.some(part => !part.thought && part.text.trim());
         save({ status, hasPartialReply }, job.stream ? [...blocks, done] : [], success ? 'completed' : 'failed', job.stream ? null : result);
+        if (job.status !== status) return true;
         const tokens = interaction.usage?.total_cached_tokens;
         if (success && Number.isSafeInteger(tokens) && cacheUsage && job.metadata?.promptSnapshotKey) {
             void cacheUsage(tokens).catch(() => {});
@@ -223,6 +231,9 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 }
                 if (!job.interactionId) throw new Error('Missing interaction ID.');
                 if (event.event_type === 'interaction.completed') return finish(event.interaction, true);
+                if (event.event_type === 'interaction.failed' && event.interaction?.status === 'failed' && owner()?.stop) {
+                    return finish(event.interaction, true);
+                }
                 if (event.event_type === 'error' || event.event_type === 'interaction.failed') return false;
                 if (event.event_id && job.cursor === event.event_id) continue;
                 const changes = {};
@@ -255,6 +266,10 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
     /** Share HTTP and pre-acceptance stream retries. Stop can interrupt this wait safely. */
     async function retryCreation(response) {
         creating = false;
+        if (owner()?.stop) {
+            confirmStopped('failed');
+            return false;
+        }
         if (await fetchGoogle.retry(response.headers.get('retry-after'))) return true;
         const failure = { error: { message: 'Google AI Studio is temporarily unavailable. Please try again manually.',
             code: job.stream ? 'GOOGLE_STREAM_UNAVAILABLE' : 'GOOGLE_503_EXHAUSTED', upstream_status: 503,
@@ -286,11 +301,18 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             }
             const payload = await response.json().catch(() => null);
             if (payload?.id || payload?.interaction?.id) {
-                accept(payload.interaction || payload, background ? 'background' : 'foreground');
-                return false;
+                const interaction = payload.interaction || payload;
+                accept(interaction, background ? 'background' : 'foreground');
+                return owner()?.stop ? confirmStopped(interaction.status) : false;
             }
             const error = payload?.error;
             const message = String(error?.message || '');
+            const rejected = [400, 401, 403, 404, 429].includes(response.status);
+            const unsupported = isGoogleInteractionsUnsupported(response.status, message);
+            if (owner()?.stop) {
+                if (rejected || unsupported || response.status === 503) return confirmStopped('failed');
+                return false;
+            }
             if (response.status === 400 && background && /background/i.test(message)
                 && /not supported|unsupported|incompatible|not allowed/i.test(message)) {
                 background = false;
@@ -303,7 +325,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 reset = true;
                 continue;
             }
-            if (isGoogleInteractionsUnsupported(response.status, message)) {
+            if (unsupported) {
                 const attempt = job.googleRetry?.attempt ?? 0;
                 save({}, [], 'fallback');
                 return { kind: 'legacy', attempt };
@@ -312,7 +334,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 if (await retryCreation(response)) continue;
                 return true;
             }
-            if ([400,401,403,404,429].includes(response.status)) {
+            if (rejected) {
                 save({ status: 'failed' }, job.stream ? [block(failed), done] : [], 'failed', failed);
                 return true;
             }
@@ -360,7 +382,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             await wait(POLL_MS, undefined, { signal: controller.signal }).catch(() => {});
         }
         if (!owner()) return;
-        if (owner()?.stop && job.interactionId) {
+        if (owner()?.stop && job.interactionId && !handingOff() && !verification.signal.aborted) {
             cancelling = true;
             const url = base + '/' + encodeURIComponent(job.interactionId);
             const opts = { headers: auth, redirect: 'error' };
@@ -383,10 +405,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                     }
                     const result = await check.json();
                     accept(result, job.mode);
-                    if (['cancelled', 'completed', 'failed', 'incomplete', 'requires_continuation'].includes(result.status)) {
-                        save({ status: result.status === 'cancelled' ? 'cancelled' : 'ended' }, job.stream ? [done] : [], 'cancelled');
-                        return;
-                    }
+                    if (confirmStopped(result.status)) return;
                     if (manual || result.status !== 'in_progress') break;
                     await wait(POLL_MS, undefined, { signal: verification.signal });
                 }

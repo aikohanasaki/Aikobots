@@ -97,6 +97,43 @@ it.each([
     expect(job.google).not.toHaveProperty('hasPartialReply');
 });
 
+it.each([false, true])('reconciles paused output across restart and manual checks (stream %s)', async streaming => {
+    const jobId = 'paused';
+    createGenerationJob({ id: jobId, userHandle: handle, requestFingerprint: 'paused', recovery: {
+        type: 'normal', chatIdentity: { chatId: 'synthetic' }, stream: streaming, createdAt: Date.now(), startedAt: Date.now(),
+        anchorMessageUuid: '11111111-1111-4111-8111-111111111111', outputMessageUuid: '22222222-2222-4222-8222-222222222222',
+    } });
+    markGenerationJobRunning(jobId, handle);
+    const paused = { ...completed, status: 'requires_action' };
+    await runGoogleJob({ ...options, id: jobId, body: { ...options.body, stream: streaming }, fetchImpl: async () => streaming
+        ? stream({ event_type: 'interaction.created', interaction: created }, { event_type: 'interaction.completed', interaction: paused })
+        : json(paused) });
+    closeGenerationJobStore();
+    const check = async response => {
+        const existing = claimGoogleJob(jobId, handle, Date.now(), 'check');
+        await runGoogleJob({ ...options, id: jobId, existing, purpose: 'check', fetchImpl: async () => json(response) });
+        return getGenerationJob(jobId, handle);
+    };
+    const answer = text => ({ ...paused, steps: [{ type: 'model_output', content: [{ type: 'text', text }] }] });
+    expect((await check(paused)).google.status).toBe('requires_action');
+    expect((await check(answer('Hello world'))).google.status).toBe('requires_action');
+    for (const text of ['Hello', 'Different']) {
+        const job = await check({ ...answer(text), status: 'failed' });
+        expect(job).toMatchObject({ state: 'deferred', google: { status: 'mismatch' } });
+    }
+    const job = await check({ ...created, status: 'failed' });
+    expect(job).toMatchObject({ state: 'failed', recovery: { hasPartialReply: true } });
+    if (streaming) {
+        const blocks = getGenerationEventsAfter(jobId, handle, 0).events;
+        const parts = blocks.filter(e => e.eventBlock.includes('candidates'))
+            .map(e => JSON.parse(e.eventBlock.slice(6)).candidates[0].content.parts[0].text);
+        expect(parts.join('')).toBe('Hello world');
+    } else {
+        expect(job.result.choices[0].message.content).toBe('Hello world');
+        expect(job.result.error).toBeDefined();
+    }
+});
+
 it('resumes with the committed opaque cursor and ignores a replayed delta', async () => {
     const delta = { event_type: 'step.delta', index: 0, delta: { text: 'Hel' }, event_id: 'a/b' };
     const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
@@ -493,6 +530,52 @@ it('fences a stale submission without an ID and allows only its owner to release
     expect(requestGenerationCancellation(id, handle, 'release').google.status).toBe('locally_released');
     expect(requestGenerationCancellation(id, handle, 'release').state).toBe('cancelled');
     expect(checkpointGoogleJob(id, handle, first, { interactionId: created.id })).toBe(false);
+});
+
+it('hands off Stop before dispatch when shutdown interrupts a lookup', async () => {
+    const { generationShutdown } = await import('../src/generation-drain.js');
+    useJobClock();
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created)).mockImplementationOnce(async (_, { signal }) => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        generationShutdown.draining = true;
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        signal.throwIfAborted();
+    }).mockResolvedValueOnce(json({})).mockResolvedValueOnce(json({ ...created, status: 'cancelled' }));
+    try {
+        const task = runGoogleJob({ ...options, fetchImpl });
+        await jest.advanceTimersByTimeAsync(250);
+        await task;
+    } finally { generationShutdown.draining = false; }
+    const existing = claimGoogleJob(id, handle, Date.now() - 45000);
+    expect(existing.cancelDispatched).toBeUndefined();
+    await runGoogleJob({ ...options, existing, fetchImpl });
+    expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'GET', 'POST', 'GET']);
+    expect(current().google.status).toBe('cancelled');
+});
+
+it.each([
+    [400, 'ended'], [503, 'ended'], [500, 'submission_unconfirmed'], ['completed', 'ended'], ['cancelled', 'cancelled'],
+])('handles late creation outcome %s after Stop', async (outcome, status) => {
+    const fetchImpl = jest.fn(async () => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        return typeof outcome === 'number' ? new Response('{}', { status: outcome }) : json({ ...completed, status: outcome });
+    });
+    const conversation = { complete: jest.fn() };
+    await runGoogleJob({ ...options, fetchImpl, conversation, retryLimit: 2 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current().google).toMatchObject({ status, holdsSlot: outcome === 500 });
+    expect(current().result).toBeNull();
+    expect(conversation.complete).not.toHaveBeenCalled();
+});
+
+it('settles Stop on an explicit streaming rejection without starting a retry', async () => {
+    const fetchImpl = jest.fn(async () => {
+        requestGenerationCancellation(id, handle, 'user_stop');
+        return stream({ event_type: 'error', error: { code: 'service_unavailable' } });
+    });
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl, retryLimit: 2 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current()).toMatchObject({ state: 'cancelled', google: { status: 'ended', holdsSlot: false } });
 });
 
 it('allows an ID after 25 seconds and uses independent cancellation and verification timers', async () => {

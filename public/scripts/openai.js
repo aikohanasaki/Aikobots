@@ -1764,9 +1764,11 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
                     data.error.message = t`Generation could not start. Check the chat and try again.`;
             }
         }
-        const message = formatProviderErrorMessage(data.error, response.statusText || `HTTP ${response.status}`);
+        const cancelled = data.error.code === 'generation_cancelled';
+        const message = cancelled ? t`Generation was cancelled.` : formatProviderErrorMessage(data.error, response.statusText || `HTTP ${response.status}`);
         !quiet && toastr.error(message, translate('Chat Completion API'));
         const error = new Error(message);
+        if (cancelled) error.code = data.error.code;
         if (isGoogle503(data.error)) error.google503 = true;
         throw error;
     }
@@ -3345,6 +3347,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null, ge
                         tryParseStreamingError(response, JSON.stringify(parsed));
                         return null;
                     } catch (error) {
+                        if (usesDetachedGeneration && error?.code === 'generation_cancelled') error.name = 'AbortError';
                         return error instanceof Error ? error : new Error(String(error));
                     }
                 },

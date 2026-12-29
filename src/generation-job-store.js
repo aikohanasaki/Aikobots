@@ -814,6 +814,12 @@ export function checkpointGoogleJob(id, handle, job, changes = {}, blocks = [], 
         if (!current || current.epoch !== job.epoch || current.cursor !== job.cursor || !current.epoch
             || current.interactionId !== job.interactionId) return false;
         if (current.released || current.cancelPending || (row.state === 'deferred' && !(current.checkUntil > Date.now()))) return false;
+        if (row.cancel_requested_at && ['completed', 'failed'].includes(state)) {
+            // Stop won the race with a definitive outcome. Commit only the cancellation.
+            const stopped = { ...current, status: changes.status === 'cancelled' ? 'cancelled' : 'ended' };
+            writeGoogleCheckpoint(db, row, stopped, 'cancelled', current.stream ? ['data: [DONE]'] : []);
+            return stopped;
+        }
         if (row.cancel_requested_at && state !== 'cancelled' && (blocks.length || result)) return false;
         if (row.cancel_requested_at && !['cancelled', 'deferred'].includes(state)) {
             if (!changes.interactionId && !changes.heartbeat && !changes.cancelDispatched && !changes.released) return false;
@@ -832,6 +838,18 @@ export function checkpointGoogleJob(id, handle, job, changes = {}, blocks = [], 
             changes = { ...changes, status: 'stopping', cancelPending: true };
         }
         if (changes.cancelDispatched && (current.cancelDispatched || !row.cancel_requested_at)) return false;
+        // A paused non-streaming answer is already durable. Reconcile it under the same lock as publication.
+        if (!current.stream && result && row.result_json && state !== 'cancelled') {
+            const saved = parseJson(row.result_json)?.choices?.[0]?.message?.content;
+            const answer = result.choices?.[0]?.message?.content;
+            if (saved?.trim() && answer === undefined && changes.status === 'failed') {
+                result = { ...result, choices: [{ message: { content: saved } }] };
+            } else if (saved?.trim() && !answer?.startsWith(saved)) {
+                const mismatch = { ...current, status: 'mismatch', checkUntil: 0, epoch: current.epoch + 1 };
+                writeGoogleCheckpoint(db, row, mismatch, 'deferred');
+                return mismatch;
+            }
+        }
         const next = { ...current, ...changes };
         writeGoogleCheckpoint(db, row, next, state || row.state, blocks, result);
         return next;

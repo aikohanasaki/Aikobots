@@ -482,6 +482,30 @@ describe('generation job store', () => {
             .filter(job => job.state === 'running')).toHaveLength(1);
     });
 
+    it('retains failed partial replies for 24 hours from failure and fences terminal publication after Stop', () => {
+        const started = 1_800_000_000_000;
+        const now = jest.spyOn(Date, 'now').mockReturnValue(started);
+        const recovery = {
+            type: 'normal', chatIdentity: { chatId: 'synthetic' }, createdAt: started, startedAt: started,
+            anchorMessageUuid: '11111111-1111-4111-8111-111111111111', outputMessageUuid: '22222222-2222-4222-8222-222222222222',
+        };
+        for (const id of ['partial', 'stopped']) {
+            createGenerationJob({ id, userHandle: 'alice', requestFingerprint: id, recovery });
+            markGenerationJobRunning(id, 'alice');
+            const job = beginGoogleJob(id, 'alice', { stream: false });
+            if (id === 'stopped') requestGenerationCancellation(id, 'alice', 'user_stop');
+            now.mockReturnValue(started + 60000);
+            checkpointGoogleJob(id, 'alice', job, { status: 'failed' }, [], 'failed', {
+                error: { message: 'Generation failed.' }, choices: [{ message: { content: 'Unfinished' } }],
+            });
+        }
+        expect(getGenerationJob('stopped', 'alice')).toMatchObject({ state: 'cancelled', result: null });
+        now.mockReturnValue(started + 60000 + 86400000);
+        expect(listGenerationRecoveries('alice')[0].recovery.hasPartialReply).toBe(true);
+        now.mockReturnValue(started + 60000 + 86400001);
+        expect(listGenerationRecoveries('alice')).toEqual([]);
+    });
+
     it('keeps healthy work and gives unresolved completions the seven-day window', () => {
         const baseTime = 1_800_000_000_000;
         const now = jest.spyOn(Date, 'now').mockReturnValue(baseTime);

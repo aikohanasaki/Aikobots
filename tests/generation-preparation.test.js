@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import * as nodeFetch from 'node-fetch';
 
-import { createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, markGenerationJobRunning, requestGenerationCancellation } from '../src/generation-job-store.js';
+import { beginGoogleJob, checkpointGoogleJob, createGenerationJob, finishGenerationJob, closeGenerationJobStore, getGenerationJob, markGenerationJobRunning, requestGenerationCancellation } from '../src/generation-job-store.js';
 import { setConfigFilePath } from '../src/util.js';
 import { getMessages, loadDb, setMessages } from '../src/sqlite-manager.js';
 
@@ -160,6 +160,25 @@ describe('server-first generation preparation', () => {
         expect(getGenerationJob(id, 'alice')).toBeNull();
     });
 
+    it.each(['user_stop', 'release'])('ends managed streaming with a cancellation error after %s', async intent => {
+        const id = '55555555-5555-4555-8555-555555555555';
+        createGenerationJob({ id, userHandle: 'alice', requestFingerprint: 'synthetic' });
+        markGenerationJobRunning(id, 'alice');
+        const job = beginGoogleJob(id, 'alice', { stream: true });
+        checkpointGoogleJob(id, 'alice', job, { epoch: job.epoch + 1, status: 'submission_unconfirmed' },
+            ['data: {"candidates":[{"content":{"parts":[{"text":"unfinished"}]}}]}'], 'deferred');
+        requestGenerationCancellation(id, 'alice', intent);
+        const response = new EventEmitter();
+        response.setHeader = response.flushHeaders = () => {};
+        response.write = jest.fn();
+        response.end = jest.fn();
+        await streamGeneration({ user: { profile: { handle: 'alice' } }, params: { id }, get: () => '', query: {} }, response);
+        expect(response.write).not.toHaveBeenCalled();
+        const frames = response.end.mock.calls[0][0].split('\n\n');
+        expect(JSON.parse(frames[0].slice(6)).error.code).toBe('generation_cancelled');
+        expect(frames[1]).toBe('data: [DONE]');
+    });
+
     async function makeSource() {
         const preparation = normalizeGenerationPreparation(makePreparation());
         const request = { user: { profile: { handle: 'alice', admin: true }, directories: { groupChats: join(dataRoot, 'groups') } } };
@@ -178,6 +197,8 @@ describe('server-first generation preparation', () => {
         ['normal', 'insert'], ['regenerate', 'insert'], ['continue', 'swipe'], ['swipe', 'swipe'],
         ['normal', 'append'], ['normal', 'discard'],
         ['normal', 'insert', 'failed'], ['normal', 'insert', 'failed', true],
+        ['normal', 'append', 'failed'], ['normal', 'append', 'failed', true],
+        ['normal', 'discard', 'failed'], ['normal', 'discard', 'failed', true],
     ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed', stream = false) => {
         const { request, preparation, filePath, options } = await makeSource();
         const { appendSqliteMessage, router } = await import('../src/endpoints/chats.js');

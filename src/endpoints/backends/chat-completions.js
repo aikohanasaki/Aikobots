@@ -5291,7 +5291,7 @@ router.get('/generations/:id/stream', async function (request, response) {
             return response.end();
         }
         if (page.job.google?.managed && (page.job.cancelRequestedAt || page.job.google.status === 'locally_released')) {
-            return response.end('data: {"error":{"message":"Generation was cancelled."}}\n\ndata: [DONE]\n\n');
+            return response.end('data: {"error":{"code":"generation_cancelled","message":"Generation was cancelled."}}\n\ndata: [DONE]\n\n');
         }
         for (const event of page.events) {
             response.write(`id: ${event.sequence}\n${event.eventBlock}\n\n`);
