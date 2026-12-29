@@ -3529,7 +3529,7 @@ async function createDetachedGeneration(url, generationId, request, recovery = n
         return response;
     } catch (error) {
         if (!captured) throw error;
-        if (signal?.reason?.generationParked !== true) {
+        if (!signal?.reason?.generationParked) {
             const recoveryPending = !signal?.aborted
                 && !['START_ID_MISMATCH', 'START_REVISION_MISMATCH'].includes(error.generationCancellationCode);
             if (!recoveryPending) {

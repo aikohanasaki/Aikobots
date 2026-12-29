@@ -492,12 +492,21 @@ test('startup cancellation diagnostics distinguish transport and acknowledgement
 });
 
 test('parent abort reasons win startup timeout classification and parked delivery remains silent', async () => {
-    for (const code of ['SESSION_LOCKED', 'SCRIPT_STOP', 'USER_STOP', 'APPLICATION_ABORT', 'parked']) {
+    for (const reason of [
+        { generationCancellationCode: 'SESSION_LOCKED' },
+        { generationCancellationCode: 'SCRIPT_STOP' },
+        { generationCancellationCode: 'USER_STOP' },
+        { generationCancellationCode: 'APPLICATION_ABORT' },
+        { generationParked: true },
+        { generationParked: 'session_locked' },
+    ]) {
         const { context, source, timers } = makeContext();
         const controller = new AbortController();
         const notifications = [];
         let cancellations = 0;
-        const reason = code === 'parked' ? { generationParked: true } : { generationCancellationCode: code };
+        const code = reason.generationCancellationCode;
+        const parked = Boolean(reason.generationParked);
+        const id = `precedence-${code ?? reason.generationParked}`;
         Object.assign(context, {
             uuidv4: () => 'nonce', getRequestHeaders: () => ({}),
             reportGenerationCancellation: (id, reason, options) => reportGenerationCancellation(id, reason, { ...options, notify: text => notifications.push(text) }),
@@ -509,9 +518,10 @@ test('parent abort reasons win startup timeout classification and parked deliver
             },
         });
         vm.runInContext(section(openai, 'async function createDetachedGeneration(', '/** Bridges a reload'), context);
-        await assert.rejects(context.createDetachedGeneration('/generations', `precedence-${code}`, { prompt_context: { generationSource: source } }, null, controller.signal), error => error === reason);
-        assert.equal(cancellations, code === 'parked' ? 0 : 1);
-        assert.equal(notifications.length, ['USER_STOP', 'parked'].includes(code) ? 0 : 1);
+        await assert.rejects(context.createDetachedGeneration('/generations', id, { prompt_context: { generationSource: source } }, null, controller.signal), error => error === reason);
+        assert.equal(cancellations, parked ? 0 : 1);
+        assert.equal(context.pendingGenerationAdmissions.has(id), parked);
+        assert.equal(notifications.length, parked || code === 'USER_STOP' ? 0 : 1);
         if (notifications.length) assert.ok(notifications[0].startsWith(`[${code}]`));
     }
 });
