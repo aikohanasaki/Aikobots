@@ -420,7 +420,7 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
         const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', stream: false,
             chatCompletionSource: 'makersuite', outputMessageUuid: 'output', hasPartialReply: true };
         Object.assign(context, {
-            oai_settings: {}, chat_completion_sources: { MAKERSUITE: 'makersuite' },
+            oai_settings: { chat_completion_source: 'makersuite' }, chat_completion_sources: { MAKERSUITE: 'makersuite' },
             beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
             recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
             waitForGenerationResult: async () => Response.json(result, { status: 502 }),
@@ -430,21 +430,20 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
             extractReasoningSignatureFromData: () => null, extractImagesFromData: () => [], extractMultiSwipeReasoning: () => [],
             isImpersonate: false, isContinue: false, canPerformToolCalls: true, temporaryGenerationAttempt: null,
             swipeTarget: null, abortController: null, transferGenerationToAutoContinue: () => assert.fail('auto-continue'),
-            saveReply: async ({ getMessage, messageUuid }) => {
-                assert.equal(messageUuid, recovery.outputMessageUuid);
-                context.chat[0].mes = getMessage;
-                return { type: 'normal', messageId: 0, getMessage, mutation: 'append' };
-            },
+            chat: [], AIKOBOTS_MESSAGE_UUID_KEY: 'uuid', generation_started: new Date(), this_chid: 0, characters: [],
+            ensureMessageIdentity() {}, getMessageTimeStamp: () => 1, processImageAttachment() {},
+            markChatRangeLoaded() {}, addOneMessage() {}, normalizeActiveChatIdentities() {}, statMesProcess() {},
         });
         const start = script.indexOf('    async function onSuccess(data) {');
         vm.runInContext([
             declaration(script, 'function interruptedReplyText('),
             declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'function attachOpenAIResponseMetadataOwner('),
             declaration(openai, 'async function sendOpenAIRequest('), declaration(script, 'export function extractMessageFromData('),
-            declaration(script, 'function extractMultiSwipes('),
+            declaration(script, 'function extractMultiSwipes('), declaration(script, 'export async function saveReply('),
             script.slice(start, script.indexOf('    /**\n     * Exception handler for finishGenerating', start)),
         ].join('\n'), context);
         const data = await context.sendOpenAIRequest('normal', [], new AbortController().signal, { generationRecovery: recovery });
+        assert.equal(data.chatCompletionSource, 'makersuite');
         if (outcome === 'filtered') {
             context.getRegexedString = () => '';
             await assert.rejects(context.onSuccess(data), error => error.generationResponseUnreadable);
@@ -452,7 +451,12 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
             continue;
         }
         await context.onSuccess(data);
-        assert.equal(env.saved().mes, saveFails ? '' : inline ? fallback : 'Hello');
+        const saved = env.saved();
+        assert.equal(saved.mes, saveFails ? '' : inline ? fallback : 'Hello');
+        if (!saveFails) {
+            assert.equal(saved.uuid, recovery.outputMessageUuid);
+            assert.equal(saved.extra.api, 'makersuite');
+        }
         assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload'].includes(call)), saveFails ? ['append', 'reload'] : ['append', 'ack']);
     }
 });
