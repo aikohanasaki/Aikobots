@@ -125,9 +125,10 @@ function serializeJob(row) {
 
     const result = parseJson(row.result_json);
     const recovery = parseJson(row.recovery_json);
-    const googleStatus = googleJobStatus(row);
+    const googleJob = parseJson(row.google_job);
+    const googleStatus = googleJobStatus(row, googleJob);
     if (recovery && row.state === 'failed' && googleStatus.google?.managed && googleStatus.google.status === 'failed'
-        && result?.choices?.[0]?.message?.content) {
+        && (googleJob?.hasPartialReply === true || result?.choices?.[0]?.message?.content)) {
         recovery.hasPartialReply = true;
     }
     return {
@@ -136,7 +137,7 @@ function serializeJob(row) {
         requestId: row.request_id || null,
         responseHeaders: parseJson(row.response_headers_json, {}),
         result,
-        googleRetry: parseJson(row.google_retry_json) ?? parseJson(row.google_job)?.googleRetry ?? null,
+        googleRetry: parseJson(row.google_retry_json) ?? googleJob?.googleRetry ?? null,
         ...googleStatus,
         recovery,
         resolvedAt: row.resolved_at || null,
@@ -733,8 +734,8 @@ export function closeGenerationJobStore() {
 }
 
 /** Only these provider fields may be returned to a client. */
-function googleJobStatus(row) {
-    const job = parseJson(row.google_job) || (row.google_mode && { mode: row.google_mode });
+function googleJobStatus(row, googleJob = parseJson(row.google_job)) {
+    const job = googleJob || (row.google_mode && { mode: row.google_mode });
     return job ? { google: { managed: Boolean(row.google_job), mode: job.mode, status: job.status, expires: job.expires } } : {};
 }
 
@@ -747,7 +748,10 @@ function writeGoogleCheckpoint(db, row, job, state, blocks = [], result = null) 
             .run(row.id, ++sequence, block, now);
     }
     const terminal = TERMINAL_STATES.has(state);
-    const stored = terminal ? { mode: job.mode, status: job.status, googleRetry: job.googleRetry } : job;
+    const stored = terminal ? {
+        mode: job.mode, status: job.status, googleRetry: job.googleRetry,
+        ...(job.hasPartialReply === true ? { hasPartialReply: true } : {}),
+    } : job;
     db.prepare(`UPDATE generation_jobs SET google_job = ?, state = ?, last_event_sequence = ?, updated_at = ?,
         slot_type = CASE WHEN ? THEN NULL ELSE slot_type END, finished_at = ?,
         resolved_at = CASE WHEN ? THEN ? ELSE resolved_at END, result_json = COALESCE(?, result_json)

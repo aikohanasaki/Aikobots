@@ -185,7 +185,9 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         if (!job.stream && status === 'failed' && reply.choices[0].message.content.trim()) {
             result.choices = reply.choices;
         }
-        save({ status }, job.stream ? [...blocks, done] : [], success ? 'completed' : 'failed', job.stream ? null : result);
+        // Stream replay reads the validated parts from events, even when the final SSE envelope omitted them.
+        const hasPartialReply = job.stream && status === 'failed' && parts.some(part => !part.thought && part.text.trim());
+        save({ status, hasPartialReply }, job.stream ? [...blocks, done] : [], success ? 'completed' : 'failed', job.stream ? null : result);
         const tokens = interaction.usage?.total_cached_tokens;
         if (success && Number.isSafeInteger(tokens) && cacheUsage && job.metadata?.promptSnapshotKey) {
             void cacheUsage(tokens).catch(() => {});

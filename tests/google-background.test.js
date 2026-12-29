@@ -72,6 +72,31 @@ it('recovers a disconnected stream from the same ID and publishes the exact suff
     expect(JSON.stringify(events).includes('synthetic-private')).toBe(false);
 });
 
+it.each([
+    ['failed', 'model_output', 'unfinished', true],
+    ['failed', 'model_output', '   ', undefined],
+    ['failed', 'thought', 'reasoning', undefined],
+    ['cancelled', 'model_output', 'unfinished', undefined],
+])('classifies saved %s stream parts when the terminal event omits steps (case %#)', async (status, type, text, expected) => {
+    const streamId = 'stream-job';
+    createGenerationJob({ id: streamId, userHandle: handle, requestFingerprint: 'stream', recovery: {
+        type: 'normal', chatIdentity: { chatId: 'synthetic' }, stream: true, createdAt: Date.now(), startedAt: Date.now(),
+        anchorMessageUuid: '11111111-1111-4111-8111-111111111111', outputMessageUuid: '22222222-2222-4222-8222-222222222222',
+    } });
+    markGenerationJobRunning(streamId, handle);
+    await runGoogleJob({ ...options, id: streamId, body: { ...options.body, stream: true }, fetchImpl: async () => stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', step: { type }, index: 0 },
+        { event_type: 'step.delta', index: 0, delta: { text } },
+        { event_type: 'interaction.completed', interaction: { ...created, status } },
+    ) });
+    closeGenerationJobStore();
+    const job = getGenerationJob(streamId, handle);
+    expect(job).toMatchObject({ state: 'failed', result: null, google: { status } });
+    expect(job.recovery.hasPartialReply).toBe(expected);
+    expect(job.google).not.toHaveProperty('hasPartialReply');
+});
+
 it('resumes with the committed opaque cursor and ignores a replayed delta', async () => {
     const delta = { event_type: 'step.delta', index: 0, delta: { text: 'Hel' }, event_id: 'a/b' };
     const fetchImpl = jest.fn().mockResolvedValueOnce(stream(

@@ -177,8 +177,8 @@ describe('server-first generation preparation', () => {
     it.each([
         ['normal', 'insert'], ['regenerate', 'insert'], ['continue', 'swipe'], ['swipe', 'swipe'],
         ['normal', 'append'], ['normal', 'discard'],
-        ['normal', 'insert', 'failed'],
-    ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed') => {
+        ['normal', 'insert', 'failed'], ['normal', 'insert', 'failed', true],
+    ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed', stream = false) => {
         const { request, preparation, filePath, options } = await makeSource();
         const { appendSqliteMessage, router } = await import('../src/endpoints/chats.js');
         const route = router.stack.find(layer => layer.route?.path === '/generation-recovery').route.stack[0].handle;
@@ -201,7 +201,7 @@ describe('server-first generation preparation', () => {
         const chatId = 'missing-chat';
         createGenerationJob({ ...options, recovery: {
             type, chatIdentity: { chatId, groupId: '1', characterAvatar: 'example.png' },
-            stream: false,
+            stream,
             anchorMessageUuid: anchor.aikobots_message_uuid, createdAt: Date.now(), startedAt: Date.now(),
             outputMessageUuid: alternate ? '' : '77777777-7777-4777-8777-777777777777',
             swipeTarget: type === 'swipe' ? { messageId: 0, swipeId: 1, previousSwipeId: 0, swipeUuid: '88888888-8888-4888-8888-888888888888' } : null,
@@ -212,10 +212,18 @@ describe('server-first generation preparation', () => {
             const { router } = await import('../src/endpoints/backends/chat-completions.js');
             const result = router.stack.find(layer => layer.route?.path === '/generations/:id/result').route.stack[0].handle;
             markGenerationJobRunning(id, 'alice');
-            await runGoogleJob({ id, handle: 'alice', key: 'dummy', version: 'v1beta', body: { model: 'test' },
-                fetchImpl: async () => Response.json({ id: 'synthetic-id', status,
-                    steps: [{ type: 'model_output', content: [{ type: 'text', text: reply }] }] }),
-            });
+            const fetchImpl = jest.fn();
+            if (stream) {
+                fetchImpl.mockResolvedValueOnce(new nodeFetch.Response([
+                    { event_type: 'interaction.created', interaction: { id: 'synthetic-id', status: 'in_progress' } },
+                    { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+                    { event_type: 'step.delta', index: 0, delta: { text: ' re' } },
+                ].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')));
+            }
+            fetchImpl.mockResolvedValueOnce(Response.json({ id: 'synthetic-id', status,
+                steps: [{ type: 'model_output', content: [{ type: 'text', text: reply }] }] }));
+            await runGoogleJob({ id, handle: 'alice', key: 'dummy', version: 'v1beta', body: { model: 'test', stream }, fetchImpl });
+            closeGenerationJobStore();
             const job = getGenerationJob(id, 'alice');
             expect(job.state).toBe('failed');
             expect(job.recovery.hasPartialReply).toBe(true);
@@ -223,7 +231,19 @@ describe('server-first generation preparation', () => {
             const response = new MockResponse();
             await result({ ...request, params: { id } }, response);
             expect(response.statusCode).toBe(502);
-            reply = response.body.choices[0].message.content;
+            if (stream) {
+                expect(job.result).toBeNull();
+                expect(response.body.choices).toBeUndefined();
+                const replay = new EventEmitter();
+                const frames = [];
+                replay.setHeader = replay.flushHeaders = replay.end = () => {};
+                replay.write = frame => frames.push(frame);
+                await streamGeneration({ ...request, params: { id }, get: () => '', query: {} }, replay);
+                expect(frames.at(-1)).toContain('data: [DONE]');
+                reply = frames.slice(0, -1).map(frame => JSON.parse(frame.split('data: ')[1]).candidates?.[0].content.parts[0].text).join('');
+            } else {
+                reply = response.body.choices[0].message.content;
+            }
         } else {
             finishGenerationJob(id, 'alice', 'completed');
         }
