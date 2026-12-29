@@ -288,7 +288,7 @@ import { canCommitComposerSendAttempt, isSameComposerOwner, mergeRejectedSendDra
 import { MessageFormatter } from './scripts/message-formatter.js';
 import { initGenerationLocks } from './scripts/generation-locks.js';
 import { initRecommendedChatSetup } from './scripts/recommended-chat-setup.js';
-import { cancelGenerationWithConfirmation, listPendingGenerationCancellations, clearPendingGeneration, getSupersededFailedGenerationIds, isSameGenerationRecoveryChatIdentity, listPendingGenerations, normalizePendingGeneration, pendingGenerationAdmissions, savePendingGeneration } from './scripts/generation-recovery.js';
+import { checkGenerationResponse, googleRecoveryMessage, cancelGenerationWithConfirmation, listPendingGenerationCancellations, clearPendingGeneration, getSupersededFailedGenerationIds, isSameGenerationRecoveryChatIdentity, listPendingGenerations, normalizePendingGeneration, pendingGenerationAdmissions, savePendingGeneration } from './scripts/generation-recovery.js';
 import { createGenerationReadinessSignal, waitForGenerationReadiness, waitForGenerationSettlement } from './scripts/generation-readiness.js';
 import { captureChatWorkspaceTabFocus, getChatWorkspaceRecoveryRefreshDelay, getLatestChatWorkspaceRecovery, listChatWorkspaceTabs, removeChatWorkspaceTab, removeChatWorkspaceTabByIdentity, restoreChatWorkspaceTabFocus, upsertChatWorkspaceTab } from './scripts/chat-workspace-tabs.js';
 import { initWorldInfoLocks, loadWorldInfoLocksSettings, waitForWorldInfoPreset } from './scripts/world-info-locks.js';
@@ -12286,7 +12286,7 @@ async function getServerGenerationRecoveries() {
                 generationId: job?.generation_id,
                 serverRequestId: job?.request_id || '',
                 state: job?.state || '',
-            })).filter(record => record && !cancelling.has(record.generationId)
+            }, Date.now(), { fromServer: true })).filter(record => record && !cancelling.has(record.generationId)
                 && !listPendingGenerationCancellations().includes(record.generationId))
             : null;
     } catch {
@@ -12346,7 +12346,7 @@ async function findGenerationRecoveryForCurrentChat() {
         }
         const record = normalizePendingGeneration({
             ...job.recovery, generationId: id, state: job.state, serverRequestId: job.request_id,
-        });
+        }, Date.now(), { fromServer: true });
         if (record && matches(record)) {
             pendingGenerationAdmissions.delete(id);
             candidates.push(record);
@@ -12542,19 +12542,17 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
     if (!notice) return;
     const current = () => !isActiveSessionLocked && pausedGenerationRecoveries.get(generationId) === notice;
     let deferred = false;
+    let actionable = true;
     const retry = notice.find('.toast-message');
     retry.attr({ 'aria-live': 'polite', 'aria-atomic': 'true', tabindex: 0, role: 'button' }).on('click.generationRecovery', () => {
-        if (!current()) return;
+        if (!current() || !actionable) return;
         if (deferred) {
-            void fetch(`/api/backends/chat-completions/generations/${generationId}/check`, {
-                method: 'POST', headers: getRequestHeaders(), signal: AbortSignal.timeout(35000),
-            }).then(response => {
-                if (!response.ok) throw new Error();
+            void checkGenerationResponse(generationId, getRequestHeaders()).then(() => {
                 return refreshStatus();
             }).catch(() => toastr.warning(t`Could not refresh generation jobs. Try Refresh again.`));
         } else void resumePendingGenerationForCurrentChat({ retry: true, generationId });
     }).on('keydown.generationRecovery', event => {
-        if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
+        if (actionable && event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
             event.preventDefault();
             retry.trigger('click');
         }
@@ -12609,8 +12607,8 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
             deferred = job.state === 'deferred';
             switch (job.state) {
                 case 'deferred':
-                    message = job.google?.status === 'unverified' ? t`Google has not confirmed cancellation. Check My Generation Jobs.`
-                        : t`Recovery paused. Google may still be generating and billing.` + ' ' + t`Check for response`;
+                    message = googleRecoveryMessage(job.google, t) || t`Recovery paused. Google may still be generating and billing.`;
+                    if (job.google?.canCheck) message += ' ' + t`Check for response`;
                     break;
                 case 'queued':
                 case 'running':
@@ -12630,16 +12628,17 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
                     return;
             }
             if (job.google?.status === 'expired') message = t`Google recovery expired.`;
-            if (job.google?.status === 'requires_action') message = t`Google requires additional input.`;
+            if (job.google?.managed && job.state === 'cancel_requested') message = googleRecoveryMessage(job.google, t) || message;
             if (job.google?.mode === 'background') message += ' ' + t`Google: background`;
             if (job.google?.mode === 'foreground') message += ' ' + t`Google: foreground`;
             if (retry.text() !== message) retry.text(message);
             completed = ['completed', 'failed'].includes(job.state);
             abandon.textContent = completed ? t`Discard response` : t`Cancel`;
-            abandon.hidden = job.state === 'cancel_requested';
-            if (job.state === 'cancel_requested' || (job.state === 'failed' && !job.recovery?.hasPartialReply)) {
-                retry.off('.generationRecovery').removeAttr('tabindex').attr('role', 'status');
-            }
+            abandon.hidden = job.state === 'cancel_requested' || Boolean(job.google?.releaseAt) || job.google?.status === 'submission_unconfirmed';
+            actionable = job.state !== 'cancel_requested' && (!deferred || job.google?.canCheck)
+                && (job.state !== 'failed' || job.recovery?.hasPartialReply);
+            if (actionable) retry.attr({ tabindex: 0, role: 'button' });
+            else retry.removeAttr('tabindex').attr('role', 'status');
             if (!completed && !deferred) setTimeout(refreshStatus, 3000);
         } catch {
             // Delivery failure cannot establish whether the provider job stopped.

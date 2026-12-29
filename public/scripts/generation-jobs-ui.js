@@ -2,7 +2,8 @@ import { characters, getRequestHeaders } from '../script.js';
 import { groups } from './group-chats.js';
 import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
-import { cancelGenerationWithConfirmation } from './generation-recovery.js';
+import { fetchGenerationResponse, readGenerationJson } from './generation-transport.js';
+import { cancelGenerationWithConfirmation, checkGenerationResponse, googleRecoveryMessage } from './generation-recovery.js';
 
 /** Shows account allowances and active jobs, with explicit per-job cancellation. */
 export async function openGenerationJobs() {
@@ -31,15 +32,20 @@ export async function openGenerationJobs() {
         return t`${hours} h ${minutes} min ${seconds % 60} s`;
     };
 
+    let refreshTimer;
     const load = async () => {
+        clearTimeout(refreshTimer);
         root.querySelectorAll('button').forEach(button => { button.disabled = true; });
         notice.textContent = t`Loading generation jobs…`;
         try {
-            const response = await fetch('/api/backends/chat-completions/generations/active', {
-                headers: getRequestHeaders(), cache: 'no-store', signal: AbortSignal.timeout(10_000),
+            const response = await fetchGenerationResponse('/api/backends/chat-completions/generations/active', {
+                headers: getRequestHeaders(),
             });
             if (!response.ok) throw new Error('Generation jobs unavailable.');
-            const { jobs, account, limits, serverTime, staleAfterMs } = await response.json();
+            const { jobs, account, limits, serverTime, staleAfterMs } = await readGenerationJson(response);
+            const nextRelease = Math.min(...jobs.filter(job => job.google?.releaseAt && !job.google.canRelease)
+                .map(job => job.google.releaseAt));
+            if (Number.isFinite(nextRelease)) refreshTimer = setTimeout(load, Math.max(1, nextRelease - serverTime));
             content.replaceChildren();
             addText(content, t`Generation allowances`, 'h4');
             addText(content, t`Non-patrons: ${limits.standardConcurrent} concurrent generation(s). Patrons: ${limits.patronConcurrent} concurrent generation(s).`);
@@ -49,7 +55,7 @@ export async function openGenerationJobs() {
             else if (account.admin) addText(content, t`Administrators receive the configured patron allowance.`);
             addText(content, t`Your concurrent allowance: ${limits.concurrent}. Maximum outstanding jobs: ${limits.outstanding}.`);
             addText(content, t`Outstanding jobs include running jobs, queued jobs, and jobs awaiting cancellation. The maximum is your concurrent allowance plus the queue allowance.`);
-            const occupied = jobs.filter(job => ['running', 'cancel_requested'].includes(job.state)).length;
+            const occupied = jobs.filter(job => job.google?.holdsSlot ?? ['running', 'cancel_requested'].includes(job.state)).length;
             const queued = jobs.filter(job => job.state === 'queued').length;
             const cancelling = jobs.filter(job => job.state === 'cancel_requested').length;
             addText(content, t`Concurrent slots occupied: ${occupied} / ${limits.concurrent}`);
@@ -79,12 +85,10 @@ export async function openGenerationJobs() {
                         background: t`Google: background`, legacy: t`Google: legacy` };
                     addText(row, modes[job.google.mode]);
                     if (job.google.status === 'recovering') addText(row, t`Recovering response`);
-                    if (job.google.status === 'expired') addText(row, t`Google recovery expired.`);
-                    if (job.google.status === 'unverified') addText(row, t`Google has not confirmed cancellation. Check My Generation Jobs.`);
-                    if (job.google.status === 'requires_action') addText(row, t`Google requires additional input.`);
-                    if (job.google.expires) addText(row, t`Recovery time left: ${age(job.google.expires, serverTime)}`);
+                    const message = googleRecoveryMessage(job.google, t);
+                    if (message) addText(row, message);
                 }
-                if (job.state === 'deferred') {
+                if (job.google?.canCheck) {
                     const check = document.createElement('button');
                     check.type = 'button';
                     check.className = 'menu_button';
@@ -92,10 +96,7 @@ export async function openGenerationJobs() {
                     check.addEventListener('click', async () => {
                         check.disabled = true;
                         try {
-                            const result = await fetch(`/api/backends/chat-completions/generations/${job.id}/check`, {
-                                method: 'POST', headers: getRequestHeaders(), signal: AbortSignal.timeout(35000),
-                            });
-                            if (!result.ok) throw new Error();
+                            await checkGenerationResponse(job.id, getRequestHeaders());
                             await load();
                         } catch { notice.textContent = t`Could not refresh generation jobs. Try Refresh again.`; }
                         finally { check.disabled = false; }
@@ -111,11 +112,28 @@ export async function openGenerationJobs() {
                     content.append(row);
                     continue;
                 }
-                if (job.state === 'cancel_requested' && job.google?.managed) {
-                    addText(row, t`Google has not confirmed cancellation. Check My Generation Jobs.`);
-                } else if (job.state === 'cancel_requested') {
+                if (job.google?.canRelease) {
+                    const release = document.createElement('button');
+                    release.type = 'button';
+                    release.className = 'menu_button red_button';
+                    release.textContent = t`Release slot`;
+                    release.addEventListener('click', async () => {
+                        root.querySelectorAll('button').forEach(button => { button.disabled = true; });
+                        try {
+                            const confirmed = await Popup.show.confirm(t`Release slot`, t`Google may still generate and bill. Unfinished output may become unrecoverable. Saved chat messages will not be deleted.`);
+                            if (confirmed !== POPUP_RESULT.AFFIRMATIVE) return;
+                            const released = await cancelGenerationWithConfirmation(job.id, { getHeaders: getRequestHeaders, intent: 'release' });
+                            await load();
+                            if (!released) notice.textContent = t`Release could not be confirmed. Refresh before retrying.`;
+                        } finally {
+                            root.querySelectorAll('button').forEach(button => { button.disabled = false; });
+                        }
+                    });
+                    row.append(release);
+                }
+                if (job.state === 'cancel_requested' && !job.google?.managed) {
                     addText(row, t`Cancellation requested. Stalled-worker cleanup may take about a minute. Refresh to check.`);
-                } else {
+                } else if (job.state !== 'cancel_requested' && !job.google?.releaseAt && job.google?.status !== 'submission_unconfirmed') {
                     const cancel = document.createElement('button');
                     cancel.type = 'button';
                     cancel.className = 'menu_button red_button';
@@ -149,4 +167,5 @@ export async function openGenerationJobs() {
     });
     await load();
     await popup;
+    clearTimeout(refreshTimer);
 }

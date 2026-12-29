@@ -10,6 +10,7 @@ import {
     isSameGenerationRecoveryChatIdentity,
     isTerminalGenerationRecovery,
     listPendingGenerations,
+    normalizePendingGeneration,
     recordGenerationAdmission,
     reportGenerationCancellation,
     savePendingGeneration,
@@ -265,6 +266,31 @@ describe('pending generation recovery', () => {
         const partial = { ...sameChatFailure, generationId: 'partial', hasPartialReply: true };
         expect(getSupersededFailedGenerationIds(success, [sameChatFailure, newerFailure, otherChatFailure, partial]))
             .toEqual(['old-failure']);
+    });
+
+    it('accepts older server recoveries without extending local storage retention', () => {
+        const record = createRecord(Date.now() - 8 * 24 * 60 * 60_000);
+        expect(normalizePendingGeneration(record, Date.now(), { fromServer: true })).toEqual(record);
+        expect(savePendingGeneration(record, createStorage())).toBeNull();
+        expect(normalizePendingGeneration({ ...record, anchorMessageUuid: '' }, Date.now(), { fromServer: true })).toBeNull();
+    });
+
+    it('reconciles a lost release response with a read and never replays release', async () => {
+        const id = '44444444-4444-4444-8444-444444444444';
+        const storage = createStorage();
+        const calls = [];
+        const options = { storage, getHeaders: () => ({}), fetchImpl: async (_, request) => {
+            calls.push(request.method ?? 'GET');
+            if (request.method === 'POST') {
+                expect(JSON.parse(request.body).intent).toBe('release');
+                throw new Error('Lost delivery');
+            }
+            return Response.json({ id, state: 'cancelled', google: { status: 'locally_released' } });
+        } };
+        expect(await cancelGenerationWithConfirmation(id, { ...options, intent: 'release' })).toBe(true);
+        expect(await cancelGenerationWithConfirmation(id, options)).toBe(true);
+        expect(calls).toEqual(['POST', 'GET']);
+        expect(storage.getItem('aikobots.pending-generation-cancellations.v1')).not.toContain('release');
     });
 
     it('discards expired and malformed recovery records', () => {

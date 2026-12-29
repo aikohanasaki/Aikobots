@@ -5,6 +5,10 @@ import { mkdirSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { CHAT_COMPLETION_SOURCES } from './constants.js';
 
+export const GOOGLE_STATUS_TIMEOUT_MS = 30_000;
+export const GOOGLE_RELEASE_DELAY_MS = 25_000;
+const OCCUPIED_SLOTS = '(state IN (\'running\', \'cancel_requested\') OR (state = \'deferred\' AND google_job IS NOT NULL))';
+
 const SQLITE_BUSY_TIMEOUT_MS = 10_000;
 const TERMINAL_JOB_RETENTION_MS = 24 * 60 * 60_000;
 const UNRESOLVED_COMPLETED_JOB_RETENTION_MS = 7 * 24 * 60 * 60_000;
@@ -312,7 +316,7 @@ export function createGenerationJob({ id, userHandle, requestFingerprint, reques
             && maxQueuedPerUser >= 0) {
             const userActive = db.prepare(`
                 SELECT COUNT(*) AS count FROM generation_jobs
-                WHERE user_key = ? AND state IN ('queued', 'running', 'cancel_requested')
+                WHERE user_key = ? AND (state = 'queued' OR ${OCCUPIED_SLOTS})
             `).get(userKey).count;
             if (userActive >= maxConcurrentPerUser + maxQueuedPerUser) {
                 const error = new Error('Per-user generation queue is full.');
@@ -364,14 +368,16 @@ export function listGenerationRecoveries(userHandle, limit = 100) {
 /** Reads scheduling and chat label fields for active jobs owned by this account. */
 export function listActiveGenerationJobs(userHandle) {
     return openDatabase().prepare(`
-        SELECT id, state, google_job, google_mode, created_at AS createdAt, updated_at AS updatedAt,
+        SELECT id, state, google_job, google_mode, cancel_requested_at, created_at AS createdAt, updated_at AS updatedAt,
             coalesce(json_extract(recovery_json, '$.chatIdentity.chatId'), json_extract(display_chat_json, '$.chatId')) AS chatId,
             json_extract(recovery_json, '$.chatIdentity.groupId') AS groupId,
             coalesce(json_extract(recovery_json, '$.chatIdentity.characterAvatar'), json_extract(display_chat_json, '$.characterAvatar')) AS characterAvatar
         FROM generation_jobs
         WHERE user_key = ? AND (state IN ('queued', 'running', 'cancel_requested', 'deferred') OR (google_job IS NOT NULL AND resolved_at IS NULL AND state = 'failed'))
         ORDER BY created_at, id
-    `).all(getUserKey(userHandle)).map(({ google_job, google_mode, ...job }) => ({ ...job, ...googleJobStatus({ google_job, google_mode }) }));
+    `).all(getUserKey(userHandle)).map(({ google_job, google_mode, cancel_requested_at, ...job }) => ({
+        ...job, ...googleJobStatus({ google_job, google_mode, cancel_requested_at, state: job.state }),
+    }));
 }
 
 /** Marks a recovery record as durably handled by the chat mutation path. */
@@ -424,7 +430,7 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
 
         const runningRows = db.prepare(`
             SELECT user_key, slot_type FROM generation_jobs
-            WHERE state IN ('running', 'cancel_requested')
+            WHERE ${OCCUPIED_SLOTS}
         `).all();
         if (runningRows.length >= maxConcurrentGlobal) {
             return { claimed: false, job: serializeJob(requested) };
@@ -638,6 +644,14 @@ export function requestGenerationCancellation(id, userHandle, intent = 'automati
 /** Records cancellation even before admission, atomically with job creation across workers. */
 function cancelGenerationInTransaction(db, id, userHandle, intent) {
     const row = getAuthorizedRow(db, id, userHandle);
+    if (intent === 'release') {
+        if (!row?.google_job) return null;
+        const job = parseJson(row.google_job);
+        if (row.state === 'cancelled' && job.status === 'locally_released') return serializeJob(row);
+        if (!googleJobStatus(row, job).google.canRelease) return null;
+        writeGoogleCheckpoint(db, row, { ...job, status: 'locally_released' }, 'cancelled');
+        return serializeJob(getAuthorizedRow(db, id, userHandle));
+    }
     if (intent === 'discard' && (!row?.recovery_json || !['completed', 'failed'].includes(row.state))) return null;
     if (row?.google_job && intent !== 'user_stop' && intent !== 'discard') {
         return { ...serializeJob(row), ignored: true };
@@ -667,11 +681,19 @@ function cancelGenerationInTransaction(db, id, userHandle, intent) {
     const now = Date.now();
     const userKey = getUserKey(userHandle);
     if (row.google_job) {
-        db.prepare(`UPDATE generation_jobs SET google_job = CASE WHEN state = 'deferred'
-            THEN json_set(google_job, '$.status', 'unverified') ELSE google_job END, cancel_requested_at = COALESCE(cancel_requested_at, ?),
-            state = CASE WHEN state = 'deferred' THEN state ELSE 'cancel_requested' END
-            WHERE id = ? AND user_key = ?`).run(now, id, userKey);
-        return serializeJob(getAuthorizedRow(db, id, userHandle));
+        const firstStop = !row.cancel_requested_at;
+        const job = parseJson(row.google_job);
+        const startCancellation = firstStop && row.state === 'deferred' && Boolean(job.interactionId);
+        if (startCancellation) {
+            job.checkUntil = 0;
+            job.epoch++;
+            job.cancelPending = true;
+            job.status = 'stopping';
+        }
+        db.prepare(`UPDATE generation_jobs SET google_job = ?, cancel_requested_at = COALESCE(cancel_requested_at, ?),
+            state = CASE WHEN state = 'deferred' AND NOT ? THEN state ELSE 'cancel_requested' END
+            WHERE id = ? AND user_key = ?`).run(JSON.stringify(job), now, Number(startCancellation), id, userKey);
+        return { ...serializeJob(getAuthorizedRow(db, id, userHandle)), firstStop, startCancellation };
     }
     const queued = db.prepare(`
         UPDATE generation_jobs
@@ -736,7 +758,18 @@ export function closeGenerationJobStore() {
 /** Only these provider fields may be returned to a client. */
 function googleJobStatus(row, googleJob = parseJson(row.google_job)) {
     const job = googleJob || (row.google_mode && { mode: row.google_mode });
-    return job ? { google: { managed: Boolean(row.google_job), mode: job.mode, status: job.status, expires: job.expires } } : {};
+    if (!job) return {};
+    if (!row.google_job) return { google: { managed: false, mode: job.mode } };
+    const now = Date.now();
+    const paused = row.state === 'deferred';
+    const holdsSlot = paused || ['running', 'cancel_requested'].includes(row.state);
+    const releaseAt = holdsSlot && row.cancel_requested_at ? row.cancel_requested_at + GOOGLE_RELEASE_DELAY_MS : null;
+    let status = job.status;
+    if (paused && !job.interactionId) status = 'submission_unconfirmed';
+    if (row.state === 'cancel_requested') status = 'stopping';
+    const canRelease = holdsSlot && (paused || (releaseAt !== null && now >= releaseAt));
+    return { google: { managed: true, mode: job.mode, status, holdsSlot, releaseAt, canRelease,
+        canCheck: paused && Boolean(job.interactionId) && !(job.checkUntil > now) } };
 }
 
 /** Write the translated blocks and their bookmark under the same SQLite write lock. */
@@ -754,10 +787,10 @@ function writeGoogleCheckpoint(db, row, job, state, blocks = [], result = null) 
     } : job;
     db.prepare(`UPDATE generation_jobs SET google_job = ?, state = ?, last_event_sequence = ?, updated_at = ?,
         slot_type = CASE WHEN ? THEN NULL ELSE slot_type END, finished_at = ?,
-        resolved_at = CASE WHEN ? THEN ? ELSE resolved_at END, result_json = COALESCE(?, result_json)
+        resolved_at = CASE WHEN ? THEN ? ELSE resolved_at END, result_json = CASE WHEN ? THEN NULL ELSE COALESCE(?, result_json) END
         WHERE id = ? AND user_key = ?`).run(stored ? JSON.stringify(stored) : null, state, sequence, now,
-        Number(terminal || state === 'deferred'), terminal ? now : null, Number(state === 'cancelled'), now,
-        result ? JSON.stringify(result) : null, row.id, row.user_key);
+        Number(terminal), terminal ? now : null, Number(state === 'cancelled'), now,
+        Number(state === 'cancelled'), result ? JSON.stringify(result) : null, row.id, row.user_key);
 }
 
 /** Bind the remote request to an already admitted and scheduled generation before dispatch. */
@@ -766,9 +799,7 @@ export function beginGoogleJob(id, handle, metadata) {
     return db.transaction(() => {
         const row = getAuthorizedRow(db, id, handle);
         if (!row || row.state !== 'running' || row.google_job) throw new Error('Generation unavailable.');
-        const now = Date.now();
-        const job = { ...metadata, epoch: 1, mode: 'pending', status: 'starting', cursor: null,
-            deadline: now + 30 * 60_000, expires: now + 23 * 3600_000 };
+        const job = { ...metadata, epoch: 1, mode: 'pending', status: 'starting', cursor: null };
         writeGoogleCheckpoint(db, row, job, 'running');
         return job;
     }).immediate();
@@ -781,11 +812,11 @@ export function checkpointGoogleJob(id, handle, job, changes = {}, blocks = [], 
         const row = getAuthorizedRow(db, id, handle);
         const current = parseJson(row?.google_job);
         if (!current || current.epoch !== job.epoch || current.cursor !== job.cursor || !current.epoch
-            || current.interactionId !== job.interactionId || current.expires <= Date.now()) return false;
-        if (state !== 'deferred' && row.state !== 'deferred' && current.deadline <= Date.now()) return false;
-        if (current.released || (row.state === 'deferred' && !(current.checkUntil > Date.now()))) return false;
+            || current.interactionId !== job.interactionId) return false;
+        if (current.released || current.cancelPending || (row.state === 'deferred' && !(current.checkUntil > Date.now()))) return false;
+        if (row.cancel_requested_at && state !== 'cancelled' && (blocks.length || result)) return false;
         if (row.cancel_requested_at && !['cancelled', 'deferred'].includes(state)) {
-            if ((!changes.interactionId && !changes.heartbeat) || blocks.length) return false;
+            if (!changes.interactionId && !changes.heartbeat && !changes.cancelDispatched && !changes.released) return false;
             state = row.state;
         }
         if (state === 'fallback') {
@@ -794,6 +825,13 @@ export function checkpointGoogleJob(id, handle, job, changes = {}, blocks = [], 
             if (!current.stream && retry) setGenerationGoogleRetry(id, handle, retry.attempt, retry.limit);
             return true;
         }
+        if (row.cancel_requested_at && state === 'deferred' && !current.cancelDispatched && current.interactionId
+            && row.state === 'cancel_requested' && changes.status !== 'unverified') {
+            // Stop raced a pause. Keep the cancellation claim available to the recovery sweep.
+            state = 'cancel_requested';
+            changes = { ...changes, status: 'stopping', cancelPending: true };
+        }
+        if (changes.cancelDispatched && (current.cancelDispatched || !row.cancel_requested_at)) return false;
         const next = { ...current, ...changes };
         writeGoogleCheckpoint(db, row, next, state || row.state, blocks, result);
         return next;
@@ -806,7 +844,7 @@ export function googleOwnerState(id, handle, epoch) {
         WHERE id = ? AND user_key = ? AND json_extract(google_job, '$.epoch') = ?`).get(id, getUserKey(handle), epoch);
 }
 
-/** Expire remote access, park overdue jobs, and find abandoned leases without scanning event bodies. */
+/** Fence abandoned submissions and find recoverable leases without scanning event bodies. */
 export function pendingGoogleJobs(staleBefore) {
     const db = openDatabase();
     const now = Date.now();
@@ -816,15 +854,18 @@ export function pendingGoogleJobs(staleBefore) {
             AND state IN ('running','cancel_requested','deferred')`).all();
         for (const row of rows) {
             const job = parseJson(row.google_job);
-            if (now >= job.expires) {
-                job.status = row.cancel_requested_at ? 'unverified' : 'expired';
-                writeGoogleCheckpoint(db, row, job, 'failed', job.stream ? ['data: {"error":{"message":"Generation failed."}}', 'data: [DONE]'] : []);
-            } else if ((row.state !== 'deferred' && now >= job.deadline) || (job.checkUntil && now >= job.checkUntil)) {
+            if (row.state === 'deferred' && job.checkUntil && now >= job.checkUntil) {
                 job.checkUntil = 0;
                 job.status = row.cancel_requested_at ? 'unverified' : 'deferred';
                 job.epoch++;
                 writeGoogleCheckpoint(db, row, job, 'deferred');
-            } else if (job.interactionId && row.state !== 'deferred' && (job.released || row.updated_at <= staleBefore)) {
+            } else if (row.state !== 'deferred' && (job.released || job.cancelPending || row.updated_at <= staleBefore)) {
+                if (!job.interactionId) {
+                    job.status = 'submission_unconfirmed';
+                    job.epoch++;
+                    writeGoogleCheckpoint(db, row, job, 'deferred');
+                    continue;
+                }
                 pending.push({ id: row.id, userKey: row.user_key });
             }
         }
@@ -833,22 +874,27 @@ export function pendingGoogleJobs(staleBefore) {
 }
 
 /** Claim an abandoned owner or one bounded manual check. Never create a second provider request. */
-export function claimGoogleJob(id, handle, staleBefore, manual = false) {
+export function claimGoogleJob(id, handle, staleBefore, purpose = 'recovery') {
+    const manual = purpose === 'check';
     const db = openDatabase();
     return db.transaction(() => {
         const row = getAuthorizedRow(db, id, handle);
         const job = parseJson(row?.google_job);
         const now = Date.now();
-        if (!job?.epoch || now >= job.expires || row.resolved_at) return null;
+        if (!job?.epoch || row.resolved_at) return null;
+        if (purpose === 'cancel' && (!row.cancel_requested_at || !job.cancelPending)) return null;
         if (manual) {
             if (row.state !== 'deferred' || job.checkUntil > now || !job.interactionId) return null;
-            job.checkUntil = Math.min(now + 30_000, job.expires);
-        } else if (!['running','cancel_requested'].includes(row.state) || now >= job.deadline
-            || (!job.released && row.updated_at > staleBefore)) return null;
+            job.checkUntil = now + GOOGLE_STATUS_TIMEOUT_MS;
+        } else if (!['running','cancel_requested'].includes(row.state)
+            || (!job.released && !job.cancelPending && row.updated_at > staleBefore)) return null;
         if (!job.interactionId) return null;
         job.epoch++;
         job.released = false;
-        job.status = row.cancel_requested_at ? 'stopping' : 'recovering';
+        delete job.cancelPending;
+        delete job.deadline;
+        delete job.expires;
+        if (!manual) job.status = row.cancel_requested_at ? 'stopping' : 'recovering';
         writeGoogleCheckpoint(db, row, job, row.state);
         return job;
     }).immediate();

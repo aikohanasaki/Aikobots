@@ -5157,14 +5157,15 @@ function isGenerationStreamReady(job) {
 }
 
 /** Reattach to the original account's exact interaction using only its stored key reference. */
-async function recoverGoogleJob(id, handle, manual = false) {
-    const job = claimGoogleJob(id, handle, Date.now() - STALE_GENERATION_OWNER_MS, manual);
-    if (!job) return;
+async function recoverGoogleJob(id, handle, purpose = 'recovery') {
+    const job = claimGoogleJob(id, handle, Date.now() - STALE_GENERATION_OWNER_MS, purpose);
+    if (!job) return false;
     let key;
     try {
         key = readSecret(getUserDirectories(handle), SECRET_KEYS.MAKERSUITE, job.secretId);
     } catch { /* Keep the job available if the secret store is temporarily unavailable. */ }
-    await runGoogleJob({ id, handle, existing: job, key, manual });
+    await runGoogleJob({ id, handle, existing: job, key, purpose });
+    return true;
 }
 
 /** Sweep only abandoned leases. SQLite serializes ownership across PM2 workers. */
@@ -5189,11 +5190,12 @@ router.post('/generations/:id/check', async (request, response) => {
         const id = request.params.id;
         const job = getGenerationJob(id, handle);
         if (!job) return response.sendStatus(404);
-        if (job.state !== 'deferred') return response.sendStatus(409);
-        const task = startTrackedGenerationTask(() => recoverGoogleJob(id, handle, true));
+        if (!job.google?.canCheck) return response.sendStatus(409);
+        const task = startTrackedGenerationTask(() => recoverGoogleJob(id, handle, 'check'));
         if (!task) return response.sendStatus(503);
-        await task;
-        return response.send({ state: getGenerationJob(id, handle)?.state });
+        if (!await task) return response.sendStatus(409);
+        const latest = getGenerationJob(id, handle);
+        return response.send({ state: latest?.state, google: latest?.google });
     } catch {
         return response.sendStatus(503);
     }
@@ -5217,6 +5219,7 @@ router.get('/generations/:id/result', function (request, response) {
     if (!job) {
         return response.sendStatus(404);
     }
+    if (job.google?.managed && job.cancelRequestedAt) return response.status(409).send({ state: job.state, google: job.google });
     if (job.state === 'deferred') return response.status(409).send({ state: job.state, google: job.google });
     if (!['completed', 'cancelled', 'failed'].includes(job.state)) {
         return response.status(202).send({ id: job.id, state: job.state, googleRetry: job.googleRetry });
@@ -5287,6 +5290,9 @@ router.get('/generations/:id/stream', async function (request, response) {
         if (!page) {
             return response.end();
         }
+        if (page.job.google?.managed && (page.job.cancelRequestedAt || page.job.google.status === 'locally_released')) {
+            return response.end('data: {"error":{"message":"Generation was cancelled."}}\n\ndata: [DONE]\n\n');
+        }
         for (const event of page.events) {
             response.write(`id: ${event.sequence}\n${event.eventBlock}\n\n`);
             sequence = event.sequence;
@@ -5345,20 +5351,19 @@ router.post('/generations/:id/cancel', async function (request, response) {
     try {
         await assertActiveSessionOperation(request);
         const handle = getGenerationUserHandle(request);
-        const pending = getGenerationJob(request.params.id, handle)?.cancelRequestedAt;
         const intent = request.body?.intent ?? 'automatic_abort';
-        if (!['user_stop', 'automatic_abort', 'discard'].includes(intent)) return response.sendStatus(400);
+        if (!['user_stop', 'automatic_abort', 'discard', 'release'].includes(intent)) return response.sendStatus(400);
         const job = requestGenerationCancellation(request.params.id, handle, intent);
         if (job?.ignored) return response.send({ id: job.id, state: job.state, google: job.google, ignored: true });
         if (!job) {
             return response.sendStatus(404);
         }
-        if (job.state === 'deferred' && !pending) {
-            startTrackedGenerationTask(() => recoverGoogleJob(job.id, handle, true))?.catch(() => {});
+        if (job.startCancellation) {
+            startTrackedGenerationTask(() => recoverGoogleJob(job.id, handle, 'cancel'))?.catch(() => {});
         }
         // Give a fast provider acknowledgement time to arrive without holding the HTTP request indefinitely.
         let latest = job;
-        if (job.google?.managed && !pending) {
+        if (job.google?.managed && job.firstStop) {
             for (let i = 0; i < 12 && ['cancel_requested', 'deferred'].includes(latest.state); i++) {
                 await delayDetachedGeneration(250);
                 latest = getGenerationJob(job.id, handle) ?? latest;

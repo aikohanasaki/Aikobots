@@ -1,4 +1,12 @@
 {
+    "Google may still be generating. Check Google AI Studio if project logs are available. Missing logs do not prove the job stopped. Release the slot in My Generation Jobs.": "A Google poder? continuar a gerar. Consulte o Google AI Studio se os registos do projeto estiverem dispon?veis. A aus?ncia de registos n?o prova que a tarefa parou. Liberta a vaga em ?As minhas tarefas de gera??o?.",
+    "The original Google credential is unavailable.": "A credencial original da Google n?o est? dispon?vel.",
+    "Google output does not match the saved reply.": "A resposta da Google n?o corresponde ? resposta guardada.",
+    "Google status could not be verified.": "N?o foi poss?vel verificar o estado na Google.",
+    "Slot released locally. Google may still be generating and billing.": "Vaga libertada localmente. A Google poder? continuar a gerar e a cobrar.",
+    "Release slot": "Libertar vaga",
+    "Google may still generate and bill. Unfinished output may become unrecoverable. Saved chat messages will not be deleted.": "A Google poder? continuar a gerar e a cobrar. A resposta incompleta poder? ficar irrecuper?vel. As mensagens guardadas n?o ser?o eliminadas.",
+    "Release could not be confirmed. Refresh before retrying.": "N?o foi poss?vel confirmar a liberta??o. Atualiza antes de tentar novamente.",
     "Google confirmed cancellation.": "O Google confirmou o cancelamento.",
     "Google had already finished.": "O Google já tinha terminado.",
     "Google reached the output limit. Use Continue for more.": "O Google atingiu o limite de saída. Use Continuar para obter mais.",

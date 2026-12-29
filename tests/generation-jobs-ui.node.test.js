@@ -21,7 +21,10 @@ function setup(jobs = []) {
         limits: { concurrent: 1, outstanding: 3, standardConcurrent: 1, patronConcurrent: 4 },
     };
     const context = vm.createContext({
-        document: { createElement }, AbortSignal,
+        document: { createElement }, AbortSignal, clearTimeout, setTimeout,
+        fetchGenerationResponse: async () => context.fetch(),
+        readGenerationJson: response => response.json(),
+        googleRecoveryMessage: () => '',
         characters: [{ avatar: 'a.png', name: 'Alice' }],
         groups: [{ id: 7, name: 'Crew', chats: ['Trip'] }],
         getRequestHeaders: () => ({}),
@@ -33,7 +36,10 @@ function setup(jobs = []) {
             state.calls.push('load');
             return { ok: !state.fail, json: async () => ({ jobs: state.jobs, account: state.account, limits: state.limits, serverTime: 100_000, staleAfterMs: 45_000 }) };
         },
-        cancelGenerationWithConfirmation: async id => { state.calls.push(id); return state.acknowledged; },
+        cancelGenerationWithConfirmation: async (id, { intent }) => {
+            state.calls.push(intent === 'release' ? 'release:' + id : id);
+            return state.acknowledged;
+        },
     });
     vm.runInContext(source, context);
     state.open = () => context.openGenerationJobs();
@@ -108,13 +114,26 @@ test('cancellation requires confirmation, targets one job, and refreshes authori
     assert.equal(state.buttons('Refresh')[0].disabled, false);
 });
 
-test('deferred Google work is visible without occupying a slot or automatically checking Google', async () => {
-    const state = setup([{ id: 'deferred-job', state: 'deferred', createdAt: 0, updatedAt: 0,
-        google: { mode: 'background', status: 'deferred', expires: 160000 } }]);
+test('unconfirmed submissions require explicit release and offer no remote lookup', async () => {
+    const state = setup([{ id: 'unknown', state: 'deferred', createdAt: 0, updatedAt: 0,
+        google: { status: 'submission_unconfirmed', holdsSlot: true, canRelease: true, canCheck: false } }]);
     await state.open();
-    assert.match(state.text(), /Concurrent slots occupied: 0/);
+    assert.equal(state.buttons('Check for response').length, 0);
+    state.confirmed = 0;
+    await state.buttons('Release slot')[0].listeners.click();
+    assert.deepEqual(state.calls, ['load']);
+    state.confirmed = 1;
+    await state.buttons('Release slot')[0].listeners.click();
+    assert.deepEqual(state.calls, ['load', 'release:unknown', 'load']);
+});
+
+test('deferred Google work is visible while occupying a slot or automatically checking Google', async () => {
+    const state = setup([{ id: 'deferred-job', state: 'deferred', createdAt: 0, updatedAt: 0,
+        google: { mode: 'background', status: 'deferred', holdsSlot: true, canCheck: true, canRelease: true } }]);
+    await state.open();
+    assert.match(state.text(), /Concurrent slots occupied: 1/);
     assert.match(state.text(), /Google: background/);
-    assert.match(state.text(), /Recovery time left: 0 h 1 min 0 s/);
+    assert.equal(state.buttons('Release slot').length, 1);
     assert.equal(state.buttons('Check for response').length, 1);
     assert.equal(state.buttons('Cancel').length, 1);
     assert.deepEqual(state.calls, ['load']);

@@ -742,8 +742,14 @@ test('recovery toasts report server status without mutating jobs and preserve ac
                     if (state === 'invalid-json') throw new SyntaxError('synthetic JSON');
                     return { id: state === 'wrong-id' ? 'other-job' : 'job',
                         recovery: { chatIdentity: { chatId: 'synthetic-chat' }, hasPartialReply: state === 'partial' },
+                        google: { canCheck: state === 'deferred' },
                         state: ['cleared', 'replaced'].includes(state) ? 'completed' : serverState };
                 } };
+            },
+            googleRecoveryMessage: () => '',
+            checkGenerationResponse: async id => {
+                const response = await context.fetch('/api/backends/chat-completions/generations/' + id + '/check', { method: 'POST' });
+                if (!response.ok) throw new Error();
             },
             resumePendingGenerationForCurrentChat: async options => { assert.equal(options.retry, true); assert.equal(options.generationId, 'job'); calls.push('retry'); },
         });

@@ -1,3 +1,5 @@
+import { fetchGenerationResponse, readGenerationJson } from './generation-transport.js';
+
 const STORAGE_KEY = 'aikobots.pending-generations.v2';
 const LEGACY_STORAGE_KEY = 'aikobots.pending-generation.v1';
 const CANCELLATION_KEY = 'aikobots.pending-generation-cancellations.v1';
@@ -20,7 +22,7 @@ function getDefaultStorage() {
 }
 
 /** Validates and strips a content-free recovery record received from local or server storage. */
-export function normalizePendingGeneration(value, now = Date.now()) {
+export function normalizePendingGeneration(value, now = Date.now(), { fromServer = false } = {}) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
         return null;
     }
@@ -38,7 +40,7 @@ export function normalizePendingGeneration(value, now = Date.now()) {
         || !RECOVERABLE_TYPES.has(type)
         || (['normal', 'regenerate'].includes(type) && !UUID_PATTERN.test(outputMessageUuid))
         || (!['normal', 'regenerate'].includes(type) && outputMessageUuid)
-        || !Number.isFinite(createdAt) || createdAt <= 0 || now - createdAt > MAX_PENDING_AGE_MS) {
+        || !Number.isFinite(createdAt) || createdAt <= 0 || (!fromServer && now - createdAt > MAX_PENDING_AGE_MS)) {
         return null;
     }
 
@@ -226,6 +228,7 @@ export function listPendingGenerationCancellations(storage = getDefaultStorage()
     try {
         const records = JSON.parse(storage?.getItem(CANCELLATION_KEY) || '[]');
         for (const record of Array.isArray(records) ? records : []) {
+            if (record?.intent === 'release') continue;
             if (UUID_PATTERN.test(record?.id) && Number.isFinite(record?.createdAt)) {
                 const previous = cancellationIntents.get(record.id);
                 if (previous?.intent === 'user_stop' && record.intent !== 'user_stop') continue;
@@ -254,9 +257,63 @@ function persistCancellationIntents(storage) {
     }
 }
 
+/** One explicit lookup shared by the recovery notice and the account panel. */
+export async function checkGenerationResponse(id, headers) {
+    const result = await fetchGenerationResponse(`/api/backends/chat-completions/generations/${encodeURIComponent(id)}/check`,
+        { method: 'POST', headers }, { timeoutMs: 35_000 });
+    if (!result.ok) throw new Error('Generation check unavailable.');
+}
+
+/** Translate only known, content-free provider states. */
+export function googleRecoveryMessage(google, t) {
+    switch (google?.status) {
+        case 'submission_unconfirmed': return t`Google may still be generating. Check Google AI Studio if project logs are available. Missing logs do not prove the job stopped. Release the slot in My Generation Jobs.`;
+        case 'requires_action': return t`Google requires additional input.`;
+        case 'unavailable': return t`The original Google credential is unavailable.`;
+        case 'mismatch': return t`Google output does not match the saved reply.`;
+        case 'lookup_failed': return t`Google status could not be verified.`;
+        case 'unverified':
+        case 'stopping': return t`Google has not confirmed cancellation. Check My Generation Jobs.`;
+        default: return '';
+    }
+}
+
+/** Release is a single confirmed action. Only a status read may follow uncertain delivery. */
+async function releaseGenerationSlot(id, getHeaders, fetchImpl, storage) {
+    const url = `/api/backends/chat-completions/generations/${id}`;
+    let job;
+    try {
+        const response = await fetchImpl(url + '/cancel', {
+            method: 'POST', headers: getHeaders(), body: JSON.stringify({ intent: 'release' }), signal: AbortSignal.timeout(10_000),
+        });
+        if (response.ok) job = await readGenerationJson(response);
+    } catch { /* The server may have committed before the response was lost. */ }
+    if (job?.id !== id || job.google?.status !== 'locally_released') {
+        try {
+            const response = await fetchGenerationResponse(url, { headers: getHeaders() }, { fetchImpl });
+            if (!response.ok) return false;
+            job = await readGenerationJson(response);
+        } catch { return false; }
+    }
+    if (job?.id !== id || job.state !== 'cancelled' || job.google?.status !== 'locally_released') return false;
+    pendingGenerationAdmissions.delete(id);
+    cancellationIntents.set(id, { intent: 'user_stop', confirmed: true, createdAt: Date.now() });
+    persistCancellationIntents(storage);
+    clearPendingGeneration(id, storage);
+    return true;
+}
+
 /** Retains cancellation and recovery until the server confirms a durable cancellation or terminal state. */
 export function cancelGenerationWithConfirmation(generationId, { getHeaders, fetchImpl = fetch, storage = getDefaultStorage(), reason, t, notify, intent } = {}) {
     if (!UUID_PATTERN.test(generationId)) return Promise.resolve(false);
+    if (intent === 'release') {
+        const key = generationId + '/release';
+        if (cancellationRequests.has(key)) return cancellationRequests.get(key);
+        const release = releaseGenerationSlot(generationId, getHeaders, fetchImpl, storage);
+        cancellationRequests.set(key, release);
+        void release.finally(() => cancellationRequests.delete(key));
+        return release;
+    }
     pendingGenerationAdmissions.delete(generationId);
     if (reason !== undefined) reportGenerationCancellation(generationId, reason, { t, notify });
     listPendingGenerationCancellations(storage);
@@ -275,19 +332,21 @@ export function cancelGenerationWithConfirmation(generationId, { getHeaders, fet
             });
             if (!response.ok) return false;
             const result = await response.json();
-            if (result?.id !== generationId || cancellationIntents.get(generationId)?.intent !== intent) return false;
+            if (result?.id !== generationId || cancellationIntents.get(generationId)?.intent !== intent
+                || cancellationIntents.get(generationId)?.confirmed) return false;
             if (result.ignored) {
                 cancellationIntents.delete(generationId);
                 persistCancellationIntents(storage);
                 return false;
             }
             if (result?.google?.managed && (['cancel_requested', 'deferred'].includes(result.state) || result.google.status === 'unverified')) {
-                if (t) (notify ?? toastr.warning)(t`Google has not confirmed cancellation. Check My Generation Jobs.`);
+                if (t) (notify ?? toastr.warning)(googleRecoveryMessage(result.google, t) || t`Google has not confirmed cancellation. Check My Generation Jobs.`);
                 return false;
             }
             if (!['cancelled', 'cancel_requested', 'completed', 'failed'].includes(result.state)) return false;
             if (result.google?.managed && result.state === 'cancelled' && t) {
                 if (result.google.status === 'cancelled') (notify ?? toastr.info)(t`Google confirmed cancellation.`);
+                else if (result.google.status === 'locally_released') (notify ?? toastr.info)(t`Slot released locally. Google may still be generating and billing.`);
                 else if (result.google.status === 'ended') (notify ?? toastr.info)(t`Google had already finished.`);
                 else (notify ?? toastr.warning)(t`Google has not confirmed cancellation. Check My Generation Jobs.`);
             }

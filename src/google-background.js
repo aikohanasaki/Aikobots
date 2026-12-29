@@ -3,7 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import fetch from 'node-fetch';
 import { createGoogleGenerationFetch } from './google-generation-retry.js';
 import { fromGoogleInteraction, isGoogleUnavailable, isGoogleInteractionsUnsupported } from './google-interactions.js';
-import { beginGoogleJob, checkpointGoogleJob, getGenerationEventsAfter, googleOwnerState } from './generation-job-store.js';
+import { generationDeadline } from '../public/scripts/generation-transport.js';
+import { GOOGLE_STATUS_TIMEOUT_MS, beginGoogleJob, checkpointGoogleJob, getGenerationEventsAfter, googleOwnerState } from './generation-job-store.js';
 import { generationShutdown } from './generation-drain.js';
 
 const validId = value => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,512}$/.test(value) && !['.', '..'].includes(value);
@@ -12,7 +13,10 @@ const done = 'data: [DONE]';
 const block = value => 'data: ' + JSON.stringify(value);
 const output = parts => block({ candidates: [{ content: { parts } }] });
 const failed = { error: { message: 'Generation failed.' } };
-const stopTimeoutMs = 25000;
+const STREAM_IDLE_MS = 15 * 60_000;
+const CREATION_TIMEOUT_MS = 30 * 60_000;
+const POLL_MS = 3000;
+const CANCEL_TIMEOUT_MS = 10_000;
 
 /** Reconstruct only published model parts, ignoring application metadata and progress. */
 function savedParts(id, handle) {
@@ -54,10 +58,11 @@ export function missingGoogleParts(saved, complete) {
 }
 
 /** Decode a complete SSE frame before acknowledging its opaque event ID. */
-async function* googleEvents(response) {
+async function* googleEvents(response, activity) {
     const decoder = new TextDecoder();
     let pending = '';
     for await (const chunk of response.body) {
+        activity();
         pending += decoder.decode(chunk, { stream: true });
         const frames = pending.split(/\r?\n\r?\n/);
         pending = frames.pop();
@@ -73,7 +78,8 @@ async function* googleEvents(response) {
  * Only a committed legacy fallback returns { kind: 'legacy', attempt } to continue the retry budget.
  */
 export async function runGoogleJob({ id, handle, key, version, body, headers, secretId, metadata, conversation,
-    existing, manual = false, fetchImpl = fetch, wait = delay, retryLimit = 0, cacheUsage }) {
+    existing, purpose = 'recovery', fetchImpl = fetch, wait = delay, retryLimit = 0, cacheUsage }) {
+    const manual = purpose === 'check';
     let job = existing || beginGoogleJob(id, handle, {
         keyTag: keyTag(key, id), version, model: body.model, tier: body.service_tier, stream: body.stream,
         secretId, metadata, retryLimit,
@@ -84,8 +90,10 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         if (!next) throw new Error('Generation ownership changed.');
         if (next !== true) job = next;
     }
-    function defer(status = 'deferred') {
-        save({ status: owner()?.stop ? 'unverified' : status, checkUntil: 0, epoch: job.epoch + 1 }, [], 'deferred');
+    function defer(status = 'lookup_failed') {
+        if (!job.interactionId) status = 'submission_unconfirmed';
+        else if (owner()?.stop) status = 'unverified';
+        save({ status, checkUntil: 0, epoch: job.epoch + 1 }, [], 'deferred');
     }
     if (!key || keyTag(key, id) !== job.keyTag || !/^v\d+(?:beta\d*|alpha\d*)?$/.test(job.version)) {
         defer('unavailable');
@@ -93,7 +101,16 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
     }
     const base = 'https://generativelanguage.googleapis.com/' + job.version + '/interactions';
     const auth = { 'x-goog-api-key': key, 'Content-Type': 'application/json' };
-    const deadline = manual ? job.checkUntil : job.deadline;
+    const verification = new AbortController();
+    let transport;
+    /** Keep the deadline through body consumption, with a separate idle timer for SSE. */
+    async function request(url, options, signal, timeout, streaming = false) {
+        transport?.close();
+        transport = generationDeadline(signal, timeout);
+        const response = await fetchImpl(url, { ...options, signal: transport.signal });
+        if (streaming) transport.reset(STREAM_IDLE_MS);
+        return response;
+    }
     const controller = new AbortController();
     const limit = manual ? 0 : job.retryLimit ?? job.googleRetry?.limit ?? retryLimit;
     const fetchGoogle = createGoogleGenerationFetch(limit, controller.signal, (attempt, limit) => {
@@ -104,39 +121,24 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         fetchImpl: async (url, { resumeStream }) => {
             const lease = owner();
             if (!lease || lease.stop) throw new Error('Generation stopped.');
-            const options = { method: 'GET', headers: auth, redirect: 'error' };
-            if (!resumeStream) {
-                return fetchImpl(url, { ...options, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) });
-            }
-            // Bound each attempt through headers only. The job still owns the live stream.
-            const headersDeadline = new AbortController();
-            const signal = AbortSignal.any([controller.signal, headersDeadline.signal]);
-            const timer = setTimeout(() => headersDeadline.abort(), 30000);
-            try {
-                return await fetchImpl(url, { ...options, signal });
-            } finally {
-                clearTimeout(timer);
-            }
+            return request(url, { method: 'GET', headers: auth, redirect: 'error' },
+                controller.signal, GOOGLE_STATUS_TIMEOUT_MS, resumeStream);
         },
     });
     const handingOff = () => generationShutdown.draining && !manual && job.mode === 'background' && !!job.interactionId;
-    let stopping = !!owner()?.stop;
     let lastHeartbeat = Date.now();
     let creating = !existing;
     let cancelling = false;
-    let stoppingAt = null;
     const watch = setInterval(() => {
         try {
             const lease = owner();
-            stopping ||= !!lease?.stop;
-            if (stopping) stoppingAt ??= Date.now();
-            if (!lease || Date.now() >= deadline || (stopping && (job.mode === 'foreground' || Date.now() - stoppingAt >= stopTimeoutMs))
-                || (!creating && (handingOff() || (stopping && !cancelling)))) controller.abort();
+            if (!lease || handingOff()) verification.abort();
+            if (!lease || (!creating && (handingOff() || (lease.stop && !cancelling)))) controller.abort();
             if (lease && Date.now() - lastHeartbeat >= 15000) {
                 save({ heartbeat: Date.now() });
                 lastHeartbeat = Date.now();
             }
-        } catch { controller.abort(); }
+        } catch { controller.abort(); verification.abort(); }
     }, 250);
     const lookup = (cursor) => {
         const suffix = cursor ? '?stream=true&last_event_id=' + encodeURIComponent(cursor) : '';
@@ -155,6 +157,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
     /** A completed SSE envelope may still carry a partial or paused status. */
     function finish(interaction, streamed = false) {
         accept(interaction, job.mode);
+        if (owner()?.stop) return false;
         const status = interaction.status;
         if (status === 'in_progress') return false;
         if (!['completed', 'incomplete', 'requires_action', 'requires_continuation', 'failed', 'cancelled'].includes(status)) {
@@ -168,7 +171,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             .filter(step => ['model_output', 'thought'].includes(step.type));
         const reply = fromGoogleInteraction({ steps, usage: interaction.usage });
         let parts = reply.responseContent.parts;
-        if (!parts.length && streamed) parts = saved;
+        if (!parts.length && (streamed || status === 'requires_action')) parts = saved;
         const suffix = missingGoogleParts(saved, parts);
         if (!suffix || parts.some(part => typeof part.text !== 'string')) {
             defer('mismatch');
@@ -178,6 +181,11 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         const success = hasText && ['completed', 'incomplete', 'requires_continuation'].includes(status);
         // The Google client consumes one text part per SSE block.
         const blocks = suffix.map(part => output([part]));
+        if (status === 'requires_action') {
+            const partial = !job.stream && reply.choices[0].message.content.trim() ? { choices: reply.choices } : null;
+            save({ status, checkUntil: 0, epoch: job.epoch + 1 }, job.stream ? blocks : [], 'deferred', partial);
+            return true;
+        }
         if (status !== 'completed') blocks.push(block({ x_sillytavern: { googleStatus: status } }));
         if (!success) blocks.push(block(failed));
         const result = { ...(success ? reply : failed), x_sillytavern: { ...job.metadata, googleStatus: status } };
@@ -203,7 +211,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
     /** Only text steps are eligible. Checkpoint each translated event before reading the next. */
     async function consume(response, mode) {
         try {
-            for await (const event of googleEvents(response)) {
+            for await (const event of googleEvents(response, () => transport.reset(STREAM_IDLE_MS))) {
                 if (event.event_type === 'interaction.created') {
                     accept(event.interaction, mode);
                     continue;
@@ -259,10 +267,11 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
     async function create() {
         let background = true;
         let reset = false;
-        while (owner()?.state === 'running' && Date.now() < deadline && !controller.signal.aborted) {
+        while (owner()?.state === 'running' && !controller.signal.aborted) {
             creating = true;
-            const response = await fetchImpl(base, { method: 'POST', headers, redirect: 'error',
-                body: JSON.stringify({ ...body, background }), signal: controller.signal });
+            const response = await request(base, { method: 'POST', headers, redirect: 'error',
+                body: JSON.stringify({ ...body, background }) }, controller.signal,
+            job.stream ? STREAM_IDLE_MS : CREATION_TIMEOUT_MS, job.stream);
             if (response.ok) {
                 const mode = background ? 'background' : 'foreground';
                 if (job.stream) {
@@ -322,14 +331,18 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
             }
             creating = false;
         }
-        while (owner() && Date.now() < deadline && !handingOff()) {
+        while (owner() && !handingOff()) {
             if (owner()?.stop || !job.interactionId) break;
             try {
                 const response = await lookup();
                 if (response.ok) {
                     const interaction = await response.json();
                     if (finish(interaction)) return;
-                    if (!manual && job.stream && job.mode === 'background' && job.cursor && !job.noResume) {
+                    if (manual) {
+                        defer(job.status === 'requires_action' ? 'requires_action' : 'in_progress');
+                        return;
+                    }
+                    if (job.stream && job.mode === 'background' && job.cursor && !job.noResume) {
                         const resumed = await lookup(job.cursor);
                         if (resumed.ok && await consume(resumed, job.mode)) return;
                         if (!resumed.ok) {
@@ -342,52 +355,50 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                     break;
                 }
             } catch { break; }
-            if (manual || controller.signal.aborted) break;
+            if (controller.signal.aborted || owner()?.stop) break;
             // Only a successful, still-running interaction needs another status poll.
-            await wait(Math.min(3000, Math.max(0, deadline - Date.now())), undefined, { signal: controller.signal }).catch(() => {});
+            await wait(POLL_MS, undefined, { signal: controller.signal }).catch(() => {});
         }
         if (!owner()) return;
         if (owner()?.stop && job.interactionId) {
             cancelling = true;
-            // Stop may already have aborted the lookup. Bound cancellation independently.
-            const cancelDeadline = Math.min(deadline, Date.now() + stopTimeoutMs);
-            let cancelAccepted;
-            while (!handingOff() && owner()) {
-                const remaining = cancelDeadline - Date.now();
-                if (remaining <= 0) break;
-                try {
-                    const url = base + '/' + encodeURIComponent(job.interactionId);
-                    const opts = { headers: auth, redirect: 'error', signal: AbortSignal.timeout(Math.min(10000, remaining)) };
-                    if (cancelAccepted === undefined) {
-                        const cancel = await fetchImpl(url + '/cancel', { ...opts, method: 'POST' });
-                        cancelAccepted = cancel.ok;
-                        cancel.body?.destroy();
-                        if (Date.now() >= cancelDeadline) break;
+            const url = base + '/' + encodeURIComponent(job.interactionId);
+            const opts = { headers: auth, redirect: 'error' };
+            try {
+                if (!manual && !job.cancelDispatched) {
+                    // Commit before dispatch. A replacement can verify even if the POST outcome was lost.
+                    save({ cancelDispatched: Date.now() });
+                    const cancel = await request(url + '/cancel', { ...opts, method: 'POST' }, verification.signal, CANCEL_TIMEOUT_MS);
+                    cancel.body?.destroy();
+                    if (!cancel.ok) {
+                        defer('unverified');
+                        return;
                     }
-                    const check = await fetchImpl(url, { ...opts, method: 'GET' });
-                    if (check.ok) {
-                        const result = await check.json();
-                        accept(result, job.mode);
-                        if (['cancelled','completed','failed','incomplete','requires_continuation'].includes(result.status)) {
-                            save({ status: result.status === 'cancelled' ? 'cancelled' : 'ended' }, job.stream ? [done] : [], 'cancelled');
-                            return;
-                        }
-                        if (!cancelAccepted || result.status !== 'in_progress') break;
-                    } else {
+                }
+                while (!verification.signal.aborted && owner()) {
+                    const check = await request(url, { ...opts, method: 'GET' }, verification.signal, GOOGLE_STATUS_TIMEOUT_MS);
+                    if (!check.ok) {
                         check.body?.destroy();
                         break;
                     }
-                } catch { break; }
-                const pause = Math.min(3000, cancelDeadline - Date.now());
-                if (manual || handingOff() || pause <= 0) break;
-                await wait(pause);
-            }
+                    const result = await check.json();
+                    accept(result, job.mode);
+                    if (['cancelled', 'completed', 'failed', 'incomplete', 'requires_continuation'].includes(result.status)) {
+                        save({ status: result.status === 'cancelled' ? 'cancelled' : 'ended' }, job.stream ? [done] : [], 'cancelled');
+                        return;
+                    }
+                    if (manual || result.status !== 'in_progress') break;
+                    await wait(POLL_MS, undefined, { signal: verification.signal });
+                }
+            } catch { /* A failed cancellation or verification requires manual intervention. */ }
         }
         if (owner() && handingOff()) {
             save({ released: true, epoch: job.epoch + 1, interactionId: job.interactionId });
         } else if (owner()) defer();
     } finally {
         clearInterval(watch);
+        transport?.close();
+        verification.abort();
         controller.abort();
     }
 }
