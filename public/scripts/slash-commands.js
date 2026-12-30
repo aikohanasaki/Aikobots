@@ -1,5 +1,6 @@
 import { Fuse, DOMPurify } from '../lib.js';
-import { canUseNegativeLookbehind, copyText, flashHighlight } from './utils.js';
+import { canUseNegativeLookbehind, copyText, flashHighlight, uuidv4 } from './utils.js';
+import { AIKOBOTS_SWIPE_UUID_KEY } from './chat-identities.js';
 
 import {
     CHAT_SAVE_RESULT,
@@ -42,6 +43,11 @@ import {
     renameCharacter,
     renameChat,
     saveChatConditional,
+    saveSingleMessageMutation,
+    isCurrentChatSqlite,
+    isSwipingAllowed,
+    canUpdateStoredMessage,
+    syncSwipeToMes,
     saveSettings,
     saveSettingsDebounced,
     scrollChatElementIntoView,
@@ -469,7 +475,7 @@ export function initDefaultSlashCommands() {
         name: 'forcesave',
         callback: async function () {
             await saveSettings();
-            await saveChatConditional();
+            if (await saveChatConditional() !== CHAT_SAVE_RESULT.SAVED) return '';
             toastr.success(t`Chat and settings saved.`);
             return '';
         },
@@ -3673,17 +3679,21 @@ async function addSwipeCallback(args, value) {
         return '';
     }
 
+    const sqlite = isCurrentChatSqlite();
+    if (sqlite && (!isSwipingAllowed() || !canUpdateStoredMessage(chat.length - 1, lastMessage))) return '';
     if (!Array.isArray(lastMessage.swipes)) {
         lastMessage.swipes = [lastMessage.mes];
-        lastMessage.swipe_info = [{}];
+        lastMessage.swipe_info = sqlite ? [{ [AIKOBOTS_SWIPE_UUID_KEY]: uuidv4() }] : [{}];
         lastMessage.swipe_id = 0;
     }
     if (!Array.isArray(lastMessage.swipe_info)) {
         lastMessage.swipe_info = lastMessage.swipes.map(() => ({}));
     }
 
+    if (sqlite) syncMesToSwipe();
     lastMessage.swipes.push(value);
     lastMessage.swipe_info.push({
+        ...(sqlite && { [AIKOBOTS_SWIPE_UUID_KEY]: uuidv4() }),
         send_date: getMessageTimeStamp(),
         gen_started: null,
         gen_finished: null,
@@ -3699,13 +3709,18 @@ async function addSwipeCallback(args, value) {
 
     if (isTrueBoolean(args.switch)) {
         // Make sure ad-hoc changes to extras are saved before swiping away
-        syncMesToSwipe();
-        lastMessage.swipe_id = newSwipeId;
-        lastMessage.mes = lastMessage.swipes[newSwipeId];
-        lastMessage.extra = structuredClone(lastMessage.swipe_info?.[newSwipeId]?.extra ?? lastMessage.extra ?? {});
+        if (sqlite) {
+            syncSwipeToMes(chat.length - 1, newSwipeId);
+        } else {
+            syncMesToSwipe();
+            lastMessage.swipe_id = newSwipeId;
+            lastMessage.mes = lastMessage.swipes[newSwipeId];
+            lastMessage.extra = structuredClone(lastMessage.swipe_info?.[newSwipeId]?.extra ?? lastMessage.extra ?? {});
+        }
     }
 
-    await saveChatConditional();
+    const result = sqlite ? await saveSingleMessageMutation(chat.length - 1, lastMessage) : await saveChatConditional();
+    if (result !== CHAT_SAVE_RESULT.SAVED) return '';
     await reloadCurrentChat();
 
     return String(newSwipeId);
@@ -4406,9 +4421,9 @@ export async function sendMessageAs(args, text) {
     } else {
         chat.push(message);
         const messageId = chat.length - 1;
-        await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'command');
+        await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'command', { pendingSave: true });
         addOneMessage(message);
-        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'command');
+        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'command', { pendingSave: true });
         await persistAppendedChatMessage(messageId, message);
     }
 
@@ -4462,9 +4477,9 @@ export async function sendNarratorMessage(args, text) {
     } else {
         chat.push(message);
         const messageId = chat.length - 1;
-        await eventSource.emit(event_types.MESSAGE_SENT, messageId);
+        await eventSource.emit(event_types.MESSAGE_SENT, messageId, { pendingSave: true });
         addOneMessage(message);
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
+        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId, { pendingSave: true });
         await persistAppendedChatMessage(messageId, message);
     }
 
@@ -4507,9 +4522,9 @@ export async function promptQuietForLoudResponse(who, text) {
 
     chat.push(message);
     const messageId = chat.length - 1;
-    await eventSource.emit(event_types.MESSAGE_SENT, messageId);
+    await eventSource.emit(event_types.MESSAGE_SENT, messageId, { pendingSave: true });
     addOneMessage(message);
-    await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
+    await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId, { pendingSave: true });
     await persistAppendedChatMessage(messageId, message);
 
 }
@@ -4554,9 +4569,9 @@ async function sendCommentMessage(args, text) {
     } else {
         chat.push(message);
         const messageId = chat.length - 1;
-        await eventSource.emit(event_types.MESSAGE_SENT, messageId);
+        await eventSource.emit(event_types.MESSAGE_SENT, messageId, { pendingSave: true });
         addOneMessage(message);
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
+        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId, { pendingSave: true });
         await persistAppendedChatMessage(messageId, message);
     }
 

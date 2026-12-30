@@ -1,7 +1,7 @@
 import { t, translate } from '../../i18n.js';
 import { ensureImageFormatSupported, getBase64Async, getFileExtension, getStringHash, isTrueBoolean, saveBase64AsFile } from '../../utils.js';
 import { getContext, getApiUrl, doExtrasFetch, extension_settings, modules, renderExtensionTemplateAsync } from '../../extensions.js';
-import { appendMediaToMessage, chat_metadata, eventSource, event_types, getRequestHeaders, saveChatConditional, saveSettingsDebounced, substituteParamsExtended } from '../../../script.js';
+import { appendMediaToMessage, chat_metadata, eventSource, event_types, getRequestHeaders, captureMessageTarget, isCurrentChatSqlite, saveSingleMessageMutation, syncSelectedSwipeFields, saveSettingsDebounced, substituteParamsExtended } from '../../../script.js';
 import { getMessageTimeStamp } from '../../RossAscends-mods.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
 import { getMultimodalCaption } from '../shared.js';
@@ -126,7 +126,7 @@ async function wrapCaptionTemplate(caption) {
  * @param {number} mediaIndex Index of the image to caption
  * @returns {Promise<void>}
  */
-async function captionExistingMessage(message, mediaIndex) {
+async function captionExistingMessage(messageId, message, mediaIndex, options) {
     if (!Array.isArray(message?.extra?.media) || message.extra.media.length === 0) {
         return;
     }
@@ -145,7 +145,12 @@ async function captionExistingMessage(message, mediaIndex) {
         throw new Error('Captioning videos is not supported for the current source.');
     }
 
-    const imageData = await fetch(mediaAttachment.url);
+    const current = captureMessageTarget(messageId, message, options);
+    if (!current()) return false;
+    const source = mediaAttachment.url;
+    const originalText = message.mes;
+    const originalTitle = mediaAttachment.title;
+    const imageData = await fetch(source);
     const blob = await imageData.blob();
     const fileName = mediaAttachment.url.split('/').pop().split('?')[0] || 'image.jpg';
     const file = new File([blob], fileName, { type: blob.type });
@@ -158,11 +163,15 @@ async function captionExistingMessage(message, mediaIndex) {
 
     const wrappedCaption = await wrapCaptionTemplate(caption);
 
+    if (!current() || message.extra?.media?.[mediaIndex] !== mediaAttachment || mediaAttachment.url !== source
+        || message.mes !== originalText || mediaAttachment.title !== originalTitle) return false;
+    if (mediaAttachment.captioned && mediaAttachment.title === wrappedCaption) return false;
     const messageText = String(message.mes).trim();
 
     if (!messageText) {
         message.extra.inline_image = false;
         message.mes = wrappedCaption;
+        if (message.swipes?.[message.swipe_id] === originalText) message.swipes[message.swipe_id] = wrappedCaption;
         mediaAttachment.title = wrappedCaption;
         mediaAttachment.captioned = true;
     } else {
@@ -171,6 +180,8 @@ async function captionExistingMessage(message, mediaIndex) {
         mediaAttachment.title = wrappedCaption;
         mediaAttachment.captioned = true;
     }
+    syncSelectedSwipeFields(message, ['media', 'inline_image']);
+    return true;
 }
 
 /**
@@ -237,9 +248,9 @@ async function sendCaptionedMessage(caption, file, fileData) {
     chat_metadata['tainted'] = true;
     context.chat.push(message);
     const messageId = context.chat.length - 1;
-    await eventSource.emit(event_types.MESSAGE_SENT, messageId);
+    await eventSource.emit(event_types.MESSAGE_SENT, messageId, { pendingSave: true });
     context.addOneMessage(message);
-    await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId);
+    await eventSource.emit(event_types.USER_MESSAGE_RENDERED, messageId, { pendingSave: true });
     await context.saveChat();
 }
 
@@ -721,12 +732,14 @@ jQuery(async function () {
         saveSettingsDebounced();
     });
 
-    const onMessageEvent = async (/** @type {number} */ messageId) => {
+    const onMessageEvent = async (/** @type {number} */ messageId, options) => {
         if (!extension_settings.caption.auto_mode) {
             return;
         }
 
         const message = getContext().chat[messageId];
+        const current = captureMessageTarget(messageId, message, options);
+        let changed = false;
         if (Array.isArray(message?.extra?.media) && message.extra.media.length > 0) {
             for (let mediaIndex = 0; mediaIndex < message.extra.media.length; mediaIndex++) {
                 const mediaAttachment = message.extra.media[mediaIndex];
@@ -741,12 +754,16 @@ jQuery(async function () {
                     continue;
                 }
                 try {
-                    await captionExistingMessage(message, mediaIndex);
+                    if (!current()) return;
+                    changed = await captionExistingMessage(messageId, message, mediaIndex, options) || changed;
                 } catch (e) {
                     console.error(`Auto-captioning failed for message ID ${messageId}, media index ${mediaIndex}`, e);
                     continue;
                 }
             }
+        }
+        if (changed && current() && isCurrentChatSqlite() && !options?.pendingSave) {
+            await saveSingleMessageMutation(messageId, message);
         }
     };
 
@@ -764,9 +781,9 @@ jQuery(async function () {
             const messageId = Number(messageBlock.attr('mesid'));
             const mediaIndex = Number(mediaContainer.attr('data-index'));
             const data = getContext().chat[messageId];
-            await captionExistingMessage(data, mediaIndex);
+            if (!await captionExistingMessage(messageId, data, mediaIndex)) return;
             appendMediaToMessage(data, messageBlock, SCROLL_BEHAVIOR.KEEP);
-            await saveChatConditional();
+            await saveSingleMessageMutation(messageId, data);
         } catch (e) {
             console.error('Message image recaption failed', e);
             toastr.error(e.message || 'Unknown error', translate('Failed to caption'));

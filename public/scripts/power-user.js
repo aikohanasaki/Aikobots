@@ -19,6 +19,7 @@ import {
     jumpToMessageWindow,
     saveSettings,
     saveChatConditional,
+    CHAT_SAVE_RESULT,
     setAnimationDuration,
     ANIMATION_DURATION_DEFAULT,
     setActiveGroup,
@@ -4443,7 +4444,7 @@ jQuery(() => {
         const currentChatId = getCurrentChatId();
         if (currentChatId !== undefined && currentChatId !== null) {
             await saveSettings();
-            await saveChatConditional();
+            if (await saveChatConditional() !== CHAT_SAVE_RESULT.SAVED) return;
             await reloadCurrentChat();
         }
     });

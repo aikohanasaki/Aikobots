@@ -978,6 +978,7 @@ let temporaryGroupChat = null;
 const deferredTemporaryGenerationAttempts = new Map();
 const CHAT_SAVE_RESULT = {
     SAVED: 'saved',
+    DEFERRED: 'deferred',
     FAILED: 'failed',
     MISSING_CHAT: 'missing_chat',
 };
@@ -3034,7 +3035,7 @@ function recoverParkedStream() {
 /** Parking skips the normal save flush, so unrelated writes must finish first. */
 function blockParkingForPendingWrites() {
     if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
-        || pendingSqliteAutoEditMessage || messageEditSaveInFlight) {
+        || pendingSqliteAutoEditMessage || messageEditSaveInFlight || pendingMessageUpdates) {
         toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
         return true;
     }
@@ -3090,21 +3091,18 @@ async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
     if (!tab || isCurrentWorkspaceTab(tab)) {
         return;
     }
-    const parkResult = await parkForegroundGeneration({ discardEphemeralMessage: true });
-    if (!parkResult.ok) {
-        return;
-    }
-    discardCurrentChat ||= parkResult.parked;
-
-    if (!discardCurrentChat && isChatSynchronized()) {
-        const pendingSaveResult = await flushDebouncedChatSave();
-        if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) {
-            return;
-        }
-    }
-
-    workspaceTabNavigationInProgress = true;
     try {
+        const parkResult = await parkForegroundGeneration({ discardEphemeralMessage: true });
+        discardCurrentChat ||= parkResult.parked;
+        if (!parkResult.ok || isGenerating() || hasActiveSwipeOperation()) return;
+        if (discardCurrentChat && (blockMessageEditNavigation() || blockParkingForPendingWrites())) return;
+
+        if (!discardCurrentChat && isChatSynchronized()) {
+            const pendingSaveResult = await flushDebouncedChatSave();
+            if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) return;
+        }
+
+        workspaceTabNavigationInProgress = true;
         const chatId = normalizeTopChatFileName(tab.chatId);
         if (!chatId) {
             return;
@@ -3122,7 +3120,7 @@ async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
         await openManageChatsOwnerChat({ type: 'character', id: characterId }, chatId, { discardCurrentChat });
     } finally {
         workspaceTabNavigationInProgress = false;
-        if (discardCurrentChat) recoverParkedStream();
+        recoverParkedStream();
         rememberCurrentChatWorkspaceTab();
     }
 }
@@ -7423,7 +7421,7 @@ export async function flushDebouncedChatSave() {
     if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     const metadataSaveResult = await flushDebouncedMetadataSave();
     if (metadataSaveResult !== CHAT_SAVE_RESULT.SAVED) {
-        return CHAT_SAVE_RESULT.FAILED;
+        return metadataSaveResult;
     }
     const pendingMessageUpdateResult = await flushPendingSqliteMessageUpdateSave();
     if (pendingMessageUpdateResult === CHAT_SAVE_RESULT.FAILED) {
@@ -7436,7 +7434,7 @@ export async function flushDebouncedChatSave() {
 
     if (!hasPendingDebouncedChatSave()) {
         let result = await flushPendingChatSaveQueue();
-        if (chatSaveDirty && !chatSaveQueuePromise) {
+        if (result === CHAT_SAVE_RESULT.SAVED && chatSaveDirty && !chatSaveQueuePromise) {
             result = await saveChatConditional({ immediate: true });
         }
         await chatRevisionOperationQueue;
@@ -7453,7 +7451,7 @@ export async function flushDebouncedChatSave() {
     await chatRevisionOperationQueue;
     const finalMessageUpdateResult = await flushPendingSqliteMessageUpdateSave();
 
-    if (result !== CHAT_SAVE_RESULT.SAVED) {
+    if (result === CHAT_SAVE_RESULT.FAILED) {
         saveChatDebounced();
     }
 
@@ -7517,10 +7515,10 @@ export async function clearChatForNavigation({ flushPendingSave = true, allowRec
                 if (!result.ok || isGenerating() || !validateDestination() || blockMessageEditNavigation()) return false;
                 // As with a tab switch, never flush a parked stream's placeholder into the chat.
                 if (result.parked) {
-                    if (blockParkingForPendingWrites()) return false;
                     flushPendingSave = false;
                 }
             }
+            if (!flushPendingSave && (isGenerating() || hasActiveSwipeOperation() || blockParkingForPendingWrites())) return false;
             await clearChat({ flushPendingSave });
             return true;
         } catch (error) {
@@ -10406,8 +10404,8 @@ class StreamingProcessor {
         await this.resolveGenerationRecovery({ supersedeFailures: true });
 
         if (this.type !== 'impersonate') {
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type, { persistedReply: true });
+            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type, { persistedReply: true });
             await eventSource.emit(event_types.MESSAGE_PERSISTED, this.messageId, this.type, persistedChatIdentity);
         } else {
             await eventSource.emit(event_types.IMPERSONATE_READY, text);
@@ -13088,13 +13086,13 @@ export async function sendMessageAsUser(messageText, messageBias, insertAt = nul
         chat.push(message);
         const chat_id = (chat.length - 1);
         markChatRangeLoaded(chat_id);
-        await eventSource.emit(event_types.MESSAGE_SENT, chat_id);
+        await eventSource.emit(event_types.MESSAGE_SENT, chat_id, { pendingSave: true });
         if (wasViewingLiveTail) {
             addOneMessage(message);
         } else {
             await renderLiveTailWindowAfterSend();
         }
-        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, chat_id);
+        await eventSource.emit(event_types.USER_MESSAGE_RENDERED, chat_id, { pendingSave: true });
         const saveResult = currentChatFileNameLooksSqlite()
             ? await saveSqliteMessageAppend(chat_id, message)
             : await saveChatConditional();
@@ -13764,9 +13762,9 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         const chat_id = swipeTargetValidation.messageId;
         mutationMessageId = chat_id;
         mutation = 'update';
-        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type, { pendingSave: true });
         addOneMessage(chat[chat_id], { type: 'swipe' });
-        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type, { pendingSave: true });
     } else if (type === 'append' || type === 'continue') {
         console.debug('Trying to append.');
         oldMessage = chat[chat.length - 1]['mes'];
@@ -13788,9 +13786,9 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         const chat_id = (chat.length - 1);
         mutationMessageId = chat_id;
         mutation = 'update';
-        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type, { pendingSave: true });
         addOneMessage(chat[chat_id], { type: 'swipe' });
-        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type, { pendingSave: true });
     } else if (type === 'appendFinal') {
         oldMessage = chat[chat.length - 1]['mes'];
         console.debug('Trying to appendFinal.');
@@ -13812,9 +13810,9 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         const chat_id = (chat.length - 1);
         mutationMessageId = chat_id;
         mutation = 'update';
-        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type, { pendingSave: true });
         addOneMessage(chat[chat_id], { type: 'swipe' });
-        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type, { pendingSave: true });
 
     } else {
         console.debug('entering chat update routine for non-swipe post');
@@ -13862,9 +13860,9 @@ export async function saveReply({ type, getMessage, fromStreaming = false, title
         mutation = 'append';
         markChatRangeLoaded(chat_id);
 
-        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, type, { pendingSave: true });
         addOneMessage(chat[chat_id]);
-        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type);
+        !fromStreaming && await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, type, { pendingSave: true });
     }
 
     const item = chat[chat.length - 1];
@@ -14628,7 +14626,7 @@ export function saveChatDebounced() {
 
         console.debug('Chat save timeout triggered');
         const saveResult = await saveChatConditional();
-        console.debug(saveResult === CHAT_SAVE_RESULT.SAVED ? 'Chat saved' : 'Chat save failed');
+        console.debug('Chat save result', saveResult);
     }, DEFAULT_CHAT_SAVE_EDIT_TIMEOUT);
 }
 
@@ -15239,8 +15237,8 @@ async function getChatResult() {
 
     if (getTotalChatMessages() === 1 && chat[0]) {
         const chat_id = 0;
-        await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message');
-        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, 'first_message');
+        await eventSource.emit(event_types.MESSAGE_RECEIVED, chat_id, 'first_message', { pendingSave: chatLoadState.hasLocalPristineGreeting });
+        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat_id, 'first_message', { pendingSave: chatLoadState.hasLocalPristineGreeting });
     }
 
     return true;
@@ -15299,10 +15297,10 @@ export async function refreshPristineFirstMessage() {
     const message = getFirstMessage();
     chat.splice(0, chat.length, message);
     const messageId = chat.length - 1;
-    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'first_message');
+    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'first_message', { pendingSave: true });
     await clearChat();
     await printMessages();
-    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'first_message');
+    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'first_message', { pendingSave: true });
     await recomputeTimedWorldInfo();
 
     return true;
@@ -15763,6 +15761,7 @@ function openMessageDelete(fromSlashCommand) {
 
 const SQLITE_AUTO_EDIT_SAVE_DELAY = 500;
 let sqliteMessageUpdateSaveQueue = Promise.resolve();
+let pendingMessageUpdates = 0;
 let sqliteAutoEditSaveTimer = null;
 let pendingSqliteAutoEditMessage = null;
 
@@ -15790,7 +15789,7 @@ async function flushPendingSqliteMessageUpdateSave() {
         return CHAT_SAVE_RESULT.SAVED;
     }
 
-    const saveResult = await saveMessageUpdateByUuid(pendingEdit.message, pendingEdit);
+    const saveResult = await savePendingSqliteEdit(pendingEdit);
     await waitForSqliteMessageUpdateSaveQueue();
     return saveResult;
 }
@@ -15803,11 +15802,20 @@ function cancelPendingSqliteAutoEditSave() {
     pendingSqliteAutoEditMessage = null;
 }
 
-function scheduleSqliteAutoEditSave(message, editContext) {
+/** Coalesce drafts only when they belong to the same message. */
+export function scheduleSqliteAutoEditSave(message, editContext = {}) {
+    const previous = pendingSqliteAutoEditMessage;
+    if (previous && previous.message !== message) {
+        cancelPendingSqliteAutoEditSave();
+        void savePendingSqliteEdit(previous);
+    } else if (previous?.ordinaryTextEdit) {
+        editContext = { ordinaryTextEdit: true, selectedSwipeUuid: previous.selectedSwipeUuid };
+    }
     pendingSqliteAutoEditMessage = {
         message,
         ...editContext,
         chatIdentity: captureMessageEditChatIdentity(),
+        current: previous?.message === message ? previous.current : captureMessageTarget(chat.indexOf(message), message),
     };
     if (sqliteAutoEditSaveTimer) {
         clearTimeout(sqliteAutoEditSaveTimer);
@@ -15817,13 +15825,25 @@ function scheduleSqliteAutoEditSave(message, editContext) {
         sqliteAutoEditSaveTimer = null;
         const pendingEdit = pendingSqliteAutoEditMessage;
         pendingSqliteAutoEditMessage = null;
-        saveMessageUpdateByUuid(pendingEdit?.message, pendingEdit).then((saveResult) => {
-            if (saveResult !== CHAT_SAVE_RESULT.SAVED
-                && deferAuthoritativeReloadAfterMessageEdit(pendingEdit?.chatIdentity ?? null)) {
-                toastr.warning(t`The automatic message save failed. Your edit is still open; retry it, or cancel to reload the saved message.`);
-            }
-        });
+        void savePendingSqliteEdit(pendingEdit);
     }, SQLITE_AUTO_EDIT_SAVE_DELAY);
+}
+
+/** Keep the draft available if an automatic write fails. */
+async function savePendingSqliteEdit(pendingEdit) {
+    let saveResult = CHAT_SAVE_RESULT.FAILED;
+    if (pendingEdit.current()) {
+        try {
+            saveResult = await saveMessageUpdateByUuid(pendingEdit.message, pendingEdit);
+        } catch {
+            saveResult = CHAT_SAVE_RESULT.FAILED;
+        }
+    }
+    if (saveResult !== CHAT_SAVE_RESULT.SAVED
+        && deferAuthoritativeReloadAfterMessageEdit(pendingEdit?.chatIdentity ?? null)) {
+        toastr.warning(t`The automatic message save failed. Your edit is still open; retry it, or cancel to reload the saved message.`);
+    }
+    return saveResult;
 }
 
 function messageEditAuto(div) {
@@ -16304,6 +16324,68 @@ async function cloneEditedMessage() {
     }
 }
 
+/** Mirror only the changed fields already stored with the selected swipe. */
+export function syncSelectedSwipeFields(message, fields) {
+    const extra = message.swipe_info?.[message.swipe_id]?.extra;
+    if (!extra || extra === message.extra) return;
+    for (const field of fields) {
+        if (!Object.hasOwn(extra, field)) continue;
+        if (message.extra && Object.hasOwn(message.extra, field)) extra[field] = structuredClone(message.extra[field]);
+        else delete extra[field];
+    }
+}
+
+/** Capture the exact message and selected swipe before an asynchronous operation. */
+export function captureMessageTarget(messageId, message, { pendingSave = false, persistedReply = false } = {}) {
+    const key = getActiveChatRevisionKey();
+    const uuid = message?.[AIKOBOTS_MESSAGE_UUID_KEY];
+    const swipe = message?.swipe_id;
+    const swipeUuid = message?.swipe_info?.[swipe]?.[AIKOBOTS_SWIPE_UUID_KEY];
+    const writable = pendingSave || canUpdateStoredMessage(messageId, message, persistedReply);
+    return () => writable && Boolean(message) && key === getActiveChatRevisionKey() && chat[messageId] === message
+        && message[AIKOBOTS_MESSAGE_UUID_KEY] === uuid && message.swipe_id === swipe
+        && message.swipe_info?.[swipe]?.[AIKOBOTS_SWIPE_UUID_KEY] === swipeUuid && isChatSynchronized()
+        && (pendingSave || canUpdateStoredMessage(messageId, message, persistedReply));
+}
+
+/** Check admission before changing a stored message or submitting an update. */
+export function canUpdateStoredMessage(messageId, message, persistedReply = false) {
+    if (!message || chat[messageId] !== message || !isChatSynchronized()) return false;
+    if (!currentChatFileNameLooksSqlite()) return true;
+    const uuid = message[AIKOBOTS_MESSAGE_UUID_KEY];
+    if (!isChatMessageLoaded(messageId) || !isValidAikobotsUuid(uuid)
+        || chatLoadState.parkedStreamKey || chatLoadState.hasLocalPristineGreeting
+        || pendingStreamingSqliteMutation?.messageUuid === uuid
+        || (!persistedReply && isGenerating() && Number(messageId) === chat.length - 1)) return false;
+    const swipe = validateMessageSwipeState(message);
+    if (!swipe.ok || swipe.ambiguousConflicts.length) return false;
+    if (message.swipes && !isValidAikobotsUuid(swipe.selectedSwipeUuid)) return false;
+    return findMessageByAikobotsUuid(chat, uuid).message === message;
+}
+
+/** Persist one existing message through the active storage backend. */
+export async function saveSingleMessageMutation(messageId, message, { persistedReply = false } = {}) {
+    if (!canUpdateStoredMessage(messageId, message, persistedReply)) {
+        toastr.warning(t`Message update failed.`);
+        return CHAT_SAVE_RESULT.FAILED;
+    }
+    if (!currentChatFileNameLooksSqlite()) {
+        if (selected_group && await saveCurrentGroupMessageIncremental(messageId, message) === CHAT_SAVE_RESULT.SAVED) {
+            return CHAT_SAVE_RESULT.SAVED;
+        }
+        return saveChatConditional();
+    }
+    const key = getActiveChatRevisionKey();
+    const edit = pendingSqliteAutoEditMessage?.message === message ? pendingSqliteAutoEditMessage : undefined;
+    if (edit) cancelPendingSqliteAutoEditSave();
+    const result = await saveMessageUpdateByUuid(message, edit).catch(() => CHAT_SAVE_RESULT.FAILED);
+    if (result !== CHAT_SAVE_RESULT.SAVED && key === getActiveChatRevisionKey() && chat[messageId] === message) {
+        if (isChatSynchronized()) requireChatRecovery('rejected');
+        protectMutation('update', message.mes);
+    }
+    return result;
+}
+
 async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, selectedSwipeUuid = null } = {}) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
         return CHAT_SAVE_RESULT.FAILED;
@@ -16320,22 +16402,30 @@ async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, sele
         return CHAT_SAVE_RESULT.FAILED;
     }
 
-    ensureMessageIdentity(message, { generateUuid: uuidv4 });
     const messageUuid = message[AIKOBOTS_MESSAGE_UUID_KEY];
-    if (!messageUuid) {
+    if (!isValidAikobotsUuid(messageUuid)) {
         return CHAT_SAVE_RESULT.FAILED;
     }
 
     const revisionKey = getActiveChatRevisionKey();
-    const saveMessage = () => revisionKey !== getActiveChatRevisionKey() ? CHAT_SAVE_RESULT.FAILED : saveSqliteChatMutation('update', {
-        message_uuid: messageUuid,
-        message: structuredClone(message),
-        ...(ordinaryTextEdit ? {
-            mutation_type: 'ordinary_text_edit',
-            selected_swipe_uuid: selectedSwipeUuid,
-        } : {}),
-    }, t`Message update failed.`);
-    const queuedSave = sqliteMessageUpdateSaveQueue.then(saveMessage, saveMessage);
+    const snapshot = structuredClone(message);
+    const saveMessage = () => {
+        if (revisionKey !== getActiveChatRevisionKey() || findMessageByAikobotsUuid(chat, messageUuid).message !== message) {
+            return CHAT_SAVE_RESULT.FAILED;
+        }
+        return saveSqliteChatMutation('update', {
+            message_uuid: messageUuid,
+            message: snapshot,
+            ...(ordinaryTextEdit ? {
+                mutation_type: 'ordinary_text_edit',
+                selected_swipe_uuid: selectedSwipeUuid,
+            } : {}),
+        }, t`Message update failed.`);
+    };
+    pendingMessageUpdates++;
+    const queuedSave = sqliteMessageUpdateSaveQueue.then(saveMessage, saveMessage).finally(() => {
+        pendingMessageUpdates--;
+    });
     sqliteMessageUpdateSaveQueue = queuedSave.catch(() => {});
     return queuedSave;
 }
@@ -16720,7 +16810,7 @@ async function messageEditDone(div) {
     } catch (error) {
         editEventError = error;
     }
-    if (!isMessageEditChatIdentityActive(editChatIdentity)) {
+    if (!isMessageEditChatIdentityActive(editChatIdentity) || chat[messageId] !== mes) {
         if (editEventError) {
             throw editEventError;
         }
@@ -16763,12 +16853,12 @@ async function messageEditDone(div) {
 
     let saveResult;
     try {
-        await eventSource.emit(event_types.MESSAGE_UPDATED, messageId);
-        if (!isMessageEditChatIdentityActive(editChatIdentity)) {
+        await eventSource.emit(event_types.MESSAGE_UPDATED, messageId, { pendingSave: currentChatFileNameLooksSqlite() });
+        if (!isMessageEditChatIdentityActive(editChatIdentity) || chat[messageId] !== mes) {
             return false;
         }
         if (currentChatFileNameLooksSqlite()) {
-            cancelPendingSqliteAutoEditSave();
+            if (pendingSqliteAutoEditMessage?.message === mes) cancelPendingSqliteAutoEditSave();
             saveResult = await saveMessageUpdateByUuid(mes, { ordinaryTextEdit, selectedSwipeUuid });
         } else if (selected_group) {
             saveResult = await saveCurrentGroupMessageIncremental(messageId, mes);
@@ -16795,6 +16885,7 @@ async function messageEditDone(div) {
         return false;
     }
 
+    if (!isMessageEditChatIdentityActive(editChatIdentity) || chat[messageId] !== mes) return false;
     if (reasoningEdit?.changed) {
         updateMessageBlock(messageId, mes);
         await eventSource.emit(event_types.MESSAGE_REASONING_EDITED, messageId);
@@ -20502,11 +20593,11 @@ async function drainChatSaveQueue() {
             const options = chatSaveRequestOptions;
             if (hasActiveSwipeOperation()) {
                 chatSaveDeferredForSwipeGeneration = true;
-                return finalResult;
+                return CHAT_SAVE_RESULT.DEFERRED;
             }
             if (shouldDeferChatSaveForStreamingMutation(options)) {
                 chatSaveDeferredForStreamingMutation = true;
-                return finalResult;
+                return CHAT_SAVE_RESULT.DEFERRED;
             }
 
             chatSaveDirty = false;
@@ -20515,7 +20606,6 @@ async function drainChatSaveQueue() {
             finalResult = result;
 
             if (result !== CHAT_SAVE_RESULT.SAVED) {
-                chatSaveDirty = false;
                 break;
             }
         }
@@ -20607,7 +20697,8 @@ export async function saveChatConditional(options = {}) {
         ...saveOptions,
     };
 
-    if (!chatSaveQueuePromise) {
+    let pending = chatSaveQueuePromise;
+    if (!pending) {
         let runImmediately = false;
         let started = false;
         chatSaveQueuePromise = new Promise((resolve, reject) => {
@@ -20637,10 +20728,10 @@ export async function saveChatConditional(options = {}) {
             }
         }).catch((error) => {
             console.error('Error saving chat', error);
-            chatSaveDirty = false;
             return CHAT_SAVE_RESULT.FAILED;
         });
 
+        pending = chatSaveQueuePromise;
         if (runImmediately) {
             void chatSaveQueueRun?.();
         }
@@ -20649,7 +20740,7 @@ export async function saveChatConditional(options = {}) {
         void chatSaveQueueRun?.();
     }
 
-    return chatSaveQueuePromise;
+    return pending;
 }
 
 /**
@@ -21718,7 +21809,7 @@ export async function swipe(event, direction, { source, repeated, message = chat
             appendMediaToMessage(chat[mesId], thisMesDiv);
         }
 
-        await eventSource.emit(event_types.MESSAGE_SWIPED, mesId);
+        await eventSource.emit(event_types.MESSAGE_SWIPED, mesId, { pendingSave: true });
 
         if (runGenerate) {
             if (!isChatSynchronized()) {

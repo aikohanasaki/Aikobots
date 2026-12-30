@@ -1,6 +1,9 @@
 import { Popper } from '../../../lib.js';
 import {
     animation_duration,
+    captureMessageTarget,
+    saveSingleMessageMutation,
+    syncSelectedSwipeFields,
     appendMediaToMessage,
     event_types,
     eventSource,
@@ -4170,9 +4173,9 @@ async function sendMessage(prompt, image, generationType, additionalNegativePref
     };
     context.chat.push(message);
     const messageId = context.chat.length - 1;
-    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'extension');
+    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'extension', { pendingSave: true });
     context.addOneMessage(message);
-    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'extension');
+    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'extension', { pendingSave: true });
     await context.saveChat();
 }
 
@@ -4304,7 +4307,7 @@ let buttonAbortController = null;
  * @param {boolean} [options.animate] Whether to animate the media during generation.
  * @returns {Promise<void>} A promise that resolves when the image generation process is complete.
  */
-async function sdMessageButton($icon, { animate } = {}) {
+async function sdMessageButton($icon, { animate, pendingSave = false } = {}) {
     /**
      * Sets the icon to indicate busy or idle state.
      * @param {boolean} isBusy Whether the icon should indicate a busy state.
@@ -4337,25 +4340,24 @@ async function sdMessageButton($icon, { animate } = {}) {
         return;
     }
 
-    if (!message.extra || typeof message.extra !== 'object') {
-        message.extra = {};
-    }
-
-    if (!Array.isArray(message.extra.media)) {
-        message.extra.media = [];
-    }
+    const current = captureMessageTarget(messageId, message);
+    if (!current()) return;
+    const media = message.extra?.media;
+    const list = Array.isArray(media) ? media : [];
 
     /** @type {MediaAttachment} */
-    const selectedMedia = message.extra.media.length > 0
-        ? (message.extra.media[message.extra.media_index] ?? message.extra.media[message.extra.media.length - 1])
+    const selectedMedia = list.length > 0
+        ? (list[message.extra.media_index] ?? list[list.length - 1])
         : { url: '', title: message.mes, type: MEDIA_TYPE.IMAGE, generation_type: generationMode.FREE };
 
-    if (animate && message.extra.media.length > 0) {
-        const index = message.extra.media.indexOf(selectedMedia);
+    if (animate && list.length > 0) {
+        const index = list.indexOf(selectedMedia);
         $media = messageElement.find(`.mes_media_container[data-index="${index}"]`).find('.mes_img, .mes_video');
     }
 
     buttonAbortController = new AbortController();
+    const source = message.mes;
+    const selectedIndex = message.extra?.media_index;
     const newMediaAttachment = await generateMediaSwipe(
         selectedMedia,
         message,
@@ -4364,18 +4366,22 @@ async function sdMessageButton($icon, { animate } = {}) {
         buttonAbortController,
     );
 
-    if (!newMediaAttachment) {
+    if (!newMediaAttachment || !current() || message.mes !== source || message.extra?.media !== media
+        || message.extra?.media_index !== selectedIndex || (list.length && !list.includes(selectedMedia))) {
         return;
     }
 
     // If already contains an image and it's not inline - leave it as is
-    message.extra.inline_image = !(message.extra.media.length && !message.extra.inline_image);
+    message.extra ??= {};
+    message.extra.media = list;
+    message.extra.inline_image = !(list.length && !message.extra.inline_image);
     message.extra.media.push(newMediaAttachment);
-    message.extra.media_index = message.extra.media.length - 1;
+    message.extra.media_index = list.length - 1;
+    syncSelectedSwipeFields(message, ['media', 'media_index', 'inline_image']);
 
     appendMediaToMessage(message, messageElement, SCROLL_BEHAVIOR.KEEP);
 
-    await context.saveChat();
+    if (!pendingSave) await saveSingleMessageMutation(messageId, message);
 }
 
 async function onCharacterPromptShareInput() {
@@ -4432,9 +4438,9 @@ async function generateMediaSwipe(mediaAttachment, message, onStart, onComplete,
         $(stopButton).show();
         eventSource.once(CUSTOM_STOP_EVENT, stopListener);
         const callback = (_a, _b, _c, _d, _e, _f, format) => { result.type = isVideo(format) ? MEDIA_TYPE.VIDEO : MEDIA_TYPE.IMAGE; };
-        const savedPrompt = mediaAttachment.title ?? message.extra.title ?? '';
+        const savedPrompt = mediaAttachment.title ?? message.extra?.title ?? '';
         const prompt = await refinePrompt(savedPrompt, false);
-        const savedNegative = mediaAttachment.negative ?? message.extra.negative ?? '';
+        const savedNegative = mediaAttachment.negative ?? message.extra?.negative ?? '';
         const negative = savedNegative ? await refinePrompt(savedNegative, true) : '';
 
         const context = getContext();
@@ -4514,7 +4520,8 @@ async function onImageSwiped({ message, element, direction }) {
         accountStorage.setItem(key, 'true');
     }
 
-    await sdMessageButton(element.find('.sd_message_gen'), { animate: true });
+    if (getContext().chat[Number(element.attr('mesid'))] !== message) return;
+    await sdMessageButton(element.find('.sd_message_gen'), { animate: true, pendingSave: true });
 }
 
 /**

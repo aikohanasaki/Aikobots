@@ -154,7 +154,7 @@ export function saveMetadataDebounced() {
 
         console.debug('Saving metadata...');
         const result = await newContext.saveMetadata();
-        console.debug('Saved metadata...');
+        console.debug('Metadata save result', result);
         return result;
     };
     saveMetadataTimeout = setTimeout(() => {

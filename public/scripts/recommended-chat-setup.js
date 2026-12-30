@@ -383,7 +383,7 @@ async function applyRecommendedSetup() {
             revision: summary.revision,
         };
         const metadataSaved = await saveMetadata();
-        if (metadataSaved === CHAT_SAVE_RESULT.FAILED) {
+        if (metadataSaved !== CHAT_SAVE_RESULT.SAVED) {
             throw new Error('The setup was installed, but the chat binding could not be saved. Retry Recommended Chat Setup.');
         }
         toastr.success(translate('Recommended Chat Setup loaded.'), translate('Recommended Chat Setup'));

@@ -1,7 +1,7 @@
 import {
     moment,
 } from '../lib.js';
-import { beginReasoningEditSession, captureMessageEditChatIdentity, chat, CHAT_SAVE_RESULT, clearActiveMessageEditSession, closeMessageEditor, deferAuthoritativeReloadAfterMessageEdit, event_types, eventSource, finishMessageEditProtection, hasActiveMessageEditSession, isGenerating, isMessageEditChatIdentityActive, main_api, messageFormatting, resolveReasoningEditSession, saveChatConditional, saveChatDebounced, saveSettingsDebounced, substituteParams, syncMesToSwipe, updateMessageBlock } from '../script.js';
+import { syncSelectedSwipeFields, canUpdateStoredMessage, isCurrentChatSqlite, saveSingleMessageMutation, scheduleSqliteAutoEditSave, beginReasoningEditSession, captureMessageEditChatIdentity, chat, CHAT_SAVE_RESULT, clearActiveMessageEditSession, closeMessageEditor, deferAuthoritativeReloadAfterMessageEdit, event_types, eventSource, finishMessageEditProtection, hasActiveMessageEditSession, isGenerating, isMessageEditChatIdentityActive, main_api, messageFormatting, resolveReasoningEditSession, saveChatConditional, saveChatDebounced, saveSettingsDebounced, substituteParams, syncMesToSwipe, updateMessageBlock } from '../script.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { getCurrentLocale, t, translate } from './i18n.js';
 import { MacrosParser } from './macros.js';
@@ -1205,9 +1205,7 @@ function registerReasoningSlashCommands() {
         callback: async (args, value) => {
             const messageId = !isNaN(Number(args.at)) ? Number(args.at) : chat.length - 1;
             const message = chat[messageId];
-            if (!message) {
-                return '';
-            }
+            if (!canUpdateStoredMessage(messageId, message)) return '';
             // Make sure the message has an extra object
             if (!message.extra || typeof message.extra !== 'object') {
                 message.extra = {};
@@ -1219,7 +1217,8 @@ function registerReasoningSlashCommands() {
                 message.extra.reasoning = String(value ?? '');
                 message.extra.reasoning_type = ReasoningType.Manual;
             }
-            await saveChatConditional();
+            syncSelectedSwipeFields(message, ['reasoning', 'reasoning_type', 'reasoning_display_text', 'reasoning_duration', 'reasoning_signature']);
+            if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return '';
 
             closeMessageEditor('reasoning');
             updateMessageBlock(messageId, message);
@@ -1450,12 +1449,12 @@ function setReasoningEventHandlers() {
         const editChatIdentity = captureMessageEditChatIdentity();
         let saveResult;
         try {
-            saveResult = await saveChatConditional();
+            saveResult = await saveSingleMessageMutation(messageId, message);
         } catch (error) {
             console.error('Reasoning edit save failed', error);
             saveResult = CHAT_SAVE_RESULT.FAILED;
         }
-        if (!isMessageEditChatIdentityActive(editChatIdentity)) {
+        if (!isMessageEditChatIdentityActive(editChatIdentity) || chat[messageId] !== message) {
             return;
         }
         if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
@@ -1521,7 +1520,6 @@ function setReasoningEventHandlers() {
         messageBlock.find('.mes_reasoning_details').attr('open', '');
         beginReasoningEditSession(messageId);
         messageBlock.find('.mes_reasoning_edit').trigger('click');
-        await saveChatConditional();
     });
 
     $(document).on('click', '.mes_reasoning_delete', async function (e) {
@@ -1538,11 +1536,12 @@ function setReasoningEventHandlers() {
         if (!message?.extra) {
             return;
         }
+        if (!canUpdateStoredMessage(messageId, message)) return;
         clearStoredReasoningFields(swipeInfo?.extra ?? message.extra);
         if (swipeInfo && Number(message.swipe_id) === Number(swipeIndex)) {
             clearStoredReasoningFields(message.extra);
         }
-        await saveChatConditional();
+        if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return;
         updateMessageBlock(messageId, message);
         const textarea = messageBlock.find('.reasoning_edit_textarea');
         textarea.remove();
@@ -1573,7 +1572,8 @@ function setReasoningEventHandlers() {
 
         updateReasoningTargetFromValue({ message, messageBlock, swipeInfo, swipeIndex }, String($(this).val()));
         updateReasoningUI(messageBlock);
-        saveChatDebounced();
+        if (isCurrentChatSqlite()) scheduleSqliteAutoEditSave(message);
+        else saveChatDebounced();
     });
 }
 
@@ -1682,7 +1682,7 @@ export function parseReasoningInSwipes(swipes, swipeInfoArray, duration) {
 }
 
 function registerReasoningAppEvents() {
-    const eventHandler = async (/** @type {string} */ type, /** @type {number} */ idx) => {
+    const eventHandler = async (/** @type {string} */ type, /** @type {number} */ idx, options) => {
         const message = chat[idx];
 
         if (!message) {
@@ -1690,11 +1690,18 @@ function registerReasoningAppEvents() {
             return null;
         }
 
+        if (!options?.pendingSave && !canUpdateStoredMessage(idx, message, options?.persistedReply)) return;
+        const persist = async () => {
+            if (options?.pendingSave) return;
+            if (isCurrentChatSqlite()) await saveSingleMessageMutation(idx, message, options);
+            else saveChatDebounced();
+        };
+
         if (shouldStripAiThinkingFromResponses()) {
             const contentUpdated = stripThinkingFromMessage(message, { includeSwipes: false });
             if (contentUpdated) {
                 syncMesToSwipe(idx);
-                saveChatDebounced();
+                await persist();
 
                 const messageRendered = document.querySelector(`.mes[mesid="${idx}"]`) !== null;
                 if (messageRendered) {
@@ -1733,7 +1740,9 @@ function registerReasoningAppEvents() {
             message.extra = {};
         }
 
-        const contentUpdated = !!parsedReasoning.reasoning || parsedReasoning.content !== message.mes;
+        const previousReasoning = message.extra.reasoning;
+        const previousType = message.extra.reasoning_type;
+        const previousText = message.mes;
 
         // If reasoning was found, add it to the message
         if (parsedReasoning.reasoning) {
@@ -1746,9 +1755,9 @@ function registerReasoningAppEvents() {
             message.mes = parsedReasoning.content;
         }
 
-        if (contentUpdated) {
+        if (previousReasoning !== message.extra.reasoning || previousType !== message.extra.reasoning_type || previousText !== message.mes) {
             syncMesToSwipe(idx);
-            saveChatDebounced();
+            await persist();
 
             // Find if a message already exists in DOM and must be updated
             const messageRendered = document.querySelector(`.mes[mesid="${idx}"]`) !== null;
@@ -1760,7 +1769,7 @@ function registerReasoningAppEvents() {
     };
 
     for (const event of [event_types.MESSAGE_RECEIVED, event_types.MESSAGE_UPDATED]) {
-        eventSource.on(event, (/** @type {number} */ idx) => eventHandler(event, idx));
+        eventSource.on(event, (/** @type {number} */ idx, typeOrOptions, options) => eventHandler(event, idx, options ?? typeOrOptions));
     }
 
     for (const event of [event_types.GENERATION_STOPPED, event_types.GENERATION_ENDED, event_types.CHAT_CHANGED]) {

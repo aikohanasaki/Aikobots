@@ -285,3 +285,168 @@ test('a local change during the server read prevents replacement and asks for an
     assert.equal(state.busy, false);
     assert.equal(warnings, 1);
 });
+
+test('deferred chat saves retain options and resume once for both queue entry points', async () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const start = source.indexOf('async function drainChatSaveQueue()');
+    const end = source.indexOf(' * Saves the chat to the server.', start);
+    for (const swipe of [true, false]) {
+        for (const immediate of [true, false]) {
+            const writes = [];
+            const context = vm.createContext({
+                setTimeout, clearTimeout, console, CHAT_SAVE_QUEUE_COALESCE_TIMEOUT: 1,
+                CHAT_SAVE_RESULT: { SAVED: 'saved', DEFERRED: 'deferred', FAILED: 'failed' },
+                chatSaveQueuePromise: null, chatSaveQueueTimer: null, chatSaveRequestOptions: {},
+                chatSaveDeferredForSwipeGeneration: false, chatSaveDeferredForStreamingMutation: false,
+                isChatSynchronized: () => true, SWIPE_STATE: { SWIPING: 1, NONE: 0 }, swipeState: Number(swipe),
+                streaming: !swipe, isPendingStreamingSqliteMutationActive: () => context.streaming,
+                saveChatOnce: async options => { writes.push(options); return 'saved'; },
+            });
+            vm.runInContext(source.slice(start, end).replace('export async function', 'async function').replace(/\/\*\*\s*$/, ''), context);
+            assert.equal(await context.saveChatConditional({ immediate, forceFull: true }), 'deferred');
+            assert.equal(context.chatSaveDirty, true);
+            assert.equal(writes.length, 0);
+            context.swipeState = 0;
+            context.streaming = false;
+            context.resumeChatSaveAfterSwipeGeneration();
+            context.resumeChatSaveAfterStreamingMutation();
+            await context.chatSaveQueuePromise;
+            assert.equal(writes.length, 1);
+            assert.equal(writes[0].forceFull, true);
+            assert.equal(context.chatSaveDirty, false);
+        }
+    }
+});
+
+test('single-message saves target only a loaded UUID and reject stale or ambiguous targets', async () => {
+    const identities = await import('../public/scripts/chat-identities.js');
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const start = source.indexOf('export function syncSelectedSwipeFields(');
+    const end = source.indexOf('function getCurrentSqliteChatMutationOwnerFields', start);
+    for (const selected_group of [null, 'group']) {
+        const writes = [];
+        const message = { aikobots_message_uuid: '11111111-1111-4111-8111-111111111111', mes: 'original' };
+        const chat = Array(10000);
+        chat[500] = message;
+        const context = vm.createContext({
+            ...identities, chat, selected_group, structuredClone, chatLoadState: {},
+            CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+            isChatSynchronized: () => true, currentChatFileNameLooksSqlite: () => true,
+            isChatMessageLoaded: id => id === 500, isGenerating: () => true,
+            getActiveChatRevisionKey: () => 'chat', pendingStreamingSqliteMutation: null,
+            pendingSqliteAutoEditMessage: null, sqliteMessageUpdateSaveQueue: Promise.resolve(),
+            pendingMessageUpdates: 0, toastr: { warning() {} }, t: strings => strings[0],
+            saveSqliteChatMutation: async (operation, body) => { writes.push({ operation, body }); return 'saved'; },
+        });
+        vm.runInContext(source.slice(start, end).replaceAll('export ', ''), context);
+        const current = context.captureMessageTarget(500, message);
+        const save = context.saveSingleMessageMutation(500, message);
+        assert.equal(context.pendingMessageUpdates, 1);
+        message.mes = 'newer';
+        assert.equal(await save, 'saved');
+        assert.equal(context.pendingMessageUpdates, 0);
+        assert.equal(writes[0].operation, 'update');
+        assert.equal(writes[0].body.message_uuid, message.aikobots_message_uuid);
+        assert.equal(writes[0].body.message.mes, 'original');
+        chat[501] = { ...message };
+        assert.equal(await context.saveSingleMessageMutation(500, message), 'failed');
+        chat[500] = { ...message };
+        assert.equal(current(), false);
+        assert.equal(await context.saveSingleMessageMutation(500, message), 'failed');
+        assert.equal(writes.length, 1);
+        const swiped = {
+            swipe_id: 0, extra: { display_text: 'new' },
+            swipe_info: [{ extra: { display_text: 'old', imported: 'keep' } }, { extra: { display_text: 'other' } }],
+        };
+        context.syncSelectedSwipeFields(swiped, ['display_text']);
+        assert.deepEqual(swiped.swipe_info[0].extra, { display_text: 'new', imported: 'keep' });
+        assert.equal(swiped.swipe_info[1].extra.display_text, 'other');
+    }
+});
+
+test('translation joins an editor save and only persists changed post-save results', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/extensions/translate/index.js', import.meta.url), 'utf8');
+    const message = { mes: 'input', extra: {} };
+    const chat = [message];
+    const saves = [];
+    let resolveTranslation;
+    const context = vm.createContext({
+        getContext: () => ({ chat }), isGeneratingSwipe: () => false,
+        captureMessageTarget: (id, target) => () => chat[id] === target,
+        canUpdateStoredMessage: () => true, isCurrentChatSqlite: () => true, syncSelectedSwipeFields() {},
+        extension_settings: { translate: { target_language: 'fr' } }, autoModeOptions: { NONE: 'none' },
+        incomingTypes: [], outgoingTypes: [], shouldTranslate: () => true, substituteParams: text => text,
+        translate: async () => 'translated', updateMessageBlock() {}, updateReasoningUI() {},
+        saveSingleMessageMutation: async id => saves.push(id),
+    });
+    const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    vm.runInContext([
+        section('async function translateIncomingMessage(', 'async function translateProviderOneRing('),
+        section('function createEventHandler(', 'async function onTranslateInputMessageClick('),
+        section('async function translateMessageEdit(', 'async function translateMessageReasoningEdit('),
+        section('const handleIncomingMessage =', 'const handleOutgoingMessage ='),
+        'this.incoming = handleIncomingMessage;',
+    ].join('\n'), context);
+    await context.translateMessageEdit(0, { pendingSave: true });
+    assert.equal(message.extra.display_text, 'translated');
+    assert.deepEqual(saves, []);
+    await context.incoming(0, 'normal', { persistedReply: true });
+    assert.deepEqual(saves, []);
+    delete message.extra.display_text;
+    await context.incoming(0, 'normal', { persistedReply: true });
+    assert.deepEqual(saves, [0]);
+    context.translate = () => new Promise(resolve => { resolveTranslation = resolve; });
+    const pending = context.translateMessageEdit(0);
+    chat[0] = { mes: 'replacement', extra: {} };
+    resolveTranslation('late');
+    await pending;
+    assert.equal(message.extra.display_text, 'translated');
+    assert.deepEqual(chat[0].extra, {});
+    assert.deepEqual(saves, [0]);
+});
+
+test('file deletion waits for persistence and retains the attachment on rejection', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
+    const start = source.indexOf('async function deleteMessageFile(');
+    const end = source.indexOf('async function viewMessageFile(', start);
+    for (const result of ['saved', 'failed', 'deferred']) {
+        const file = { url: 'synthetic.txt' };
+        const chat = [{ extra: { files: [file] } }];
+        const calls = [];
+        const context = vm.createContext({
+            chat, ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
+            captureMessageTarget: () => () => true, syncSelectedSwipeFields() {}, translate: text => text, callGenericPopup: () => true,
+            POPUP_TYPE: { CONFIRM: 1 }, POPUP_RESULT: { AFFIRMATIVE: true }, CHAT_SAVE_RESULT: { SAVED: 'saved' },
+            saveSingleMessageMutation: async () => { calls.push('save'); return result; },
+            deleteFileFromServer: async () => calls.push('delete'), appendMediaToMessage() {}, SCROLL_BEHAVIOR: {},
+        });
+        vm.runInContext(source.slice(start, end), context);
+        await context.deleteMessageFile(null, 0, 0);
+        assert.deepEqual(calls, result === 'saved' ? ['save', 'delete'] : ['save']);
+        assert.deepEqual(chat[0].extra.files, result === 'saved' ? [] : [file]);
+    }
+});
+
+test('reasoning autosave retains ordinary swipe protection and flushes a different pending message', async () => {
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const start = source.indexOf('const SQLITE_AUTO_EDIT_SAVE_DELAY');
+    const end = source.indexOf('function messageEditAuto(', start);
+    const writes = [];
+    const chat = [{ mes: 'first' }, { mes: 'second' }];
+    const context = vm.createContext({
+        chat, setTimeout, clearTimeout, CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+        captureMessageEditChatIdentity: () => ({}), captureMessageTarget: (id, message) => () => chat[id] === message,
+        saveMessageUpdateByUuid: async (message, options) => {
+            writes.push([message.mes, options.ordinaryTextEdit, options.selectedSwipeUuid]);
+            return 'saved';
+        },
+    });
+    vm.runInContext(source.slice(start, end).replace('export function', 'function'), context);
+    context.scheduleSqliteAutoEditSave(chat[0], { ordinaryTextEdit: true, selectedSwipeUuid: 'selected' });
+    context.scheduleSqliteAutoEditSave(chat[0]);
+    context.scheduleSqliteAutoEditSave(chat[1]);
+    assert.equal(await context.flushPendingSqliteMessageUpdateSave(), 'saved');
+    assert.deepEqual(writes, [['first', true, 'selected'], ['second', undefined, undefined]]);
+    assert.equal(await context.flushPendingSqliteMessageUpdateSave(), 'saved');
+    assert.equal(writes.length, 2);
+});

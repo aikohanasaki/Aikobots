@@ -1493,7 +1493,7 @@ test('navigation requires confirmation for protected work and rechecks its desti
 });
 
 /** Pause navigation between stream cancellation and swipe cleanup. */
-async function startSwipeNavigation() {
+async function startSwipeNavigation(workspace = false) {
     const { context, processor, calls } = setup({ type: 'swipe' });
     const controller = processor.abortController;
     context.chat[0].swipe_id = 1;
@@ -1504,7 +1504,7 @@ async function startSwipeNavigation() {
         foregroundGenerationReadiness: {}, waitForGenerationReadiness, waitForGenerationSettlement,
         streamingProcessor: processor, isChatSaving: false, chatSaveDirty: false,
         hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false,
-        pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false,
+        pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false, pendingMessageUpdates: 0,
         isChatSynchronized: () => true, blockMessageEditNavigation: () => false,
         swipeState: 1, SWIPE_STATE: { SWIPING: 1, NONE: 0 }, willGenerateSwipe: true,
         showSwipeButtons: () => calls.push('released'), resumeChatRecovery() {}, setTimeout,
@@ -1522,13 +1522,20 @@ async function startSwipeNavigation() {
         declaration(script, 'function hasActiveSwipeOperation('),
         declaration(script, 'function parkGenerationDelivery('),
         declaration(script, 'function blockParkingForPendingWrites('),
+        declaration(script, 'async function openChatWorkspaceTab('),
         declaration(script, 'async function parkForegroundGeneration('),
         declaration(script, 'export function isGenerating('),
         declaration(script, 'export async function clearChatForNavigation('),
         'function recoverParkedStream() {}',
         script.slice(script.indexOf('    async function endSwipe('), script.indexOf('    async function standardSwipe(')),
     ].join('\n'), context);
-    const navigation = context.clearChatForNavigation({ parkGeneration: true });
+    Object.assign(context, {
+        isCurrentWorkspaceTab: () => false, rememberCurrentChatWorkspaceTab() {},
+        normalizeTopChatFileName: id => id, openManageChatsOwnerChat: () => calls.push('open'),
+    });
+    const navigation = workspace
+        ? context.openChatWorkspaceTab({ ownerType: 'group', ownerId: 'group', chatId: 'destination' })
+        : context.clearChatForNavigation({ parkGeneration: true });
     await context.generation;
     // The swipe animation can finish after foreground delivery has stopped.
     await new Promise(resolve => setImmediate(resolve));
@@ -1555,6 +1562,20 @@ test('navigation keeps edits and saves started during swipe cleanup', async () =
     }
 });
 
+test('workspace switches retain saves and drafts created during swipe cleanup', async () => {
+    for (const change of ['draft', 'dirty', 'targeted', 'none']) {
+        const { context, calls, navigation } = await startSwipeNavigation(true);
+        if (change === 'draft') context.blockMessageEditNavigation = () => true;
+        if (change === 'dirty') context.chatSaveDirty = true;
+        if (change === 'targeted') context.pendingMessageUpdates = 1;
+        await context.endSwipe();
+        await navigation;
+        assert.equal(calls.includes('open'), change === 'none', change);
+        assert.equal(calls.includes('save'), false);
+        assert.equal(context.chatSaveDirty, change === 'dirty');
+    }
+});
+
 test('portrait switches park without patron access and restore the source if the destination changes', async () => {
     for (const [sourceGroup, destination, streaming, replaceDestination] of [
         [null, 'character', true],
@@ -1570,7 +1591,7 @@ test('portrait switches park without patron access and restore the source if the
             this_chid: 0, selected_group: sourceGroup, is_group_generating: Boolean(sourceGroup),
             is_send_press: true, isChatSaving: false, isPatron: () => false,
             chatSaveDirty: true, hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false,
-            pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false,
+            pendingSqliteAutoEditMessage: null, messageEditSaveInFlight: false, pendingMessageUpdates: 0,
             foregroundGenerationId: 'job', foregroundGenerationReadiness: {}, waitForGenerationReadiness, waitForGenerationSettlement,
             streamingProcessor: streaming ? processor : null, abortController: controller,
             getActiveChatRevisionKey: () => 'source', blockMessageEditNavigation: () => false,

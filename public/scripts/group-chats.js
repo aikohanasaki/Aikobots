@@ -572,9 +572,9 @@ export async function getGroupChat(groupId, reload = false, replacement, initial
             chat.push(mes);
             ensureMessageIdentity(mes, { generateUuid: uuidv4 });
             ensureSwipeIdentities(mes, { generateUuid: uuidv4 });
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message');
+            await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message', { pendingSave: true });
             addOneMessage(mes);
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
+            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message', { pendingSave: true });
         }
         if (chat.length && (await saveGroupChat(groupId, false) !== CHAT_SAVE_RESULT.SAVED || !isChatSynchronized())) return false;
     } else if (Array.isArray(data)) {

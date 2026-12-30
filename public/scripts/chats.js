@@ -17,6 +17,12 @@ import {
     setCurrentChatStorageMode,
     this_chid,
     saveChatConditional,
+    saveSingleMessageMutation,
+    syncSelectedSwipeFields,
+    captureMessageTarget,
+    isCurrentChatSqlite,
+    canUpdateStoredMessage,
+    isChatSynchronized,
     saveChatDebounced,
     chat_metadata,
     neutralCharacterName,
@@ -39,7 +45,7 @@ import {
     flushDebouncedChatSave,
     CHAT_SAVE_RESULT,
 } from '../script.js';
-import { saveCurrentGroupMessageIncremental, selected_group } from './group-chats.js';
+import { selected_group } from './group-chats.js';
 import { power_user } from './power-user.js';
 import {
     extractTextFromHTML,
@@ -469,23 +475,6 @@ async function ensurePromptRelevantMessageEditable(messageId) {
     return hydrateCurrentChatForEditing();
 }
 
-/**
- * Saves a one-message mutation incrementally for group chats, otherwise uses the current save path.
- * @param {number} messageId Logical message id
- * @param {object} message Message payload to persist
- * @returns {Promise<string>} Chat save result
- */
-async function saveSingleMessageMutation(messageId, message) {
-    if (selected_group) {
-        const result = await saveCurrentGroupMessageIncremental(messageId, message);
-        if (result === CHAT_SAVE_RESULT.SAVED) {
-            return result;
-        }
-    }
-
-    return await saveChatConditional();
-}
-
 const CHAT_MESSAGE_VISIBILITY_SAVE_RESULT = {
     SAVED: 'saved',
     FAILED: 'failed',
@@ -679,7 +668,7 @@ export async function hideChatMessageRange(start, end, unhide, nameFitler = null
         hydratedHistoricalMessages ||= isHistoricalChatMessage(messageId);
     }
 
-    if (persist && hydratedHistoricalMessages) {
+    if (persist && (hydratedHistoricalMessages || (isCurrentChatSqlite() && Number(start) === Number(end)))) {
         const flushResult = await flushDebouncedChatSave();
         if (flushResult !== CHAT_SAVE_RESULT.SAVED) {
             toastr.warning(t`Message visibility was not changed because the pending chat save failed.`, t`Chat message visibility`);
@@ -1059,6 +1048,9 @@ async function deleteMessageFile(messageBlock, messageId, fileIndex) {
         return;
     }
 
+    const current = captureMessageTarget(messageId, chat[messageId]);
+    if (!current()) return;
+    const file = chat[messageId]?.extra?.files?.[fileIndex];
     const confirm = await callGenericPopup(translate('Are you sure you want to delete this file?'), POPUP_TYPE.CONFIRM);
 
     if (confirm !== POPUP_RESULT.AFFIRMATIVE) {
@@ -1078,10 +1070,19 @@ async function deleteMessageFile(messageBlock, messageId, fileIndex) {
         return;
     }
 
+    if (!current() || message.extra.files[fileIndex] !== file) return;
     const url = message.extra.files[fileIndex]?.url;
     message.extra.files.splice(fileIndex, 1);
+    syncSelectedSwipeFields(message, ['files']);
 
-    await saveSingleMessageMutation(messageId, message);
+    if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) {
+        if (chat[messageId] === message && !message.extra.files.includes(file)) {
+            message.extra.files.splice(fileIndex, 0, file);
+            syncSelectedSwipeFields(message, ['files']);
+        }
+        return;
+    }
+    if (!current()) return;
     await deleteFileFromServer(url);
 
     appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
@@ -1153,18 +1154,35 @@ function embedMessageFile(messageId, messageBlock) {
             }
         }
 
-        const originalExtra = structuredClone(message.extra);
-        const populated = await populateFileAttachment(message, 'embed_file_input', { resetInput: false });
-        if (!populated) {
+        const current = captureMessageTarget(messageId, message);
+        if (!current()) return;
+        const originalExtra = message.extra;
+        const draft = { extra: { ...originalExtra } };
+        if (originalExtra?.files) draft.extra.files = [...originalExtra.files];
+        if (originalExtra?.media) draft.extra.media = [...originalExtra.media];
+        const populated = await populateFileAttachment(draft, 'embed_file_input', { resetInput: false });
+        if (!populated || !current() || message.extra !== originalExtra) {
             return;
         }
+        // Preserve unrelated changes made while the upload was in progress.
+        const fields = ['files', 'media', 'media_index', 'inline_image'];
+        const updatedExtra = { ...originalExtra };
+        for (const field of fields) {
+            if (Object.hasOwn(draft.extra, field)) updatedExtra[field] = draft.extra[field];
+        }
+        message.extra = updatedExtra;
+        syncSelectedSwipeFields(message, fields);
         const saveResult = await saveSingleMessageMutation(messageId, message);
         if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
-            message.extra = originalExtra;
+            if (message.extra === updatedExtra) {
+                message.extra = originalExtra;
+                syncSelectedSwipeFields(message, fields);
+            }
             appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
             return;
         }
         e.target.value = '';
+        if (!current()) return;
         await eventSource.emit(event_types.MESSAGE_FILE_EMBEDDED, messageId);
         appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
     }
@@ -1708,6 +1726,9 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         return;
     }
 
+    const current = captureMessageTarget(messageId, chat[messageId]);
+    if (!current()) return;
+    const selectedMedia = chat[messageId]?.extra?.media?.[mediaIndex];
     const deleteFromServerId = 'delete_media_files_checkbox';
     const deleteAllImagesInChatId = 'delete_all_images_in_chat_checkbox';
     let deleteFromServer = true;
@@ -1765,6 +1786,8 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         return;
     }
 
+    if (!current() || message.extra.media[mediaIndex] !== selectedMedia) return;
+    const originalExtra = { ...message.extra, media: [...message.extra.media] };
     const deleteMedia = [];
     const deleteAllImages = value === POPUP_RESULT.CUSTOM1;
     const deleteImagesFromChat = deleteAllImages && deleteAllImagesInChat;
@@ -1806,6 +1829,20 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         return;
     }
 
+    const fields = ['media', 'media_index', 'inline_image', 'title', 'append_title'];
+    if (!deleteImagesFromChat) syncSelectedSwipeFields(message, fields);
+    const result = deleteImagesFromChat
+        ? await saveChatConditional()
+        : await saveSingleMessageMutation(messageId, message);
+    if (result !== CHAT_SAVE_RESULT.SAVED) {
+        if (!deleteImagesFromChat && chat[messageId] === message) {
+            message.extra = originalExtra;
+            syncSelectedSwipeFields(message, fields);
+        }
+        return;
+    }
+    if (!isChatSynchronized() || (!deleteImagesFromChat && !current())) return;
+
     if (deleteFromServer) {
         let failedServerDeletes = 0;
         for (const attachment of deleteMedia) {
@@ -1820,11 +1857,6 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         }
     }
 
-    if (deleteImagesFromChat) {
-        await saveChatConditional();
-    } else {
-        await saveSingleMessageMutation(messageId, message);
-    }
     if (deleteImagesFromChat) {
         refreshRenderedMessageMedia();
     } else {
@@ -1856,8 +1888,10 @@ async function switchMessageMediaDisplay(messageId, messageBlock, targetDisplay)
         message.extra = {};
     }
 
+    if (!canUpdateStoredMessage(messageId, message)) return;
     message.extra.media_display = targetDisplay;
-    await saveSingleMessageMutation(messageId, message);
+    syncSelectedSwipeFields(message, ['media_display']);
+    if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return;
     appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
 }
 
@@ -2866,7 +2900,10 @@ async function onImageSwiped(messageId, element, direction) {
         return;
     }
 
+    const current = captureMessageTarget(messageId, message);
+    if (!current()) return;
     await eventSource.emit(event_types.IMAGE_SWIPED, { message, element, direction });
+    if (!current() || message.extra.media !== media) return;
 
     if (media.length === 1) {
         console.warn('Only one media item in the message, swiping is not applicable');
@@ -2885,7 +2922,8 @@ async function onImageSwiped(messageId, element, direction) {
         message.extra.media_index = newIndex >= media.length ? 0 : newIndex;
     }
 
-    await saveSingleMessageMutation(messageId, message);
+    syncSelectedSwipeFields(message, ['media_index']);
+    if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return;
     appendMediaToMessage(message, element);
 }
 

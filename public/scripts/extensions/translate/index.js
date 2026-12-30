@@ -2,6 +2,12 @@ import { t, translate as translateUi } from '../../i18n.js';
 export { translate };
 
 import {
+    captureMessageTarget,
+    CHAT_SAVE_RESULT,
+    canUpdateStoredMessage,
+    isCurrentChatSqlite,
+    saveSingleMessageMutation,
+    syncSelectedSwipeFields,
     eventSource,
     event_types,
     getRequestHeaders,
@@ -193,29 +199,31 @@ async function translateImpersonate() {
 /**
  * Translates the contents of an incoming message.
  * @param {string | number} messageId Message ID
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} Whether the translation changed.
  */
-async function translateIncomingMessage(messageId) {
+async function translateIncomingMessage(messageId, options) {
     const context = getContext();
     const message = context.chat[messageId];
 
     if (!message) {
-        return;
-    }
-
-    if (typeof message.extra !== 'object') {
-        message.extra = {};
+        return false;
     }
 
     if (isGeneratingSwipe(messageId)) {
-        return;
+        return false;
     }
 
+    const current = captureMessageTarget(messageId, message, options);
+    const source = message.mes;
     const textToTranslate = substituteParams(message.mes, context.name1, message.name);
     const translation = await translate(textToTranslate, extension_settings.translate.target_language);
+    if (!current() || source !== message.mes || translation === undefined || message.extra?.display_text === translation) return false;
+    message.extra ??= {};
     message.extra.display_text = translation;
+    syncSelectedSwipeFields(message, ['display_text']);
 
     updateMessageBlock(Number(messageId), message);
+    return true;
 }
 
 /**
@@ -223,7 +231,7 @@ async function translateIncomingMessage(messageId) {
  * @param {string | number} messageId
  * @returns {Promise<boolean>} translated or not
  */
-async function translateIncomingMessageReasoning(messageId) {
+async function translateIncomingMessageReasoning(messageId, options) {
     const context = getContext();
     const message = context.chat[messageId];
 
@@ -231,17 +239,17 @@ async function translateIncomingMessageReasoning(messageId) {
         return false;
     }
 
-    if (typeof message.extra !== 'object') {
-        message.extra = {};
-    }
-
-    if (!message.extra.reasoning || isGeneratingSwipe(messageId)) {
+    if (!message.extra?.reasoning || isGeneratingSwipe(messageId)) {
         return false;
     }
 
+    const current = captureMessageTarget(messageId, message, options);
+    const source = message.extra.reasoning;
     const textToTranslate = substituteParams(message.extra.reasoning, context.name1, message.name);
     const translation = await translate(textToTranslate, extension_settings.translate.target_language);
+    if (!current() || source !== message.extra?.reasoning || translation === undefined || message.extra.reasoning_display_text === translation) return false;
     message.extra.reasoning_display_text = translation;
+    syncSelectedSwipeFields(message, ['reasoning_display_text']);
 
     updateReasoningUI(Number(messageId));
     return true;
@@ -522,20 +530,26 @@ async function translateInner(text, lang, provider) {
     }
 }
 
-async function translateOutgoingMessage(messageId) {
+async function translateOutgoingMessage(messageId, options) {
     const context = getContext();
     const message = context.chat[messageId];
 
-    if (typeof message.extra !== 'object') {
-        message.extra = {};
-    }
+    if (!message) return false;
 
     const originalText = message.mes;
+    const current = captureMessageTarget(messageId, message, options);
+    if (!current()) return false;
+    const translated = await translate(originalText, extension_settings.translate.internal_language);
+    if (!current() || originalText !== message.mes || translated === undefined) return false;
+    if (message.extra?.display_text === originalText && translated === originalText) return false;
+    message.extra ??= {};
     message.extra.display_text = originalText;
-    message.mes = await translate(originalText, extension_settings.translate.internal_language);
+    syncSelectedSwipeFields(message, ['display_text']);
+    message.mes = translated;
+    if (message.swipes?.[message.swipe_id] === originalText) message.swipes[message.swipe_id] = translated;
     updateMessageBlock(messageId, message);
 
-    console.log('translateOutgoingMessage', messageId);
+    return true;
 }
 
 function shouldTranslate(types) {
@@ -543,9 +557,9 @@ function shouldTranslate(types) {
 }
 
 function createEventHandler(translateFunction, shouldTranslateFunction) {
-    return async (data) => {
+    return async (data, typeOrOptions, options) => {
         if (shouldTranslateFunction()) {
-            await translateFunction(data);
+            await translateFunction(data, options ?? typeOrOptions);
         }
     };
 }
@@ -585,8 +599,8 @@ async function onTranslateChatClick() {
         toastr.info(t`${chat.length} message(s) queued for translation.`, translateUi('Please wait...'));
 
         for (let i = 0; i < chat.length; i++) {
-            await translateIncomingMessageReasoning(i);
-            await translateIncomingMessage(i);
+            await translateIncomingMessageReasoning(i, { pendingSave: true });
+            await translateIncomingMessage(i, { pendingSave: true });
         }
 
         await context.saveChat();
@@ -616,27 +630,28 @@ async function onTranslationsClearClick() {
         }
     }
 
-    await context.saveChat();
+    if (await context.saveChat() !== CHAT_SAVE_RESULT.SAVED) return;
     await reloadCurrentChat();
 }
 
-async function translateMessageEdit(messageId) {
+async function translateMessageEdit(messageId, options) {
     const context = getContext();
     const chat = context.chat;
     const message = chat[messageId];
 
+    if (!options?.pendingSave && !canUpdateStoredMessage(messageId, message)) return;
     let anyChange = false;
-    if (message.is_system || (extension_settings.translate.auto_mode == autoModeOptions.NONE && message.extra?.display_text)) {
+    if (message.extra?.display_text && (message.is_system || extension_settings.translate.auto_mode == autoModeOptions.NONE)) {
         delete message.extra.display_text;
+        syncSelectedSwipeFields(message, ['display_text']);
         updateMessageBlock(messageId, message);
         anyChange = true;
     } else if ((message.is_user && shouldTranslate(outgoingTypes)) || (!message.is_user && shouldTranslate(incomingTypes))) {
-        await translateIncomingMessage(messageId);
-        anyChange = true;
+        anyChange = await translateIncomingMessage(messageId, options);
     }
 
-    if (anyChange) {
-        await context.saveChat();
+    if (anyChange && !options?.pendingSave) {
+        await saveSingleMessageMutation(messageId, message);
     }
 }
 
@@ -645,9 +660,11 @@ async function translateMessageReasoningEdit(messageId) {
     const chat = context.chat;
     const message = chat[messageId];
 
+    if (!canUpdateStoredMessage(messageId, message)) return;
     let anyChange = false;
-    if (message.is_system || (extension_settings.translate.auto_mode == autoModeOptions.NONE && message.extra?.reasoning_display_text)) {
+    if (message.extra?.reasoning_display_text && (message.is_system || extension_settings.translate.auto_mode == autoModeOptions.NONE)) {
         delete message.extra.reasoning_display_text;
+        syncSelectedSwipeFields(message, ['reasoning_display_text']);
         updateReasoningUI(Number(messageId));
         anyChange = true;
     } else if ((message.is_user && shouldTranslate(outgoingTypes)) || (!message.is_user && shouldTranslate(incomingTypes))) {
@@ -655,17 +672,18 @@ async function translateMessageReasoningEdit(messageId) {
     }
 
     if (anyChange) {
-        await context.saveChat();
+        await saveSingleMessageMutation(messageId, message);
     }
 }
 
 async function removeReasoningDisplayText(messageId) {
     const context = getContext();
     const message = context.chat[messageId];
-    if (message.extra?.reasoning_display_text) {
+    if (canUpdateStoredMessage(messageId, message) && message.extra?.reasoning_display_text) {
         delete message.extra.reasoning_display_text;
+        syncSelectedSwipeFields(message, ['reasoning_display_text']);
         updateReasoningUI(Number(messageId));
-        await context.saveChat();
+        await saveSingleMessageMutation(messageId, message);
     }
 }
 
@@ -675,32 +693,48 @@ async function onMessageTranslateClick() {
     const message = context.chat[messageId];
 
     // If the message is already translated, revert it back to the original text
+    const current = captureMessageTarget(messageId, message);
+    if (!current()) return;
     let alreadyTranslated = false;
     if (message?.extra?.display_text) {
         delete message.extra.display_text;
+        syncSelectedSwipeFields(message, ['display_text']);
         updateMessageBlock(Number(messageId), message);
         alreadyTranslated = true;
     }
     if (message?.extra?.reasoning_display_text) {
         delete message.extra.reasoning_display_text;
+        syncSelectedSwipeFields(message, ['reasoning_display_text']);
         updateReasoningUI(Number(messageId));
         alreadyTranslated = true;
     }
 
     // If the message is not translated, translate it
     if (!alreadyTranslated) {
-        await translateIncomingMessageReasoning(messageId);
-        await translateIncomingMessage(messageId);
+        const reasoningChanged = await translateIncomingMessageReasoning(messageId);
+        if (!current()) return;
+        if (!await translateIncomingMessage(messageId) && !reasoningChanged) return;
     }
 
-    await context.saveChat();
+    await saveSingleMessageMutation(messageId, message);
 }
 
-const handleIncomingMessage = createEventHandler(async (messageId) => {
-    await translateIncomingMessageReasoning(messageId);
-    await translateIncomingMessage(messageId);
+const handleIncomingMessage = createEventHandler(async (messageId, options) => {
+    const message = getContext().chat[messageId];
+    const current = captureMessageTarget(messageId, message, options);
+    if (!current()) return;
+    const reasoningChanged = await translateIncomingMessageReasoning(messageId, options);
+    if (!current()) return;
+    const changed = await translateIncomingMessage(messageId, options);
+    if (isCurrentChatSqlite() && !options?.pendingSave && (changed || reasoningChanged)) {
+        await saveSingleMessageMutation(messageId, message, options);
+    }
 }, () => shouldTranslate(incomingTypes));
-const handleOutgoingMessage = createEventHandler(translateOutgoingMessage, () => shouldTranslate(outgoingTypes));
+const handleOutgoingMessage = createEventHandler(async (messageId, options) => {
+    const message = getContext().chat[messageId];
+    const changed = await translateOutgoingMessage(messageId, options);
+    if (changed && isCurrentChatSqlite() && !options?.pendingSave) await saveSingleMessageMutation(messageId, message);
+}, () => shouldTranslate(outgoingTypes));
 const handleImpersonateReady = createEventHandler(translateImpersonate, () => shouldTranslate(incomingTypes));
 const handleMessageEdit = createEventHandler(translateMessageEdit, () => true);
 const handleMessageReasoningEdit = createEventHandler(translateMessageReasoningEdit, () => true);
