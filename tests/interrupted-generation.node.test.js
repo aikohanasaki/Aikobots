@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fromGoogleInteraction } from '../src/google-interactions.js';
-import { waitForGenerationReadiness, waitForGenerationSettlement } from '../public/scripts/generation-readiness.js';
+import { waitForGenerationReadiness, waitForGenerationSettlement, settlePromiseBefore } from '../public/scripts/generation-readiness.js';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
 import { getSupersededFailedGenerationIds, normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
+import { getLatestChatWorkspaceRecovery } from '../public/scripts/chat-workspace-tabs.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const groupChats = fs.readFileSync(new URL('../public/scripts/group-chats.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -26,6 +27,9 @@ function setup({ type = 'normal', strip = false, saveFails = false, stale = fals
     const calls = [];
     const context = {
         AbortController, Date, console: { error() {}, warn() {}, debug() {} },
+        independentWrites: new Set(), independentWriteFailures: 0, finalEditSave: null,
+        abortController: null, finalizingGenerationController: null, isActiveSessionLocked: false, settlePromiseBefore,
+        currentChatFileNameLooksSqlite: () => true, getActiveChatRevisionKey: () => 'source',
         document: { querySelector: () => null }, HTMLElement: class {},
         power_user: { streaming_fps: 30, trim_sentences: true, auto_swipe: true, strip_ai_thinking_from_response: strip,
             allow_name1_display: true, allow_name2_display: true,
@@ -716,6 +720,16 @@ test('recovery retry reloads uncertain saves before acknowledging or replaying t
             context.reloadCurrentChat = async () => { context.chat = structuredClone([anchor]); return true; };
             await context.resumePendingGenerationForCurrentChat({ retry: true });
             assert.deepEqual(calls, ['replay']);
+            pending.hasPartialReply = true;
+            calls.length = 0;
+            context.pauseGenerationRecovery('job');
+            context.reloadCurrentChat = async () => {
+                calls.push('reload');
+                context.chat = structuredClone(committed ? committedChat : [anchor]);
+                return true;
+            };
+            await context.resumePendingGenerationForCurrentChat({ retry: true });
+            assert.deepEqual(calls, ['reload', committed ? 'ack' : 'replay']);
         }
     }
 });
@@ -869,6 +883,29 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             }
             assert.deepEqual(selected, ['job', 'job', 'job']);
             assert.deepEqual(calls.filter(call => call === 'job'), selected);
+            const conflict = setupRecoveryConflict();
+            conflict.context.characters = [{ avatar: 'other', name: 'Other' }];
+            context.resolveGenerationConflict = conflict.context.resolveGenerationConflict;
+            newer.chatIdentity.groupId = 'group';
+            newer.chatIdentity.characterAvatar = 'missing';
+            calls.length = 0;
+            notice.trigger('click');
+            await context.pendingGenerationRecoveryPromise;
+            await new Promise(resolve => setImmediate(resolve));
+            assert.deepEqual(calls, ['lookup']);
+            assert.equal(conflict.replies(), undefined);
+            assert.equal(abandon.hidden, false);
+            assert.equal(abandon.textContent, 'Discard response');
+            await abandon.click();
+            assert.deepEqual(calls, ['lookup']);
+            context.Popup.show.confirm = async () => 1;
+            context.cancelGenerationWithConfirmation = async (id, options) => {
+                assert.equal(options.intent, 'discard');
+                calls.push(id);
+                return true;
+            };
+            await abandon.click();
+            assert.deepEqual(calls, ['lookup', 'job']);
             continue;
         }
         if (state === 'deferred') {
@@ -1097,6 +1134,40 @@ function setupRecoveryConflict() {
     const pending = { generationId: 'job', state: 'completed', chatIdentity: {} };
     return { context, pending, replies: () => replies };
 }
+
+test('changed-chat recovery previews a failed Google stream once without thoughts or error metadata', async () => {
+    const { context, pending, replies } = setupRecoveryConflict();
+    const stream = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    const sse = fs.readFileSync(new URL('../public/scripts/sse-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+    Object.assign(pending, { state: 'failed', stream: true, hasPartialReply: true, chatCompletionSource: 'makersuite' });
+    const part = (text, thought = false) => ({ candidates: [{ content: { parts: [{ text, thought }] } }] });
+    const frames = [
+        part('Synthetic thought', true), part('Hel'), { x_sillytavern: { googleRetry: { attempt: 1, limit: 5 } } },
+        part('lo'), { x_sillytavern: failedGoogleResult.x_sillytavern }, { error: failedGoogleResult.error },
+    ];
+    const reads = [];
+    Object.assign(context, {
+        TextDecoderStream, TransformStream, MessageEvent, oai_settings: { show_thoughts: true },
+        createGoogleRetryNotice: () => ({ clear() {}, show: () => assert.fail('Unexpected retry notice') }),
+        fetchGenerationResponse: async (url, options) => {
+            assert.equal(url, '/api/chats/generation-recovery');
+            reads.push(JSON.parse(options.body).action);
+            return Response.json({});
+        },
+        createResumableGenerationResponse: options => {
+            reads.push(options.url);
+            return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join('') + 'data: [DONE]\n\n');
+        },
+    });
+    vm.runInContext([
+        declaration(sse, 'class EventSourceStream'), declaration(stream, 'export async function consumeChatCompletionStream('),
+        declaration(openai, 'export const chat_completion_sources ='), declaration(openai, 'export function getStreamingReply('),
+        declaration(openai, 'export async function readRecoveredGeneration('), declaration(script, 'function interruptedReplyText('),
+    ].join('\n'), context);
+    await context.resolveGenerationConflict(pending);
+    assert.deepEqual(replies(), ['Hello']);
+    assert.deepEqual(reads, ['preview', '/api/backends/chat-completions/generations/job/stream']);
+});
 
 test('changed-chat recovery previews only a verified failed Google answer from HTTP 502', async () => {
     const { context, pending, replies } = setupRecoveryConflict();
@@ -1493,7 +1564,7 @@ test('navigation requires confirmation for protected work and rechecks its desti
 });
 
 /** Pause navigation between stream cancellation and swipe cleanup. */
-async function startSwipeNavigation(workspace = false) {
+async function startSwipeNavigation(workspace = false, beforeNavigation = null) {
     const { context, processor, calls } = setup({ type: 'swipe' });
     const controller = processor.abortController;
     context.chat[0].swipe_id = 1;
@@ -1522,6 +1593,8 @@ async function startSwipeNavigation(workspace = false) {
         declaration(script, 'function hasActiveSwipeOperation('),
         declaration(script, 'function parkGenerationDelivery('),
         declaration(script, 'function blockParkingForPendingWrites('),
+        declaration(script, 'async function settleParkingWrites('),
+        declaration(script, 'function observeIndependentWrite('),
         declaration(script, 'async function openChatWorkspaceTab('),
         declaration(script, 'async function parkForegroundGeneration('),
         declaration(script, 'export function isGenerating('),
@@ -1533,15 +1606,84 @@ async function startSwipeNavigation(workspace = false) {
         isCurrentWorkspaceTab: () => false, rememberCurrentChatWorkspaceTab() {},
         normalizeTopChatFileName: id => id, openManageChatsOwnerChat: () => calls.push('open'),
     });
+    beforeNavigation?.(context);
     const navigation = workspace
         ? context.openChatWorkspaceTab({ ownerType: 'group', ownerId: 'group', chatId: 'destination' })
         : context.clearChatForNavigation({ parkGeneration: true });
+    if (beforeNavigation) return { context, calls, navigation };
     await context.generation;
     // The swipe animation can finish after foreground delivery has stopped.
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, []);
     return { context, calls, navigation };
 }
+
+test('parking waits for independent writes and preserves earlier failures', async () => {
+    for (const result of ['saved', 'failed', 'rejected', 'replaced', 'timeout']) {
+        const first = Promise.withResolvers();
+        const second = Promise.withResolvers();
+        const { context, calls, navigation } = await startSwipeNavigation(true, ctx => {
+            ctx.CHAT_SAVE_RESULT = { SAVED: 'saved' };
+            ctx.observeIndependentWrite(first.promise);
+            ctx.observeIndependentWrite(second.promise);
+            if (result === 'timeout') ctx.settlePromiseBefore = async () => false;
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(context.streamingProcessor.abortController.signal.aborted, false);
+        if (result === 'replaced') context.foregroundGenerationId = 'another-job';
+        if (result === 'rejected') first.reject(new Error('synthetic failure'));
+        else first.resolve(result === 'failed' ? 'failed' : 'saved');
+        second.resolve('saved');
+        if (result === 'saved') {
+            await context.generation;
+            await context.endSwipe();
+        }
+        await navigation;
+        assert.equal(calls.includes('open'), result === 'saved', result);
+        assert.equal(context.streamingProcessor.abortController.signal.aborted, result === 'saved', result);
+    }
+});
+
+test('parking waits for a second independent write started during settlement', async () => {
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    const { context, navigation, calls } = await startSwipeNavigation(true, ctx => {
+        ctx.CHAT_SAVE_RESULT = { SAVED: 'saved' };
+        ctx.observeIndependentWrite(first.promise);
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    context.observeIndependentWrite(second.promise);
+    first.resolve('saved');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(context.streamingProcessor.abortController.signal.aborted, false);
+    second.resolve('saved');
+    await context.generation;
+    await context.endSwipe();
+    await navigation;
+    assert.ok(calls.includes('open'));
+});
+
+test('parking leaves a reply that entered finalization during an edit alone', async () => {
+    const edit = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const { context, navigation, calls } = await startSwipeNavigation(true, ctx => {
+        ctx.CHAT_SAVE_RESULT = { SAVED: 'saved' };
+        ctx.observeIndependentWrite(edit.promise);
+        ctx.foregroundGenerationPromise = reply.promise;
+        ctx.flushDebouncedChatSave = async () => 'saved';
+        ctx.swipeState = 0;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    context.streamingProcessor.isFinished = true;
+    edit.resolve('saved');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(context.streamingProcessor.abortController.signal.aborted, false);
+    assert.deepEqual(calls, []);
+    context.is_send_press = false;
+    reply.resolve();
+    await navigation;
+    assert.deepEqual(calls, ['open']);
+});
 
 test('parking waits for swipe cleanup without saving a materialized partial slot', async () => {
     const { context, calls, navigation } = await startSwipeNavigation();
@@ -1658,6 +1800,7 @@ test('portrait switches park without patron access and restore the source if the
             declaration(script, 'function recoverParkedStream('),
             declaration(script, 'function parkGenerationDelivery('),
             declaration(script, 'function blockParkingForPendingWrites('),
+            declaration(script, 'async function settleParkingWrites('),
             declaration(script, 'async function parkForegroundGeneration('),
             declaration(script, 'export function isGenerating('),
             declaration(script, 'export async function clearChatForNavigation('),
@@ -1719,6 +1862,43 @@ test('closing a failed tab also clears its earlier empty 503s and preserves unce
     await context.closeChatWorkspaceTab({ key: 'chat' });
     assert.deepEqual(context.latestGenerationRecoveries.map(job => job.generationId), ['partial', 'other']);
     assert.deepEqual([...context.pausedGenerationRecoveries.keys()], ['other']);
+});
+
+test('tab closure and later saves preserve partial replies known to either recovery source', async () => {
+    for (const active of [false, true]) {
+        for (const serverPartial of [false, true]) {
+            const chatIdentity = { chatId: 'chat', groupId: 'group' };
+            const failed = { state: 'failed', chatIdentity, createdAt: 1, generationId: 'older' };
+            const server = { ...failed, hasPartialReply: serverPartial };
+            const local = { ...failed, hasPartialReply: !serverPartial };
+            const resolved = [];
+            let current = active;
+            const context = vm.createContext({
+                isChatSynchronized: () => true, isCurrentWorkspaceTab: () => current, is_send_press: false,
+                listChatWorkspaceTabs: () => [], closeCurrentChat: async () => { current = false; },
+                latestGenerationRecoveries: [server], listPendingGenerations: () => [local],
+                getLatestChatWorkspaceRecovery, getSupersededFailedGenerationIds,
+                isValidAikobotsUuid: () => true, pausedGenerationRecoveries: new Map(),
+                getRequestHeaders: () => ({}), fetchGenerationResponse: async url => {
+                    resolved.push(url.split('/').at(-2));
+                    return { ok: true };
+                },
+                clearPendingGeneration() {}, removeChatWorkspaceTab() {}, renderChatWorkspaceTabs() {},
+            });
+            vm.runInContext([
+                declaration(script, 'function recoveryMatchesWorkspaceTab('), declaration(script, 'function getWorkspaceTabRecovery('),
+                declaration(script, 'function clearPausedGenerationRecovery('), declaration(script, 'async function closeChatWorkspaceTab('),
+                declaration(script, 'async function acknowledgeGenerationRecovery('),
+            ].join('\n'), context);
+            await context.closeChatWorkspaceTab({ key: 'tab', ownerType: 'group', ownerId: 'group', chatId: 'chat' });
+            assert.deepEqual(resolved, []);
+            context.latestGenerationRecoveries.push({ ...failed, state: 'completed', generationId: 'newer', createdAt: 2 });
+            await context.acknowledgeGenerationRecovery('newer', { supersedeFailures: true });
+            assert.deepEqual(resolved, ['newer']);
+            await context.acknowledgeGenerationRecovery('older', { supersedeFailures: true });
+            assert.deepEqual(resolved, ['newer', 'older']);
+        }
+    }
 });
 
 test('workspace tab closing leaves the tab and detached reply intact if navigation is cancelled', async () => {

@@ -117,9 +117,9 @@ function runPendingMetadataSave() {
 }
 
 /** Flushes deferred and already running metadata writes before a chat boundary. */
-export async function flushDebouncedMetadataSave() {
+export async function flushDebouncedMetadataSave(current = () => true) {
     while (pendingMetadataSave || metadataSaveInFlight) {
-        if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
+        if (!current() || !isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
         const result = await runPendingMetadataSave();
         if (result !== CHAT_SAVE_RESULT.SAVED) return result;
     }

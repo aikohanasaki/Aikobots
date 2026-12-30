@@ -266,6 +266,11 @@ describe('pending generation recovery', () => {
         const partial = { ...sameChatFailure, generationId: 'partial', hasPartialReply: true };
         expect(getSupersededFailedGenerationIds(success, [sameChatFailure, newerFailure, otherChatFailure, partial]))
             .toEqual(['old-failure']);
+        const stale = { ...sameChatFailure, generationId: partial.generationId };
+        for (const copies of [[partial, stale], [stale, partial]]) {
+            expect(getSupersededFailedGenerationIds(success, [...copies, sameChatFailure, otherChatFailure]))
+                .toEqual(['old-failure']);
+        }
     });
 
     it('accepts older server recoveries without extending local storage retention', () => {

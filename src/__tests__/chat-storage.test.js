@@ -915,6 +915,40 @@ describe('SQLite chat length handling', () => {
         }
     });
 
+    it.each([false, true])('skips identical SQLite updates and preserves receipts (group %s)', async group => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-noop-'));
+        const filePath = path.join(tempDir, 'chat.sqlite');
+        try {
+            const messages = makeMessages(2);
+            await writeLogicalChat(filePath, makeHeader({ chat_revision: 7, is_group_chat_header: group }), messages, { activityTimestamp: 123456789 });
+            mutateSqliteMessage(filePath, 1, message => { message.extra = { worldInfoReport: { transient: true } }; });
+            const before = getSqliteRows(filePath);
+            const db = new Database(filePath);
+            db.exec("CREATE TRIGGER reject_update BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'unexpected update'); END");
+            db.close();
+            const saveSessionId = '33333333-3333-4333-8333-333333333333';
+            const requestBody = {
+                message_uuid: messages[0].aikobots_message_uuid, message: messages[0],
+                base_revision: 7, save_session_id: saveSessionId, operation_id: crypto.randomUUID(),
+            };
+            const options = { filePath, requestBody, saveSessionId, displayCount: 10 };
+            const payload = await updateSqliteMessageByUuid(options);
+            expect(payload).toMatchObject({ status: 'noop', chat_revision: 7 });
+            expect(payload.messages[1].extra.worldInfoReport).toBeUndefined();
+            expect(getSqliteRows(filePath)).toEqual(before);
+            expect(getSqliteMetadata(filePath, 'last_activity_at')).toBe('123456789');
+            await expect(updateSqliteMessageByUuid({ ...options, requestBody: { ...requestBody, operation_id: undefined } }))
+                .resolves.toMatchObject({ status: 'noop', chat_revision: 7 });
+            await expect(updateSqliteMessageByUuid({ ...options, requestBody: { ...requestBody, base_revision: 6 } }))
+                .rejects.toMatchObject({ error: 'operation_id_reused' });
+            await expect(updateSqliteMessageByUuid({ ...options, requestBody: { ...requestBody, operation_id: crypto.randomUUID(), base_revision: 6 } }))
+                .rejects.toMatchObject({ error: 'stale_revision' });
+            await expect(updateSqliteMessageByUuid(options)).resolves.toMatchObject({ status: 'replayed', chat_revision: 7 });
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
     it('updates an existing SQLite message by UUID without appending duplicated text', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-uuid-update-'));
         const chatPath = path.join(tempDir, 'chat.jsonl');

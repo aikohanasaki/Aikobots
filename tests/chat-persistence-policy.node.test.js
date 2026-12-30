@@ -336,6 +336,7 @@ test('single-message saves target only a loaded UUID and reject stale or ambiguo
             getActiveChatRevisionKey: () => 'chat', pendingStreamingSqliteMutation: null,
             pendingSqliteAutoEditMessage: null, sqliteMessageUpdateSaveQueue: Promise.resolve(),
             pendingMessageUpdates: 0, toastr: { warning() {} }, t: strings => strings[0],
+            observeIndependentWrite: write => write,
             saveSqliteChatMutation: async (operation, body) => { writes.push({ operation, body }); return 'saved'; },
         });
         vm.runInContext(source.slice(start, end).replaceAll('export ', ''), context);

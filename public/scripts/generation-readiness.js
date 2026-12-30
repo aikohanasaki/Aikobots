@@ -58,7 +58,7 @@ export async function waitForGenerationSettlement({ foregroundPromise, isCleanup
 }
 
 /** Settles a promise rejection as completion without leaving a live timeout behind. */
-function settlePromiseBefore(promise, timeout) {
+export function settlePromiseBefore(promise, timeout) {
     return new Promise(resolve => {
         let finished = false;
         const finish = value => {

@@ -289,7 +289,7 @@ import { MessageFormatter } from './scripts/message-formatter.js';
 import { initGenerationLocks } from './scripts/generation-locks.js';
 import { initRecommendedChatSetup } from './scripts/recommended-chat-setup.js';
 import { checkGenerationResponse, googleRecoveryMessage, cancelGenerationWithConfirmation, listPendingGenerationCancellations, clearPendingGeneration, getSupersededFailedGenerationIds, isSameGenerationRecoveryChatIdentity, listPendingGenerations, normalizePendingGeneration, pendingGenerationAdmissions, savePendingGeneration } from './scripts/generation-recovery.js';
-import { createGenerationReadinessSignal, waitForGenerationReadiness, waitForGenerationSettlement } from './scripts/generation-readiness.js';
+import { createGenerationReadinessSignal, waitForGenerationReadiness, waitForGenerationSettlement, settlePromiseBefore } from './scripts/generation-readiness.js';
 import { captureChatWorkspaceTabFocus, getChatWorkspaceRecoveryRefreshDelay, getLatestChatWorkspaceRecovery, listChatWorkspaceTabs, removeChatWorkspaceTab, removeChatWorkspaceTabByIdentity, restoreChatWorkspaceTabFocus, upsertChatWorkspaceTab } from './scripts/chat-workspace-tabs.js';
 import { initWorldInfoLocks, loadWorldInfoLocksSettings, waitForWorldInfoPreset } from './scripts/world-info-locks.js';
 import { SlashCommand } from './scripts/slash-commands/SlashCommand.js';
@@ -3032,12 +3032,51 @@ function recoverParkedStream() {
     }
 }
 
+const independentWrites = new Set();
+let independentWriteFailures = 0;
+let finalEditSave = null;
+
+/** Observe every result independently of the queues that continue after failure. */
+function observeIndependentWrite(write, success = CHAT_SAVE_RESULT.SAVED) {
+    independentWrites.add(write);
+    const finish = result => {
+        if (result !== success) independentWriteFailures++;
+        independentWrites.delete(write);
+    };
+    void write.then(finish, () => finish(false));
+    return write;
+}
+
 /** Parking skips the normal save flush, so unrelated writes must finish first. */
 function blockParkingForPendingWrites() {
     if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave() || hasPendingMetadataSave()
-        || pendingSqliteAutoEditMessage || messageEditSaveInFlight || pendingMessageUpdates) {
+        || pendingSqliteAutoEditMessage || messageEditSaveInFlight || pendingMessageUpdates || independentWrites.size) {
         toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
         return true;
+    }
+    return false;
+}
+
+/** Drain only targeted saves, rechecking ownership before each new dispatch. */
+async function settleParkingWrites(current, deadline) {
+    while (current() && Date.now() < deadline) {
+        if (isChatSaving || chatSaveDirty || hasPendingDebouncedChatSave()) return false;
+        if (finalEditSave) {
+            await finalEditSave;
+        } else if (blockMessageEditNavigation()) {
+            return false;
+        } else if (pendingSqliteAutoEditMessage) {
+            const edit = pendingSqliteAutoEditMessage;
+            if (!canUpdateStoredMessage(chat.indexOf(edit.message), edit.message)) return false;
+            cancelPendingSqliteAutoEditSave();
+            if (await savePendingSqliteEdit(edit) !== CHAT_SAVE_RESULT.SAVED) return false;
+        } else if (hasPendingMetadataSave()) {
+            if (await flushDebouncedMetadataSave(current) !== CHAT_SAVE_RESULT.SAVED) return false;
+        } else if (independentWrites.size) {
+            await Promise.allSettled(independentWrites);
+        } else {
+            return true;
+        }
     }
     return false;
 }
@@ -3050,11 +3089,21 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
     }
 
     let parked = false;
+    let expired = false;
+    const key = getActiveChatRevisionKey();
+    const failures = independentWriteFailures;
+    const foregroundPromise = foregroundGenerationPromise;
+    const owner = abortController;
+    const current = () => !expired && Date.now() < deadline && !isActiveSessionLocked
+        && key === getActiveChatRevisionKey() && isChatSynchronized() && failures === independentWriteFailures
+        && (!is_send_press || abortController === owner)
+        && (!foregroundGenerationPromise || foregroundGenerationPromise === foregroundPromise);
     if (is_send_press) {
+        const getGenerationId = () => streamingProcessor?.type === 'impersonate' ? '' : foregroundGenerationId || streamingProcessor?.generator?.generationId || '';
         const generationId = await waitForGenerationReadiness({
             isActive: () => is_send_press,
             // Impersonation streams into the composer and has no chat recovery route.
-            getGenerationId: () => streamingProcessor?.type === 'impersonate' ? '' : foregroundGenerationId || streamingProcessor?.generator?.generationId || '',
+            getGenerationId,
             signal: foregroundGenerationReadiness,
             timeout: deadline - Date.now(),
         });
@@ -3065,13 +3114,32 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
         }
 
         if (generationId) {
-            if (blockParkingForPendingWrites()) return { ok: false, parked: false };
-            parked = parkGenerationDelivery({ discardEphemeralMessage });
-            if (!parked) return { ok: false, parked: false };
+            const controller = streamingProcessor?.abortController ?? abortController;
+            const ownsDelivery = () => current() && (!is_send_press || (getGenerationId() === generationId
+                && controller === (streamingProcessor?.abortController ?? abortController)));
+            let saved = true;
+            if (currentChatFileNameLooksSqlite()) {
+                const writes = settleParkingWrites(ownsDelivery, deadline).catch(() => false);
+                expired = !await settlePromiseBefore(writes, deadline - Date.now());
+                saved = !expired && await writes;
+            }
+            const finalizing = streamingProcessor?.isFinished || controller === finalizingGenerationController;
+            if (!saved || !ownsDelivery()) {
+                if (!blockParkingForPendingWrites()) {
+                    toastr.warning(t`Please wait for chat recovery or the current save to finish before leaving.`);
+                }
+                return { ok: false, parked: false };
+            }
+            if (blockMessageEditNavigation() || (!finalizing && blockParkingForPendingWrites())) {
+                return { ok: false, parked: false };
+            }
+            if (is_send_press && !finalizing && !controller?.signal.aborted) {
+                parked = parkGenerationDelivery({ discardEphemeralMessage });
+                if (!parked) return { ok: false, parked: false };
+            }
         }
     }
 
-    const foregroundPromise = foregroundGenerationPromise;
     const settled = await waitForGenerationSettlement({
         foregroundPromise,
         isCleanupActive: () => is_group_generating || hasActiveSwipeOperation(),
@@ -3084,7 +3152,9 @@ async function parkForegroundGeneration({ discardEphemeralMessage = false } = {}
         toastr.warning(t`Please wait for the current generation to complete.`);
         return { ok: false, parked };
     }
-    return { ok: true, parked: parked || Boolean(chatLoadState.parkedStreamKey) };
+    const ok = current() && !isGenerating() && !hasActiveSwipeOperation();
+    if (!ok && parked) recoverParkedStream();
+    return { ok, parked: parked || Boolean(chatLoadState.parkedStreamKey) };
 }
 
 async function openChatWorkspaceTab(tab, { discardCurrentChat = false } = {}) {
@@ -3196,7 +3266,7 @@ async function closeChatWorkspaceTab(tab) {
             discardCurrentChat = parkResult.parked;
         }
     } else if (recovery?.state === 'failed' && !recovery.hasPartialReply && !isCurrentWorkspaceTab(tab)) {
-        await acknowledgeGenerationRecovery(recovery.generationId);
+        await acknowledgeGenerationRecovery(recovery.generationId, { emptyFailureOnly: true });
     }
 
     if (isCurrentWorkspaceTab(tab)) {
@@ -3210,7 +3280,9 @@ async function closeChatWorkspaceTab(tab) {
             if (discardCurrentChat) recoverParkedStream();
             return;
         }
-        if (wasSynchronized && recovery?.state === 'failed' && !recovery.hasPartialReply) await acknowledgeGenerationRecovery(recovery.generationId);
+        if (wasSynchronized && recovery?.state === 'failed' && !recovery.hasPartialReply) {
+            await acknowledgeGenerationRecovery(recovery.generationId, { emptyFailureOnly: true });
+        }
     }
     removeChatWorkspaceTab(tab.key);
     renderChatWorkspaceTabs();
@@ -3930,6 +4002,7 @@ let workspaceGenerationRefreshPromise = null;
 let workspaceGenerationRefreshPaused = true;
 let foregroundGenerationPromise = null;
 let foregroundGenerationId = '';
+let finalizingGenerationController = null;
 const foregroundGenerationReadiness = createGenerationReadinessSignal();
 let workspaceTabNavigationInProgress = false;
 
@@ -11947,13 +12020,16 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
                 });
             }
         } else {
-            return await sendGenerationRequest(type, generate_data, {
+            const delivery = abortController;
+            const result = await sendGenerationRequest(type, generate_data, {
                 signal,
                 jsonSchema,
                 generationRecovery: generationRecoveryContext,
                 preparedRequest: serverPreparationSource ? preparedOpenAIRequest : null,
                 onGenerationReady: onForegroundGenerationReady,
             });
+            if (type !== 'quiet' && !signal?.aborted && delivery === abortController) finalizingGenerationController = delivery;
+            return result;
         }
     }
 
@@ -12234,13 +12310,17 @@ function createGenerationRecoveryContext(type, swipeTarget = null) {
 }
 
 /** Marks a durable generation handled only after its chat mutation is authoritative. */
-async function acknowledgeGenerationRecovery(generationId, { supersedeFailures = false } = {}) {
+async function acknowledgeGenerationRecovery(generationId, { supersedeFailures = false, emptyFailureOnly = false } = {}) {
     if (!isValidAikobotsUuid(generationId)) {
         return false;
     }
 
     const recoveries = [...latestGenerationRecoveries, ...listPendingGenerations()];
     const current = recoveries.find(recovery => recovery.generationId === generationId);
+    if (emptyFailureOnly && (current?.state !== 'failed'
+        || recoveries.some(job => job.generationId === generationId && job.hasPartialReply === true))) {
+        return false;
+    }
     // Closing a failed tab can also clear earlier confirmed empty errors. Other failures may contain partial output.
     const supersededIds = [...new Set(getSupersededFailedGenerationIds(current, recoveries))]
         .filter(id => supersedeFailures || (current.state === 'failed' && pausedGenerationRecoveries.get(id) === false));
@@ -12766,6 +12846,7 @@ export async function Generate(type, options = {}, dryRun = false) {
         : generationController.signal };
     if (isForegroundGeneration) {
         abortController = generationController;
+        finalizingGenerationController = null;
         foregroundGenerationId = '';
         is_send_press = true;
         setGenerationPreflightIndicator(true);
@@ -16386,7 +16467,7 @@ export async function saveSingleMessageMutation(messageId, message, { persistedR
     return result;
 }
 
-async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, selectedSwipeUuid = null } = {}) {
+async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, selectedSwipeUuid = null, generationReply = false } = {}) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
         return CHAT_SAVE_RESULT.FAILED;
     }
@@ -16427,6 +16508,7 @@ async function saveMessageUpdateByUuid(message, { ordinaryTextEdit = false, sele
         pendingMessageUpdates--;
     });
     sqliteMessageUpdateSaveQueue = queuedSave.catch(() => {});
+    if (!generationReply) observeIndependentWrite(queuedSave);
     return queuedSave;
 }
 
@@ -16724,7 +16806,7 @@ async function saveSqliteReplyMutation(replyResult) {
         if (replyResult.mutation === 'append') {
             saveResult = await saveSqliteMessageAppend(messageId, message);
         } else {
-            saveResult = await saveMessageUpdateByUuid(message);
+            saveResult = await saveMessageUpdateByUuid(message, { generationReply: true });
         }
 
         if (!isChatSynchronized() || saveResult !== CHAT_SAVE_RESULT.SAVED || !currentChatFileNameLooksSqlite()) {
@@ -16788,7 +16870,17 @@ export function isCurrentChatSqlite() {
     return currentChatFileNameLooksSqlite();
 }
 
-async function messageEditDone(div) {
+function messageEditDone(div) {
+    if (finalEditSave) return finalEditSave;
+    const save = finishMessageEdit(div);
+    if (!currentChatFileNameLooksSqlite()) return save;
+    finalEditSave = observeIndependentWrite(save, true);
+    const release = () => { finalEditSave = null; };
+    void save.then(release, release);
+    return save;
+}
+
+async function finishMessageEdit(div) {
     let updateResult;
     try {
         updateResult = updateMessage(div);
@@ -16800,6 +16892,7 @@ async function messageEditDone(div) {
 
     let { mesBlock, text, mes, bias, messageId, ordinaryTextEdit, selectedSwipeUuid } = updateResult;
     const editChatIdentity = captureMessageEditChatIdentity();
+    if (pendingSqliteAutoEditMessage?.message === mes) cancelPendingSqliteAutoEditSave();
     if (messageId == 0) {
         text = substituteParams(text);
     }
@@ -20498,9 +20591,9 @@ export async function deleteSwipe(swipeId = null, messageId = chat.length - 1) {
 
 export async function saveMetadata() {
     if (currentChatFileNameLooksSqlite()) {
-        return await saveSqliteChatMutation('metadata', {
+        return await observeIndependentWrite(saveSqliteChatMutation('metadata', {
             chat_metadata: sanitizeChatMetadataForSave({ ...chat_metadata }),
-        }, t`Chat metadata could not be saved.`);
+        }, t`Chat metadata could not be saved.`));
     }
 
     return await saveChatConditional();

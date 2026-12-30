@@ -199,6 +199,8 @@ describe('server-first generation preparation', () => {
         ['normal', 'insert', 'failed'], ['normal', 'insert', 'failed', true],
         ['normal', 'append', 'failed'], ['normal', 'append', 'failed', true],
         ['normal', 'discard', 'failed'], ['normal', 'discard', 'failed', true],
+        ['continue', 'swipe', 'failed'], ['continue', 'swipe', 'failed', true],
+        ['swipe', 'swipe', 'failed'], ['swipe', 'swipe', 'failed', true],
     ])('serializes %s conflict decisions for %s and preserves later messages (case %#)', async (type, action, status = 'completed', stream = false) => {
         const { request, preparation, filePath, options } = await makeSource();
         const { appendSqliteMessage, router } = await import('../src/endpoints/chats.js');
@@ -290,6 +292,7 @@ describe('server-first generation preparation', () => {
         const revision = preview.body.chat_revision;
         if (missing) expect((await decide('insert', revision)).statusCode).toBe(400);
         expect((await decide('discard', 3)).statusCode).toBe(409);
+        if (alternate) expect((await decide(action, 3)).statusCode).toBe(409);
         expect(getGenerationJob(id, 'alice').resolvedAt).toBeNull();
         const results = await Promise.all([decide(action, revision), decide(action, revision)]);
         expect(results.map(response => response.statusCode)).toEqual([200, 200]);
@@ -301,6 +304,10 @@ describe('server-first generation preparation', () => {
         const expected = { insert: ['before', ' reply', 'later'], append: ['later', ' reply'], discard: ['before', 'later'], swipe: ['before', 'later'] };
         expect(messages.map(message => message.mes)).toEqual(expected[action]);
         expect(messages.find(message => message.mes === 'later')).toMatchObject(later);
+        if (alternate) {
+            expect(messages[0].aikobots_message_uuid).toBe(anchor.aikobots_message_uuid);
+            expect(messages[0].swipe_info.at(-1).aikobots_swipe_uuid).toBe(type === 'continue' ? id : '88888888-8888-4888-8888-888888888888');
+        }
         if (type === 'continue') expect(messages[0]).toMatchObject({ swipe_id: 0, swipes: ['before', 'before reply'] });
         if (type === 'swipe') {
             expect(messages[0]).toMatchObject({ swipe_id: 1, swipes: ['first', 'before', ' reply'] });

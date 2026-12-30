@@ -114,9 +114,11 @@ export function getSupersededFailedGenerationIds(successfulRecovery, recoveries 
     if (!successfulRecovery?.chatIdentity) {
         return [];
     }
+    // A stale copy of the same job can omit the partial reply flag.
+    const partialIds = new Set(recoveries.filter(job => job?.hasPartialReply === true).map(job => job.generationId));
     return recoveries
         .filter(recovery => recovery?.state === 'failed'
-            && !recovery.hasPartialReply
+            && !partialIds.has(recovery.generationId)
             && recovery.generationId !== successfulRecovery.generationId
             && Number(recovery.createdAt) <= Number(successfulRecovery.createdAt)
             && isSameGenerationRecoveryChatIdentity(recovery.chatIdentity, successfulRecovery.chatIdentity))

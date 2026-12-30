@@ -3238,27 +3238,44 @@ export async function updateSqliteMessageByUuid({ filePath, requestBody, saveSes
 
         const updatedMessage = applyMessageUpdatePayload(row.message, requestBody);
         const messageChanged = !_.isEqual(sanitizeChatMessageForPersistence(row.message), updatedMessage);
-        const revisedHeader = setChatRevision(stripChatStorage(header), revisionCheck.nextRevision, saveSessionId);
-
-        db.run('BEGIN TRANSACTION');
-        try {
-            updateSqliteHeaderRow(db, revisedHeader);
-            updateLogicalMessageRowById(db, row.id, updatedMessage);
-            if (messageChanged) {
-                setChatLastActivity(db);
-            }
-            recordSqliteOperationReceipt(db, requestBody, revisionCheck.nextRevision);
-            db.run('COMMIT');
-        } catch (error) {
-            db.run('ROLLBACK');
-            throw error;
-        }
-
-        saveDb(db, sqlitePath);
-        return buildSqliteMutationPayload(db, revisedHeader, row.logicalIndex, displayCount, {
+        // Older rows can still contain transient fields that an update must remove.
+        const stored = JSON.parse(row.content);
+        const needsCleanup = !_.isEqual(stored, sanitizeChatMessageForPersistence(stored));
+        const changed = messageChanged || needsCleanup;
+        const revision = changed ? revisionCheck.nextRevision : revisionCheck.currentRevision;
+        const revisedHeader = changed
+            ? setChatRevision(stripChatStorage(header), revision, saveSessionId)
+            : sanitizeChatHeaderForPersistence(header);
+        const acknowledgement = {
+            status: changed ? 'applied' : 'noop',
             message_uuid: targetUuid,
             message_id: row.logicalIndex,
-        });
+        };
+
+        if (changed || getRequestOperationId(requestBody)) {
+            db.run('BEGIN TRANSACTION');
+            try {
+                if (changed) {
+                    updateSqliteHeaderRow(db, revisedHeader);
+                    updateLogicalMessageRowById(db, row.id, updatedMessage);
+                    if (messageChanged) setChatLastActivity(db);
+                }
+                recordSqliteOperationReceipt(db, requestBody, revision, acknowledgement);
+                db.run('COMMIT');
+            } catch (error) {
+                db.run('ROLLBACK');
+                throw error;
+            }
+            saveDb(db, sqlitePath);
+        }
+
+        const payload = buildSqliteMutationPayload(db, revisedHeader, row.logicalIndex, displayCount, acknowledgement);
+        payload.messages = payload.messages.map(message => ({
+            ...sanitizeChatMessageForPersistence(message),
+            id: message.id,
+            order_index: message.order_index,
+        }));
+        return payload;
     } finally {
         db.close();
     }
