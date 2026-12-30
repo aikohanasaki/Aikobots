@@ -930,6 +930,8 @@ Manage Chats exports flush pending changes only for the active owner and chat. A
 
 Direct background chat saves may coalesce for up to two seconds. A user-visible generation is an explicit persistence barrier: the client cancels any remaining coalescing delay, starts the already queued shared save runner, and awaits its acknowledgement before changing the generation target or submitting a provider request. Generated swipes cross that barrier before entering swipe mutation state, and group regeneration crosses it before deleting the prior generated replies. This promotion changes only when the existing save starts; it does not create another dirty save, revision envelope, or transaction.
 
+If a hook requests a chat save during a generated swipe, the queue holds that save until the swipe completes or rolls back. Only the active swipe can proceed past that deferral during generation preflight and provider admission. Failed writes and changes to the generation source still block admission.
+
 ## Verification
 
 Use package scripts directly. Do not use `npx`, `bunx`, or equivalent wrappers.

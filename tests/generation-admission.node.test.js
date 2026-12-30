@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { materializeSwipeGenerationTarget, validateSwipeGenerationTarget } from '../public/scripts/chat-identities.js';
 import { reportGenerationCancellation } from '../public/scripts/generation-recovery.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
@@ -32,7 +33,7 @@ function makeContext() {
         Promise, structuredClone, AbortController, Response, JSON, DOMException,
         pendingGenerationAdmissions: new Map(), toastr: { info() {}, clear() {} },
         console: { debug() {}, warn() {} },
-        CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+        CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed', DEFERRED: 'deferred' },
         isChatSynchronized: () => true,
         chatRevisionOperationQueue: Promise.resolve(),
         chat_metadata: {}, chat: [{ mes: 'original tail' }], generationPreparationMetadata: new WeakMap(),
@@ -216,6 +217,7 @@ test('Generate bypasses the ping and reaches group generation, with Stop releasi
         },
     });
     // Execute complete production functions; only browser/services are stubbed.
+    vm.runInContext(section(script, 'function canProceedAfterChatSave(', 'export async function queueGenerationAdmission('), context);
     vm.runInContext(section(script, 'async function generateInternal(', 'function getGenerationRecoveryChatIdentity('), context);
     vm.runInContext(section(script, 'export async function Generate(', 'export function getNextMessageId('), context);
     vm.runInContext(section(script, 'export async function pingServer()', 'function showStorageCheckWarning('), context);
@@ -274,6 +276,67 @@ test('admission errors display fixed specific messages without exposing response
             error: { code, stage: 'generation_admission', message: 'synthetic-sensitive-error' },
         })), error => error.message === message);
     }
+});
+
+test('a save requested during a new swipe waits through generation preflight and provider admission', async () => {
+    const { context, source, timers } = makeContext();
+    source.generationType = 'swipe';
+    const message = context.chat[0];
+    Object.assign(message, { swipe_id: 0, swipes: [message.mes], swipe_info: [{}] });
+    const swipeTarget = { messageId: 0, messageRef: message, previousSwipeId: 0, swipeId: 1, swipeUuid: '11111111-1111-4111-8111-111111111111' };
+    const writes = [];
+    Object.assign(context, {
+        SWIPE_STATE: { SWIPING: 1, NONE: 0 }, swipeState: 0, chatSaveTimeout: null,
+        chatSaveDirty: false, chatSaveQueuePromise: null, chatSaveQueueTimer: null, chatSaveRequestOptions: {},
+        chatSaveDeferredForSwipeGeneration: false, CHAT_SAVE_QUEUE_COALESCE_TIMEOUT: 1,
+        isPendingStreamingSqliteMutationActive: () => false, waitForPendingStreamingSqliteMutation: async () => {},
+        flushPendingSqliteMessageUpdateSave: async () => 'saved',
+        saveChatOnce: async () => { writes.push(message.mes); return 'saved'; },
+        console: { log() {}, debug() {} }, enforceChatCompletionsOnlyMode() {}, blockIfEditing: () => false,
+        setGenerationProgress() {}, unblockGeneration() {}, ensureSwipes() {}, validateSwipeGenerationTarget,
+        waitForCurrentConnectionProfileTransition: async () => {}, waitForWorldInfoPreset: async () => {},
+        unshallowCharacter: async () => {}, this_chid: 0, eventSource: { emit() {} }, event_types: {},
+        uuidv4: () => 'nonce', getRequestHeaders: () => ({}),
+        fetch: async url => url === '/generations'
+            ? Response.json({ id: 'job', snapshot_admitted: true, accepted_revision: 3 })
+            : Response.json({ choices: [{ message: { content: 'completed swipe' } }] }),
+    });
+    context.toastr.error = () => {};
+    vm.runInContext(section(script, 'async function drainChatSaveQueue()', '/**\n * Saves the chat to the server.'), context);
+    vm.runInContext(section(script, 'function hasPendingDebouncedChatSave()', 'export async function clearChat('), context);
+    vm.runInContext(section(script, 'function validateSwipeTarget(', 'function ensureSwipeTargetSlot('), context);
+    vm.runInContext(section(script, 'async function generateInternal(', '    const isImpersonate =') + 'return true; }', context);
+    vm.runInContext(section(openai, 'async function createDetachedGeneration(', '/** Bridges a reload'), context);
+    vm.runInContext(section(openai, 'async function waitForGenerationResult(', '/**\n * Extracts the reply'), context);
+
+    assert.equal(await context.flushDebouncedChatSave(), 'saved');
+    context.swipeState = 1;
+    // A group member draft Quick Reply can await /forcesave before the member's Generate call.
+    const hookSave = context.saveChatConditional();
+    timers.get(context.chatSaveQueueTimer)();
+    assert.equal(await hookSave, 'deferred');
+    assert.equal(await context.flushDebouncedChatSave(), 'deferred');
+    assert.equal(await context.generateInternal('swipe', { swipeTarget }), true);
+    const generationSource = context.getServerGenerationSource();
+    await assert.rejects(context.queueGenerationAdmission({ ...generationSource, generationType: 'normal' }, assert.fail), /could not be saved/);
+    // A metadata save using the same queue must not hide a failed message update.
+    const flushMetadata = context.flushDebouncedMetadataSave;
+    context.flushDebouncedMetadataSave = () => context.saveChatConditional({ immediate: true });
+    context.flushPendingSqliteMessageUpdateSave = async () => 'failed';
+    await assert.rejects(context.queueGenerationAdmission(generationSource, assert.fail), /could not be saved/);
+    context.flushPendingSqliteMessageUpdateSave = async () => 'saved';
+    assert.equal(await context.generateInternal('swipe', { swipeTarget }), true);
+    context.flushDebouncedMetadataSave = flushMetadata;
+    await context.createDetachedGeneration('/generations', 'job', { prompt_context: { generationSource } });
+    const response = await context.waitForGenerationResult('job', new AbortController().signal);
+    assert.deepEqual(writes, []);
+    assert.equal(context.chatSaveDirty, true);
+    assert.equal(materializeSwipeGenerationTarget(message, swipeTarget).ok, true);
+    message.mes = message.swipes[1] = (await response.json()).choices[0].message.content;
+    context.swipeState = 0;
+    context.resumeChatSaveAfterSwipeGeneration();
+    await context.chatSaveQueuePromise;
+    assert.deepEqual(writes, ['completed swipe']);
 });
 
 test('deferred metadata precedes admission, and later saves wait only for snapshot acknowledgement', async () => {

@@ -1917,12 +1917,21 @@ export function queueChatRevisionOperation(operation) {
     return run;
 }
 
+/** swipe() already flushed prior edits. Only its own queued saves can wait for releaseSwipe(). */
+function canProceedAfterChatSave(result, generationType) {
+    return result === CHAT_SAVE_RESULT.SAVED || (
+        generationType === 'swipe' && result === CHAT_SAVE_RESULT.DEFERRED
+        && hasActiveSwipeOperation() && chatSaveDeferredForSwipeGeneration && chatSaveDirty
+        && !isPendingStreamingSqliteMutationActive() && isChatSynchronized()
+    );
+}
+
 /** Flushes preparation writes, then captures the source while later saves wait for admission. */
 export async function queueGenerationAdmission(source, admit, signal) {
     const chatKey = getActiveChatRevisionKey();
     if (!isChatSynchronized()) throw new Error(t`The chat changed before generation could start. Please try again.`);
-    const saveResult = await flushDebouncedChatSave();
-    if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
+    const saveResult = await flushDebouncedChatSave({ generationType: source.generationType });
+    if (!canProceedAfterChatSave(saveResult, source.generationType)) {
         throw new Error(t`Pending chat changes could not be saved. Generation was not started.`);
     }
     return queueChatRevisionOperation(() => {
@@ -7490,10 +7499,11 @@ async function flushPendingChatSaveQueue() {
     return await pendingSave;
 }
 
-export async function flushDebouncedChatSave() {
+export async function flushDebouncedChatSave({ generationType } = {}) {
     if (!isChatSynchronized()) return CHAT_SAVE_RESULT.FAILED;
     const metadataSaveResult = await flushDebouncedMetadataSave();
-    if (metadataSaveResult !== CHAT_SAVE_RESULT.SAVED) {
+    // Non-SQLite metadata uses the same deferred queue. Still check message and streaming writes.
+    if (!canProceedAfterChatSave(metadataSaveResult, generationType)) {
         return metadataSaveResult;
     }
     const pendingMessageUpdateResult = await flushPendingSqliteMessageUpdateSave();
@@ -11316,9 +11326,9 @@ async function generateInternal(type, { automatic_trigger, quiet_prompt, quietTo
         }
     }
 
-    const pendingSaveResult = await flushDebouncedChatSave();
+    const pendingSaveResult = await flushDebouncedChatSave({ generationType: type });
     signal?.throwIfAborted();
-    if (pendingSaveResult !== CHAT_SAVE_RESULT.SAVED) {
+    if (!canProceedAfterChatSave(pendingSaveResult, type)) {
         unblockGeneration(type);
         if (type !== 'quiet') {
             toastr.error(

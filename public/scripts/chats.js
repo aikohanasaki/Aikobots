@@ -1082,9 +1082,9 @@ async function deleteMessageFile(messageBlock, messageId, fileIndex) {
         }
         return;
     }
-    if (!current()) return;
     await deleteFileFromServer(url);
 
+    if (!current()) return;
     appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
 }
 
@@ -1841,7 +1841,6 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         }
         return;
     }
-    if (!isChatSynchronized() || (!deleteImagesFromChat && !current())) return;
 
     if (deleteFromServer) {
         let failedServerDeletes = 0;
@@ -1857,6 +1856,7 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         }
     }
 
+    if (!isChatSynchronized() || (!deleteImagesFromChat && !current())) return;
     if (deleteImagesFromChat) {
         refreshRenderedMessageMedia();
     } else {

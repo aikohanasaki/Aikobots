@@ -406,25 +406,77 @@ test('translation joins an editor save and only persists changed post-save resul
     assert.deepEqual(saves, [0]);
 });
 
-test('file deletion waits for persistence and retains the attachment on rejection', async () => {
+test('file deletion requires a successful save but only rendering requires the original target', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
     const start = source.indexOf('async function deleteMessageFile(');
     const end = source.indexOf('async function viewMessageFile(', start);
-    for (const result of ['saved', 'failed', 'deferred']) {
-        const file = { url: 'synthetic.txt' };
-        const chat = [{ extra: { files: [file] } }];
+    const file = { url: 'synthetic.txt' };
+    for (const [result, switchChat, expected] of [
+        ['saved', false, ['save', file.url, 'render']],
+        ['saved', true, ['save', file.url]],
+        ['failed', false, ['save']],
+        ['deferred', false, ['save']],
+    ]) {
+        const message = { extra: { files: [file] } };
+        const chat = [message];
         const calls = [];
         const context = vm.createContext({
             chat, ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
-            captureMessageTarget: () => () => true, syncSelectedSwipeFields() {}, translate: text => text, callGenericPopup: () => true,
+            captureMessageTarget: () => () => chat[0] === message, syncSelectedSwipeFields() {}, translate: text => text, callGenericPopup: () => true,
             POPUP_TYPE: { CONFIRM: 1 }, POPUP_RESULT: { AFFIRMATIVE: true }, CHAT_SAVE_RESULT: { SAVED: 'saved' },
-            saveSingleMessageMutation: async () => { calls.push('save'); return result; },
-            deleteFileFromServer: async () => calls.push('delete'), appendMediaToMessage() {}, SCROLL_BEHAVIOR: {},
+            saveSingleMessageMutation: async () => {
+                calls.push('save');
+                if (switchChat) chat[0] = { extra: {} };
+                return result;
+            },
+            deleteFileFromServer: async url => calls.push(url), appendMediaToMessage: () => calls.push('render'), SCROLL_BEHAVIOR: {},
         });
         vm.runInContext(source.slice(start, end), context);
         await context.deleteMessageFile(null, 0, 0);
-        assert.deepEqual(calls, result === 'saved' ? ['save', 'delete'] : ['save']);
-        assert.deepEqual(chat[0].extra.files, result === 'saved' ? [] : [file]);
+        assert.deepEqual(calls, expected);
+        assert.deepEqual(message.extra.files, result === 'saved' ? [] : [file]);
+    }
+});
+
+test('saved media cleanup survives a chat switch or loss of synchronization without rendering', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
+    const start = source.indexOf('function clearMessageMediaMetadata(');
+    const end = source.indexOf('async function switchMessageMediaDisplay(', start);
+    for (const [scenario, expected] of [
+        ['current', ['save', 'delete', 'render']],
+        ['switch', ['save', 'delete']],
+        ['unsynchronized', ['save', 'delete']],
+        ['keep file', ['save', 'render']],
+        ['failed', ['save']],
+    ]) {
+        const attachment = { url: 'synthetic.png' };
+        const message = { extra: { media: [attachment] } };
+        const chat = [message];
+        const calls = [];
+        const context = vm.createContext({
+            chat, ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
+            captureMessageTarget: () => () => chat[0] === message, syncSelectedSwipeFields() {}, t: String.raw,
+            POPUP_RESULT: { CUSTOM1: 2 }, CHAT_SAVE_RESULT: { SAVED: 'saved' },
+            Popup: { show: { confirm: (title, text, options) => {
+                options.onClose({ inputResults: new Map([['delete_media_files_checkbox', scenario !== 'keep file']]) });
+                return true;
+            } } },
+            saveSingleMessageMutation: async () => {
+                calls.push('save');
+                if (scenario === 'switch') chat[0] = { extra: {} };
+                return scenario === 'failed' ? 'failed' : 'saved';
+            },
+            isChatSynchronized: () => scenario !== 'unsynchronized',
+            deleteMediaFromServer: async media => {
+                assert.equal(media, attachment);
+                calls.push('delete');
+                return true;
+            },
+            appendMediaToMessage: () => calls.push('render'), SCROLL_BEHAVIOR: {},
+        });
+        vm.runInContext(source.slice(start, end), context);
+        await context.deleteMessageMedia(0, 0, null);
+        assert.deepEqual(calls, expected, scenario);
     }
 });
 
