@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { fromGoogleInteraction } from '../src/google-interactions.js';
 import { waitForGenerationReadiness, waitForGenerationSettlement } from '../public/scripts/generation-readiness.js';
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
 import { getSupersededFailedGenerationIds, normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
@@ -369,11 +370,40 @@ const failedGoogleResult = {
 };
 
 test('remote cancellation restores the chat without saving streamed text', () => checkGoogleStream(true));
+test('a detached cancellation with only an error code exits before saving partial text', async () => {
+    const env = setup();
+    env.processor.generator = async function* () {
+        yield { text: 'Unfinished', state: {} };
+        throw Object.assign(new Error('Generation was cancelled.'), { code: 'generation_cancelled' });
+    };
+    env.processor.generator.generationId = 'job';
+    await checkCancellationExit(env);
+});
+
+async function checkCancellationExit({ context, processor, calls, saved }) {
+    const start = script.indexOf('let getMessage = await streamingProcessor.generate();');
+    const end = script.indexOf('let messageChunk = cleanUpMessage(', start);
+    assert.ok(start >= 0 && end > start);
+    context.streamingProcessor = processor;
+    await vm.runInContext(`(async () => {
+        ${script.slice(start, end)}
+        throw new Error('Cancellation reached reply finalization');
+    })()`, context);
+    assert.equal(context.streamingProcessor, null);
+    assert.equal(processor.result, 'Unfinished');
+    assert.equal(processor.isStopped, true);
+    assert.equal(processor.detachedRecoveryCancelled, true);
+    assert.equal(processor.isFinished, false);
+    assert.equal(saved().mes, '');
+    assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload', 'pending-notice'].includes(call)), ['reload']);
+}
+
 test('separate Google thoughts qualify for the stripped fallback on a failed stream only', () => checkGoogleStream(false));
 
 async function checkGoogleStream(cancelled) {
     const source = fs.readFileSync(new URL('../public/scripts/chat-completion-stream.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-    const { context, processor, calls, saved } = setup({ strip: true });
+    const env = setup({ strip: true });
+    const { context, processor, calls, saved } = env;
     const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', chatCompletionSource: 'makersuite' };
     const { error, x_sillytavern } = failedGoogleResult;
     const responseContent = { parts: [{ thought: true, text: 'Synthetic thought' }] };
@@ -407,15 +437,15 @@ async function checkGoogleStream(cancelled) {
     });
     if (!cancelled) await assert.rejects(replay(false), { message: error.message });
     processor.generator = await replay(true);
-    const text = await processor.generate();
     if (cancelled) {
-        assert.equal(processor.isStopped, true);
-        assert.equal(processor.detachedRecoveryCancelled, true);
-        assert.equal(processor.isFinished, false);
-        assert.equal(saved().mes, '');
-        assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload', 'pending-notice'].includes(call)), ['reload']);
+        let cancellation;
+        context.console.error = error => { cancellation = error; };
+        await checkCancellationExit(env);
+        assert.equal(cancellation.code, 'generation_cancelled');
+        assert.equal(cancellation.name, 'AbortError');
         return;
     }
+    const text = await processor.generate();
     assert.equal(processor.interrupted, true);
     await processor.onFinishStreaming(0, text);
     assert.equal(saved().mes, fallback);
@@ -423,12 +453,21 @@ async function checkGoogleStream(cancelled) {
     assert.deepEqual(calls.filter(call => ['append', 'ack', 'reload'].includes(call)), ['append', 'ack']);
 }
 
-test('a failed Google result saves the unfinished answer before acknowledgement and skips automatic follow-ups', async () => {
-    for (const outcome of ['saved', 'failed', 'filtered', 'inline reasoning']) {
+test('failed Google recovery requires an answer and saves it before acknowledgement', async () => {
+    const separateOutput = {
+        thought: { type: 'thought', summary: [{ type: 'text', text: 'Synthetic thought' }] },
+        image: { type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data: 'AA==' }] },
+    };
+    for (const outcome of ['saved', 'failed', 'filtered', 'inline reasoning', 'thought', 'image']) {
         const saveFails = outcome === 'failed';
         const inline = outcome === 'inline reasoning';
         const env = setup({ saveFails, strip: inline });
-        const result = inline ? { ...failedGoogleResult, choices: [{ message: { content: '<think>Synthetic thought' } }] } : failedGoogleResult;
+        let result = inline ? { ...failedGoogleResult, choices: [{ message: { content: '<think>Synthetic thought' } }] } : failedGoogleResult;
+        if (separateOutput[outcome]) {
+            const converted = fromGoogleInteraction({ steps: [separateOutput[outcome]] });
+            assert.equal(converted.choices[0].message.content, '');
+            result = { ...failedGoogleResult, ...converted };
+        }
         const { context, calls } = env;
         const recovery = { generationId: 'job', serverRequestId: 'request', state: 'failed', stream: false,
             chatCompletionSource: 'makersuite', outputMessageUuid: 'output', hasPartialReply: true };
@@ -437,6 +476,7 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
             beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
             recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
             waitForGenerationResult: async () => Response.json(result, { status: 502 }),
+            toastr: { ...context.toastr, error() {} },
             applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {}, checkModerationError() {},
             main_api: 'openai', streamingProcessor: null, generationRecoveryContext: recovery, originalType: 'normal',
             type: 'normal', jsonSchema: null, extractTitleFromData: () => '', extractReasoningFromData: () => '',
@@ -450,12 +490,20 @@ test('a failed Google result saves the unfinished answer before acknowledgement 
         const start = script.indexOf('    async function onSuccess(data) {');
         vm.runInContext([
             declaration(script, 'function interruptedReplyText('),
+            declaration(openai, 'function isTimeoutErrorCode('), declaration(openai, 'function isGoogle503('),
+            declaration(openai, 'function formatProviderErrorMessage('),
             declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'function attachOpenAIResponseMetadataOwner('),
             declaration(openai, 'async function sendOpenAIRequest('), declaration(script, 'export function extractMessageFromData('),
             declaration(script, 'function extractMultiSwipes('), declaration(script, 'export async function saveReply('),
             script.slice(start, script.indexOf('    /**\n     * Exception handler for finishGenerating', start)),
         ].join('\n'), context);
-        const data = await context.sendOpenAIRequest('normal', [], new AbortController().signal, { generationRecovery: recovery });
+        const request = context.sendOpenAIRequest('normal', [], new AbortController().signal, { generationRecovery: recovery });
+        if (separateOutput[outcome]) {
+            await assert.rejects(request, { message: failedGoogleResult.error.message });
+            assert.ok(!calls.includes('append') && !calls.includes('ack'));
+            continue;
+        }
+        const data = await request;
         assert.equal(data.chatCompletionSource, 'makersuite');
         if (outcome === 'filtered') {
             context.getRegexedString = () => '';

@@ -10436,6 +10436,7 @@ class StreamingProcessor {
     /** Prepares terminal stream output for the existing Stop/final-save path. */
     retainInterruptedResponse(error) {
         if (this.type === 'impersonate' || this.type === 'quiet' || this.abortController.signal.aborted
+            || (this.generator?.generationId && error?.code === 'generation_cancelled')
             || error?.generationRecoveryAvailable || error?.generationParked || error?.name === 'AbortError') {
             return false;
         }

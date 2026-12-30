@@ -187,6 +187,12 @@ it.each(['failed', 'cancelled'])('does not offer a thought or whitespace as a %s
     expect(current().result).toEqual({ error: { message: 'Generation failed.' }, x_sillytavern: { googleStatus: status } });
 });
 
+it('defers a failed image-only interaction during text validation', async () => {
+    const steps = [{ type: 'model_output', content: [{ type: 'image', mime_type: 'image/png', data: 'AA==' }] }];
+    await runGoogleJob({ ...options, fetchImpl: async () => json({ ...created, status: 'failed', steps }) });
+    expect(current()).toMatchObject({ state: 'deferred', google: { status: 'mismatch' }, result: null });
+});
+
 const unavailable = () => new Response('{"error":{}}', { status: 503, headers: { 'Retry-After': '0' } });
 
 /** Make native GET deadlines follow the same clock as the job watchdog. */

@@ -1,4 +1,4 @@
-import { afterEach, expect, it, jest } from '@jest/globals';
+import { afterEach, beforeEach, expect, it, jest } from '@jest/globals';
 
 jest.unstable_mockModule('../public/scripts/i18n.js', () => ({ translate: text => text }));
 jest.unstable_mockModule('../public/scripts/constants.js', () => ({ debounce_timeout: {} }));
@@ -11,12 +11,54 @@ jest.unstable_mockModule('../public/scripts/extensions/tts/index.js', () => ({
     saveTtsProviderSettings: jest.fn(),
 }));
 
-const { KokoroTtsProvider } = await import('../public/scripts/extensions/tts/kokoro.js');
-const { activeSessionDelivery } = await import('../public/scripts/active-session-status.js');
+let KokoroTtsProvider;
+let activeSessionDelivery;
+
+beforeEach(async () => {
+    jest.resetModules();
+    ({ KokoroTtsProvider } = await import('../public/scripts/extensions/tts/kokoro.js'));
+    ({ activeSessionDelivery } = await import('../public/scripts/active-session-status.js'));
+});
 
 afterEach(() => {
     delete globalThis.Worker;
+    delete globalThis.Audio;
+    jest.restoreAllMocks();
     jest.useRealTimers();
+});
+
+it('pauses a playing preview and releases its URL on lock without waiting for ended', async () => {
+    const started = Promise.withResolvers();
+    globalThis.Audio = class {
+        play = async () => started.resolve(this);
+        pause = jest.fn();
+    };
+    const revoke = jest.spyOn(URL, 'revokeObjectURL');
+    const provider = new KokoroTtsProvider();
+    provider.ready = true;
+    provider.generateTts = () => [new Response('preview')];
+
+    const preview = provider.previewTtsVoice('af_heart');
+    const audio = await started.promise;
+    activeSessionDelivery.abort();
+    expect(audio.pause).toHaveBeenCalledTimes(1);
+    await expect(preview).rejects.toBe(activeSessionDelivery.signal.reason);
+    expect(revoke).toHaveBeenCalledWith(audio.src);
+});
+
+it('does not start playback if the session locks while reading the preview blob', async () => {
+    globalThis.Audio = jest.fn();
+    const provider = new KokoroTtsProvider();
+    provider.ready = true;
+    provider.generateTts = () => [{
+        blob: async () => {
+            activeSessionDelivery.abort();
+            return new Blob(['preview']);
+        },
+    }];
+
+    await expect(provider.previewTtsVoice('af_heart')).rejects.toMatchObject({ name: 'AbortError' });
+    expect(globalThis.Audio).not.toHaveBeenCalled();
 });
 
 it('rejects pending synthesis and initialization on session lock', async () => {

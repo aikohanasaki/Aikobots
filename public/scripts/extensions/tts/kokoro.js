@@ -270,6 +270,8 @@ export class KokoroTtsProvider {
     }
 
     async previewTtsVoice(voiceId) {
+        const { signal } = activeSessionDelivery;
+        signal.throwIfAborted();
         if (!this.ready) {
             await this.checkReady();
         }
@@ -278,14 +280,26 @@ export class KokoroTtsProvider {
         const previewText = getPreviewString(voice.lang);
         for await (const response of this.generateTts(previewText, voiceId)) {
             const audio = await response.blob();
+            signal.throwIfAborted();
+            const audioElement = new Audio();
             const url = URL.createObjectURL(audio);
-            await new Promise(resolve => {
-                const audioElement = new Audio();
-                audioElement.src = url;
-                audioElement.play();
-                audioElement.onended = () => resolve();
-            });
-            URL.revokeObjectURL(url);
+            let onAbort;
+            try {
+                await new Promise((resolve, reject) => {
+                    onAbort = () => {
+                        audioElement.pause();
+                        reject(signal.reason);
+                    };
+                    signal.addEventListener('abort', onAbort, { once: true });
+                    audioElement.onended = () => resolve();
+                    audioElement.src = url;
+                    audioElement.play().catch(reject);
+                });
+            } finally {
+                signal.removeEventListener('abort', onAbort);
+                audioElement.onended = null;
+                URL.revokeObjectURL(url);
+            }
         }
     }
 
