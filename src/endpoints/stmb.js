@@ -1,7 +1,8 @@
 import express from 'express';
 import { areCombineSourcesCurrent, unionClipKeywords } from '../../public/scripts/stmb-combine-clips-policy.js';
 import { DEFAULT_CLIP_FORMAT, readFormattedClip, renderClipFormat, validateClipFormat, withClipFormatData, withoutClipFormatData } from '../../public/scripts/stmb-clip-format-policy.js';
-import { commitStmbConsolidation, listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources } from '../stmb-consolidation-commit.js';
+import { commitStmbConsolidation, hasValidConsolidationSources, listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources } from '../stmb-consolidation-commit.js';
+import { isSummaryTarget } from '../../public/scripts/stmb-tiers.js';
 import { fingerprintStmbSource } from '../../public/scripts/stmb-source.js';
 import { withStmbMemoryTransaction, resolveStmbOperations } from '../stmb-operation-service.js';
 import { getStmbSidePromptHistoryGroup, stampStmbSidePromptRollback, updateStmbSidePromptArchiveState } from '../stmb-rollback.js';
@@ -1574,7 +1575,6 @@ async function commitSummaryBatch(request, transaction, input, ordinaryOnly = fa
     }
     const lorebookContext = getLorebookContext({ user: request.user, body: input });
     const summaryCandidates = Array.isArray(input.summaryCandidates) ? input.summaryCandidates : null;
-    const targetTier = Number(input.targetTier);
     const titleFormat = input.titleFormat;
     const migrated = Boolean(input.migrated);
     const disableOriginals = Boolean(input.disableOriginals);
@@ -1586,9 +1586,10 @@ async function commitSummaryBatch(request, transaction, input, ordinaryOnly = fa
         : null;
     const sourceIds = Array.isArray(input.sourceIds) ? input.sourceIds.map(String) : null;
 
-    if (!lorebookContext || !summaryCandidates || !Number.isFinite(targetTier)) {
+    if (!lorebookContext || !summaryCandidates?.length || !isSummaryTarget(input.targetTier)) {
         throw createStmbRequestError(400, 'StmbBadRequest', 'lorebookName, summaryCandidates, and targetTier are required.');
     }
+    const targetTier = Number(input.targetTier);
 
     const { data: lorebookData, metadata } = await getLorebookForManagement(
         request.user,
@@ -1607,7 +1608,14 @@ async function commitSummaryBatch(request, transaction, input, ordinaryOnly = fa
         input,
         build: () => {
             const schemaMigrated = migrateLorebookSummarySchema(lorebookData);
-            verifySummarySourceFingerprints(lorebookData, sourceFingerprints, sourceIds);
+            const members = summaryCandidates.flatMap(candidate => candidate?.memberIds || []);
+            if (members.some(uid => !sourceFingerprints?.[uid])) {
+                throw createStmbRequestError(400, 'StmbBadRequest', 'Missing consolidation source fingerprint.');
+            }
+            verifySummarySourceFingerprints(lorebookData, sourceFingerprints, [...(sourceIds ?? Object.keys(sourceFingerprints || {})), ...members]);
+            if (!hasValidConsolidationSources(lorebookData, input)) {
+                throw createStmbRequestError(409, 'StmbConsolidationCommitConflict', 'Invalid consolidation sources.');
+            }
 
             let nextSummaryNumber = getNextSummaryNumber(lorebookData, targetTier);
             const createdEntries = [];

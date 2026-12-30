@@ -20,3 +20,28 @@ export const STMB_SUMMARY_TIERS = Object.freeze([
 ]);
 export const SUMMARY_TARGETS = Object.freeze(STMB_SUMMARY_TIERS.slice(1));
 export const MAX_SUMMARY_TIER = SUMMARY_TARGETS.at(-1).tier;
+const typeTiers = new Map(SUMMARY_TARGETS.map(({ key, tier }) => [key, tier]));
+
+/** Resolves legacy summary types without treating ordinary memories as summaries. */
+export function getSummaryTypeTier(type) {
+    return typeof type === 'string' ? typeTiers.get(type.trim().toLowerCase()) ?? 0 : 0;
+}
+
+/** Accepts registered tier numbers and their decimal form from select controls. */
+export function isSummaryTarget(value) {
+    if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return false;
+    const tier = Number(value);
+    return Number.isInteger(tier) && tier >= 1 && tier <= MAX_SUMMARY_TIER;
+}
+
+/** Never redirect a generation or a saved job to another tier. */
+export function requireSummaryTarget(value) {
+    if (!isSummaryTarget(value)) throw new RangeError('Invalid consolidation tier');
+    return Number(value);
+}
+
+/** Checks selected targets in ascending order, preserving an empty selection. */
+export function normalizeAutoConsolidationTargetTiers(value) {
+    const values = Array.isArray(value) ? value : [value];
+    return [...new Set(values.filter(isSummaryTarget).map(Number))].sort((a, b) => a - b);
+}

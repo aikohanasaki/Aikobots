@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
-import { fingerprintLorebookEntry, migrateLorebookSummarySchema } from '../public/scripts/stmb-summary.js';
+import { fingerprintLorebookEntry, getEntrySummaryTier, indexSummarySourcesByUid, migrateLorebookSummarySchema } from '../public/scripts/stmb-summary.js';
+import { isSummaryTarget } from '../public/scripts/stmb-tiers.js';
 
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -51,6 +52,19 @@ export function listStmbConsolidationRecoveries(userHandle) {
         .filter(record => record && !['completed', 'dismissed'].includes(record.state));
 }
 
+/** Checks every proposed source against the pre-write book, including reviewed drafts. */
+export function hasValidConsolidationSources(data, input) {
+    if (!isSummaryTarget(input.targetTier) || !Array.isArray(input.summaryCandidates) || !input.summaryCandidates.length) return false;
+    const sourceTier = Number(input.targetTier) - 1;
+    return input.summaryCandidates.every(candidate => Array.isArray(candidate?.memberIds) && candidate.memberIds.length > 0
+        && candidate.memberIds.every(uid => {
+            if (typeof uid !== 'string' && typeof uid !== 'number') return false;
+            if (!Number.isSafeInteger(Number(uid)) || Number(uid) < 0 || String(Number(uid)) !== String(uid)) return false;
+            const entry = data.entries?.[uid];
+            return entry?.stmemorybooks === true && String(entry.uid) === String(uid) && getEntrySummaryTier(entry) === sourceTier;
+        }));
+}
+
 /** Reviews an unsaved ordinary-book batch under the caller's authorized lorebook lock. */
 export function reviewStmbConsolidationSources(userHandle, record, data, token = null) {
     if (record.state !== 'sourceChanged') throw conflict();
@@ -60,10 +74,10 @@ export function reviewStmbConsolidationSources(userHandle, record, data, token =
         ...(record.input.sourceIds || Object.keys(record.input.sourceFingerprints || {})),
         ...record.input.summaryCandidates.flatMap(candidate => candidate.memberIds || []),
     ].map(String))];
-    const entries = new Map(Object.values(data.entries || {}).map(entry => [String(entry.uid), entry]));
+    const entries = indexSummarySourcesByUid(data);
     const sources = ids.map(uid => entries.get(uid));
     const reviewToken = hash([record.requestHash, data]);
-    const canSave = sources.every(Boolean);
+    const canSave = sources.every(Boolean) && hasValidConsolidationSources(data, record.input);
     if (token === null) return {
         reviewToken, canSave, disableOriginals: Boolean(record.input.disableOriginals),
         sources: sources.map((entry, index) => ({ uid: ids[index], title: entry?.comment || '', content: entry?.content || '', missing: !entry })),

@@ -1,4 +1,4 @@
-import { SUMMARY_TARGETS } from '../public/scripts/stmb-tiers.js';
+import { isSummaryEntry } from '../public/scripts/stmb-summary.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
@@ -278,7 +278,7 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
     const rollbackSource = fs.readFileSync(new URL('../src/stmb-rollback.js', import.meta.url), 'utf8');
     const planStmbChatCopyBook = vm.runInNewContext(rollbackSource.slice(rollbackSource.indexOf('const SNAPSHOT ='), rollbackSource.indexOf('/** Executes a prevalidated rollback'))
         .replaceAll('export function ', 'function ') + '; planStmbChatCopyBook', {
-        SUMMARY_TARGETS, createHash, structuredClone, getStmbMemoryRole, hasStmbSharedRoles, SIDE_PROMPT_HISTORY_KEY: 'STMB_sidePromptHistory',
+        isSummaryEntry, createHash, structuredClone, getStmbMemoryRole, hasStmbSharedRoles, SIDE_PROMPT_HISTORY_KEY: 'STMB_sidePromptHistory',
         stmbOperationConflict: () => new Error('Ambiguous ordinary book'),
     });
     const endpoint = fs.readFileSync(new URL('../src/endpoints/chats.js', import.meta.url), 'utf8');
@@ -292,6 +292,7 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
         const books = new Map(['Book', 'Tracker'].map((name, index) => [name, { entries: { 1: { uid: 1, stmemorybooks: true,
             STMB_startUuid: messages[index].aikobots_message_uuid,
             STMB_endUuid: messages[index === 0 ? 1 : 2].aikobots_message_uuid } } }]));
+        books.get('Tracker').entries[2] = { uid: 2, stmemorybooks: true, type: ' Odyssey ', stmbSourceEntryUids: [1] };
         const original = structuredClone({ parent, books, messages });
         const copies = new Map();
         let child = null;

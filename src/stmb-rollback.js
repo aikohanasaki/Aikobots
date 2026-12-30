@@ -1,4 +1,4 @@
-import { SUMMARY_TARGETS } from '../public/scripts/stmb-tiers.js';
+import { isSummaryEntry } from '../public/scripts/stmb-summary.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { getChatHeader, getLogicalMessageRowByUuid, getMetadata, setMetadata } from './sqlite-manager.js';
 import { advanceStmbRevision, stmbOperationConflict, writeStmbOperation } from './stmb-operations.js';
@@ -164,7 +164,7 @@ export function planStmbChatCopyBook(book, { sourceChatId, targetChatId, boundar
         if (visiting.has(key)) throw stmbOperationConflict('StmbRecoveryOwnershipUnclear');
         visiting.add(key);
         let belongs;
-        if (entry.stmbSummary === true) {
+        if (isSummaryEntry(entry)) {
             if (!Array.isArray(entry.stmbSourceEntryUids) || entry.stmbSourceEntryUids.length === 0) throw stmbOperationConflict('StmbRecoveryOwnershipUnclear');
             const ownership = entry.stmbSourceEntryUids.map(uid => {
                 const child = book.entries[String(uid)];
@@ -200,9 +200,8 @@ export function planStmbChatCopyBook(book, { sourceChatId, targetChatId, boundar
     const unhideRanges = [];
     if (settings.deleteMemories !== false) {
         for (const [key, entry] of Object.entries(book.entries || {})) {
-            if (next.entries?.[key] || entry.stmemorybooks !== true || entry.stmbSummary === true
-                || entry.stmbArc === true || Number(entry.stmbSummaryTier) > 0
-                || SUMMARY_TARGETS.some(({ key }) => key === String(entry.type || '').toLowerCase())
+            if (next.entries?.[key] || entry.stmemorybooks !== true || isSummaryEntry(entry)
+                || Number(entry.stmbSummaryTier) > 0
                 || memoryOwners.get(String(entry.uid)) !== true) continue;
             const start = resolveMessage(entry.STMB_startUuid).logicalIndex;
             const end = resolveMessage(entry.STMB_endUuid).logicalIndex;

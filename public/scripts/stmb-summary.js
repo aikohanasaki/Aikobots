@@ -11,7 +11,7 @@ const DEFAULT_MIN_CHILDREN = 5;
 export const CONSOLIDATION_REGENERATION_PRESET_KEY = 'arc_regenerate';
 export const GROUP_CHAT_CONSOLIDATION_PRESET_KEY = 'arc_group_chat';
 
-import { STMB_SUMMARY_TIERS } from './stmb-tiers.js';
+import { STMB_SUMMARY_TIERS, MAX_SUMMARY_TIER, getSummaryTypeTier, requireSummaryTarget } from './stmb-tiers.js';
 export { STMB_SUMMARY_TIERS };
 
 const SUMMARY_TIER_MAP = new Map(STMB_SUMMARY_TIERS.map(config => [config.tier, config]));
@@ -1200,8 +1200,7 @@ export function normalizeSummaryMinChildren(value, fallback = DEFAULT_MIN_CHILDR
             return null;
         }
 
-        const normalized = Math.trunc(parsed);
-        return normalized === 0 ? 0 : Math.max(MIN_SUMMARY_CHILDREN, normalized);
+        return Math.max(MIN_SUMMARY_CHILDREN, Math.trunc(parsed));
     };
 
     const normalizedValue = normalizeCandidate(value);
@@ -1218,19 +1217,16 @@ export function normalizeSummaryMinChildren(value, fallback = DEFAULT_MIN_CHILDR
 }
 
 export function isSummaryEntry(entry) {
-    return !!entry && entry.stmbSummary === true;
+    return getEntrySummaryTier(entry) > 0;
 }
 
 export function getEntrySummaryTier(entry) {
     if (!entry || typeof entry !== 'object') return 0;
     if (entry.stmbSummary === true) {
         const tier = normalizeTier(entry.stmbSummaryTier);
-        return tier > 0 ? tier : 1;
+        return tier > 0 ? tier : getSummaryTypeTier(entry.type) || 1;
     }
-    if (entry.stmbArc === true || String(entry.type || '').toLowerCase() === 'arc') {
-        return 1;
-    }
-    return 0;
+    return entry.stmbArc === true ? 1 : getSummaryTypeTier(entry.type);
 }
 
 export function isEligibleSummarySourceEntry(entry, sourceTier) {
@@ -1300,8 +1296,8 @@ const compareSummarySources = (left, right) => {
     return leftSequence - rightSequence;
 };
 
-/** Index eligible sources once for the consolidation picker. */
-export function groupSummarySources(entries) {
+/** Index eligible sources once. Automatic threshold checks need no title sorting. */
+export function groupSummarySources(entries, { sort = true } = {}) {
     const groups = new Map();
     for (const entry of Object.values(entries || {})) {
         const tier = getEntrySummaryTier(entry);
@@ -1309,7 +1305,9 @@ export function groupSummarySources(entries) {
         if (!groups.has(tier)) groups.set(tier, []);
         groups.get(tier).push(entry);
     }
-    for (const group of groups.values()) group.sort(compareSummarySources);
+    if (sort) {
+        for (const group of groups.values()) group.sort(compareSummarySources);
+    }
     return groups;
 }
 
@@ -1334,14 +1332,14 @@ export function resolveSummaryPromptPlaceholders(promptText, { targetTier = 1, c
     const resolvedChildTier = childTier === null || childTier === undefined
         ? getSourceTierForTarget(targetTier)
         : childTier;
-    const resolvedParentTier = parentTier === null || parentTier === undefined
-        ? targetTier + 1
-        : parentTier;
+    const parentLabel = parentTier == null && Number(targetTier) === MAX_SUMMARY_TIER
+        ? ''
+        : getSummaryTierLabel(parentTier ?? (Number(targetTier) + 1));
 
     return String(promptText || '')
         .replace(/\{\{\s*stmbtier\s*\}\}/gi, getSummaryTierLabel(targetTier))
         .replace(/\{\{\s*stmbchildtier\s*\}\}/gi, getSummaryTierLabel(resolvedChildTier))
-        .replace(/\{\{\s*stmbparenttier\s*\}\}/gi, getSummaryTierLabel(resolvedParentTier));
+        .replace(/\{\{\s*stmbparenttier\s*\}\}/gi, parentLabel);
 }
 
 export function buildBriefsFromEntries(entries, localize = source => source) {
@@ -1725,6 +1723,16 @@ function collectSummarySourceCharacterFilter(summaryCandidate, sourceEntries) {
     return names.length > 0 ? { isExclude: false, names, tags: [] } : null;
 }
 
+/** Indexes sources for commit and review. Duplicate UIDs cannot identify a unique source. */
+export function indexSummarySourcesByUid(lorebookData) {
+    const entries = new Map();
+    for (const entry of Object.values(lorebookData?.entries || {})) {
+        const uid = String(entry?.uid);
+        entries.set(uid, entries.has(uid) ? null : entry);
+    }
+    return entries;
+}
+
 export function verifySummarySourceFingerprints(lorebookData, expected, sourceIds = null) {
     const expectedEntries = expected && typeof expected === 'object' ? expected : {};
     const idsToCheck = sourceIds
@@ -1734,13 +1742,13 @@ export function verifySummarySourceFingerprints(lorebookData, expected, sourceId
         return;
     }
 
-    const entries = Object.values(lorebookData?.entries || {});
+    const entries = indexSummarySourcesByUid(lorebookData);
     for (const uid of idsToCheck) {
         const fingerprint = expectedEntries[String(uid)];
         if (!fingerprint) {
             continue;
         }
-        const freshEntry = entries.find(entry => String(entry?.uid) === String(uid));
+        const freshEntry = entries.get(uid);
         if (!freshEntry || fingerprintLorebookEntry(freshEntry) !== fingerprint) {
             const error = new Error('Consolidation sources changed. Review the current lorebook before starting a new consolidation.');
             error.name = 'StmbJobNeedsReview';
@@ -1788,13 +1796,14 @@ export function createManagedSummaryEntryData(summaryCandidate, {
     sourceEntries = [],
     includeSourceUids = false,
 } = {}) {
+    targetTier = requireSummaryTarget(targetTier);
     const entry = {
         comment: formatSummaryTitle(targetTier, titleFormat, summaryCandidate.title, sequenceNumber),
         content: String(summaryCandidate.summary || '').trim(),
         key: normalizeKeywords(summaryCandidate.keywords),
         [STMB_MANAGED_FLAG]: true,
         stmbSummary: true,
-        stmbSummaryTier: Number(targetTier),
+        stmbSummaryTier: targetTier,
         type: getSummaryTypeKey(targetTier),
         disable: false,
     };

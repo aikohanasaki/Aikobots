@@ -5,7 +5,7 @@ import {
 import { playMessageSound } from './power-user.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { resolvePromptBlockOrder } from './stmb-prompt-order.js';
-import { parseSummaryJsonResponse } from './stmb-summary.js';
+import { normalizeSummaryMinChildren, parseSummaryJsonResponse } from './stmb-summary.js';
 import { escapeHtml, getSortableDelay, withGoBackButton } from './utils.js';
 
 const STMB_POPUP_RESULTS = Object.freeze({
@@ -794,7 +794,7 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
             const selectedCount = Array.from(popupDialog.querySelectorAll('.stmb-summary-source-item') || [])
                 .filter(input => input.checked)
                 .length;
-            const requiredMin = readInt(
+            const requiredMin = normalizeSummaryMinChildren(
                 popupDialog.querySelector('#stmb-summary-required-min')?.value,
                 config.requiredMin ?? data?.requiredMin ?? 5,
             );
@@ -848,7 +848,7 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         const activeConfig = getActiveTierConfig();
         const payload = {
             targetTier: getCurrentTier(),
-            requiredMin: readInt(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
+            requiredMin: normalizeSummaryMinChildren(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
             summaryEntrySettings: readSummaryEntrySettings(),
         };
         data.onPersist(payload);
@@ -870,7 +870,7 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         const selectedBefore = preserveSelection
             ? new Set(Array.from(dialog?.querySelectorAll('.stmb-summary-source-item') || []).filter(input => input.checked).map(input => String(input.value)))
             : null;
-        const requiredMin = readInt(requiredInput?.value, config.requiredMin ?? data?.requiredMin ?? 5);
+        const requiredMin = normalizeSummaryMinChildren(requiredInput?.value, config.requiredMin ?? data?.requiredMin ?? 5);
         if (requiredInput) {
             requiredInput.value = String(requiredMin);
         }
@@ -1035,7 +1035,7 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         targetTier: getCurrentTier(),
         presetKey: getCurrentPresetKey(),
         promptText: getSelectedPresetPromptText(getCurrentPresetKey()),
-        requiredMin: readInt(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
+        requiredMin: normalizeSummaryMinChildren(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
         maxItemsPerPass: readInt(dialog?.querySelector('#stmb-summary-max-items-per-pass')?.value, data?.maxItemsPerPass ?? 15),
         tokenTarget: readInt(dialog?.querySelector('#stmb-summary-token-target')?.value, data?.tokenTarget ?? 30000),
         maxPasses: readInt(dialog?.querySelector('#stmb-summary-max-passes')?.value, data?.maxPasses ?? 10),

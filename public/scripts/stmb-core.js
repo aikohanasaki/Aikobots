@@ -1,4 +1,4 @@
-import { SUMMARY_TARGETS } from './stmb-tiers.js';
+import { SUMMARY_TARGETS, normalizeAutoConsolidationTargetTiers } from './stmb-tiers.js';
 import { createAikobotsUuid } from './chat-identities.js';
 import { isDirectOpenAIRequest } from './chat-completion-parameters.js';
 import { cloneStloSettings } from './stlo-utils.js';
@@ -1050,7 +1050,7 @@ export function normalizeStmbSettings(rawSettings, legacySettings = null) {
         ? moduleSettings.topicalClipPromptTemplate
         : defaults.moduleSettings.topicalClipPromptTemplate;
     moduleSettings.autoConsolidationTargetTiers = Array.isArray(moduleSettings.autoConsolidationTargetTiers)
-        ? moduleSettings.autoConsolidationTargetTiers.map(value => Number(value)).filter(Number.isFinite)
+        ? normalizeAutoConsolidationTargetTiers(moduleSettings.autoConsolidationTargetTiers)
         : defaults.moduleSettings.autoConsolidationTargetTiers.slice();
     moduleSettings.lorebookOrderDefaults = cloneStloSettings(moduleSettings.lorebookOrderDefaults, { omitDefault: true });
     moduleSettings.selectedRegexOutgoing = Array.isArray(moduleSettings.selectedRegexOutgoing) ? moduleSettings.selectedRegexOutgoing.map(String) : [];

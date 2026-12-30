@@ -1346,6 +1346,8 @@ Branch/checkpoint rollback copies remap versioned Side Prompt `chatKey` using th
 
 ### Consolidation commit recovery
 
+Consolidation targets run from Arc (1) through Cosmogony (17). A new write requires a nonempty set of fingerprinted, managed sources from the immediately preceding tier for each summary. The server checks this under the lorebook lock after receipt reconciliation and before creating entries or disabling originals. A changed-source review cannot approve a different source tier. Legacy summaries identified by their type alone use the same tier names, ignoring case and surrounding spaces, for consolidation, regeneration and copy ownership. These checks require no schema migration.
+
 Queued consolidation keeps the selected entry IDs, then captures source fingerprints from the freshly loaded entries used for generation when the job runs. Queue-time fingerprints are not reused. Changes during generation still conflict at commit; retries of a pending save retain that exact batch and its original fingerprints.
 
 Consolidation batches carry a stable `batchId`. The server checks the caller's current lorebook management access, then reconciles the batch under the existing cross-worker lorebook mutation lock before checking source fingerprints. Internal receipts live at `DATA_ROOT/_stmb/consolidation-commits/<sha256(user,batchId)>.json`; they contain only state and SHA-256 digests of the request/target, pre-save book, and created entries. They are not lorebook fields, exports, or client response data. No source content, keys, bindings, or entry metadata is copied into these receipts.

@@ -1,11 +1,11 @@
-import { MAX_SUMMARY_TIER } from '../public/scripts/stmb-tiers.js';
+import { isSummaryTarget, requireSummaryTarget } from '../public/scripts/stmb-tiers.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { commitStmbConsolidation, cleanupStmbConsolidationReceipts, listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources } from '../src/stmb-consolidation-commit.js';
+import { commitStmbConsolidation, hasValidConsolidationSources, cleanupStmbConsolidationReceipts, listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources } from '../src/stmb-consolidation-commit.js';
 import { saveConsolidationBatch, getConsolidationConsumedIds, buildConsolidationRecoveryContext } from '../public/scripts/stmb-consolidation-commit.js';
 import { buildStmbRetryPayload } from '../public/scripts/stmb-job-retry-policy.js';
 import {
@@ -77,7 +77,7 @@ test('commit route checks access on replay and acknowledges before testing stale
             if (!authorized) throw Object.assign(new Error('Access denied'), { status: 403 });
             return { data: structuredClone(persisted), metadata: { name: 'Book', storage: 'user' } };
         },
-        ensureEntriesObject() {}, commitStmbConsolidation, migrateLorebookSummarySchema,
+        ensureEntriesObject() {}, commitStmbConsolidation, migrateLorebookSummarySchema, isSummaryTarget, hasValidConsolidationSources,
         listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources,
         assertLorebookCheckoutForManagement() {},
         createStmbRequestError: (status, type, message) => Object.assign(new Error(message), { status, type }),
@@ -95,6 +95,14 @@ test('commit route checks access on replay and acknowledges before testing stale
         await handlers.get(route)({ body: requestBody, user: { profile: { handle } } }, response);
         return response;
     };
+    for (const targetTier of [0, 18, 16.7, true, null, [1], '17.5']) {
+        assert.equal((await invoke('/commit-summaries', { ...body, targetTier })).statusCode, 400);
+    }
+    assert.equal((await invoke('/commit-summaries', { ...body, targetTier: 17 })).statusCode, 409);
+    assert.equal((await invoke('/commit-summaries', { ...body, summaryCandidates: [{ memberIds: [] }] })).statusCode, 409);
+    assert.equal((await invoke('/commit-summaries', { ...body, sourceIds: [], sourceFingerprints: {} })).statusCode, 400);
+    assert.equal(saves, 0);
+    assert.equal(persisted.entries[0].disable, false);
     assert.equal((await invoke()).statusCode, 200);
     assert.equal(persisted.entries[0].disable, true);
     assert.equal((await invoke()).body.replayed, true);
@@ -132,6 +140,12 @@ test('commit route checks access on replay and acknowledges before testing stale
     const review = (await recover('review', changedBatch.batchId)).body;
     assert.equal(review.sources[0].content, 'Edited ordinary memory');
     assert.equal(review.canSave, true);
+    persisted.entries[0].type = 'Pantheon';
+    const wrongTier = (await recover('review', changedBatch.batchId)).body;
+    assert.equal(wrongTier.canSave, false);
+    assert.equal((await invoke('/consolidation-recovery', { action: 'accept', id: changedBatch.batchId, reviewToken: wrongTier.reviewToken })).statusCode, 409);
+    assert.equal(readStmbConsolidationRecovery('test-user', changedBatch.batchId).state, 'sourceChanged');
+    delete persisted.entries[0].type;
     const accept = token => invoke('/consolidation-recovery', { action: 'accept', id: changedBatch.batchId, reviewToken: token });
     assert.equal((await accept(null)).statusCode, 400);
     authorized = false;
@@ -165,6 +179,27 @@ test('commit route checks access on replay and acknowledges before testing stale
     assert.equal((await recover('dismiss', deletedBatch.batchId)).statusCode, 200);
     assert.equal((await invoke('/commit-summaries', deletedBatch)).statusCode, 409);
     assert.equal(saves, 2);
+
+    for (let targetTier = 7; targetTier <= 17; targetTier++) {
+        const sources = Array.from({ length: 5 }, (_, index) => ({
+            uid: index, ...createManagedSummaryEntryData({ title: 'Source', summary: 'Test' }, { targetTier: targetTier - 1 }),
+        }));
+        persisted = { entries: Object.fromEntries(sources.map(entry => [entry.uid, entry])) };
+        const memberIds = sources.map(entry => String(entry.uid));
+        const request = {
+            ...body, batchId: 'tier-' + targetTier, targetTier, sourceIds: memberIds,
+            sourceFingerprints: Object.fromEntries(sources.map(entry => [entry.uid, fingerprintLorebookEntry(entry)])),
+            summaryCandidates: [{ title: 'Origins', summary: 'Test', memberIds }],
+        };
+        assert.equal((await invoke('/commit-summaries', request)).statusCode, 200);
+        const saved = persisted.entries[5];
+        assert.equal(saved.stmbSummaryTier, targetTier);
+        assert.equal(saved.comment, `[${getSummaryTierLabel(targetTier).toUpperCase()} 001] - Origins`);
+        assert.deepEqual(saved.stmbSourceEntryUids, [0, 1, 2, 3, 4]);
+        assert.ok(memberIds.every(id => persisted.entries[id].disable && persisted.entries[id].disabledBySummaryId === 5));
+        assert.equal((await invoke('/commit-summaries', request)).body.replayed, true);
+    }
+    assert.equal(saves, 13);
 });
 
 test('Pending Actions reviews retained summaries and current sources before sending approval', async () => {
@@ -360,7 +395,7 @@ test('retry preserves the exact pending batch and earlier preview progress', asy
 
 test('queued consolidation fingerprints the generation sources and still rejects later edits', async () => {
     const entry = { uid: 0, content: 'Before queueing' };
-    const payload = { lorebookName: 'Book', selectedEntryIds: ['0'], sourceFingerprints: { 0: fingerprintLorebookEntry(entry) } };
+    const payload = { lorebookName: 'Book', normalizedTargetTier: 1, selectedEntryIds: ['0'], sourceFingerprints: { 0: fingerprintLorebookEntry(entry) } };
     entry.content = 'Updated while queued';
     const data = { entries: { 0: entry } };
     let changeDuringGeneration = false;
@@ -370,7 +405,7 @@ test('queued consolidation fingerprints the generation sources and still rejects
     const helperStart = source.indexOf('function buildSummarySourceFingerprints(');
     const helperEnd = source.indexOf('\nfunction ', helperStart + 1);
     const run = vm.runInNewContext(source.slice(helperStart, helperEnd) + source.slice(start, end) + '; runSummaryConsolidationNow', {
-        MAX_SUMMARY_TIER,
+        requireSummaryTarget,
         fingerprintLorebookEntry, getSummarySourceUid: item => String(item.uid),
         buildConsolidationRecoveryContext, buildStmbSceneContext: () => ({}), createAikobotsUuid: () => 'run',
         getModuleSettings: () => ({}), worldInfoCache: { delete() {} }, loadWorldInfo: async () => structuredClone(data),
@@ -395,6 +430,7 @@ test('queued consolidation fingerprints the generation sources and still rejects
         },
         runPostConsolidationCommitFlow: async () => {}, completeConsolidationCheckpoints: async () => {},
     });
+    await assert.rejects(run({ ...payload, normalizedTargetTier: 18 }), RangeError);
     await run(payload);
     assert.equal(saves, 1);
     changeDuringGeneration = true;
@@ -403,12 +439,12 @@ test('queued consolidation fingerprints the generation sources and still rejects
 });
 
 test('an uncertain non-preview save resumes before loading sources or generating', async () => {
-    const checkpoint = { preview: false, pending: { batchId: 'pending', summaryCandidates: [{ memberIds: ['0'] }] }, completedEntries: [], completedCandidates: [], rejectedIds: [] };
+    const checkpoint = { preview: false, pending: { batchId: 'pending', targetTier: 17, summaryCandidates: [{ memberIds: ['0'] }] }, completedEntries: [], completedCandidates: [], rejectedIds: [] };
     const events = [];
     const start = source.indexOf('async function runSummaryConsolidationNow(');
     const end = source.indexOf('async function executeConsolidationJob(', start);
     const run = vm.runInNewContext(source.slice(start, end) + '; runSummaryConsolidationNow', {
-        MAX_SUMMARY_TIER,
+        requireSummaryTarget,
         buildConsolidationRecoveryContext, buildStmbSceneContext: () => ({}), createAikobotsUuid: () => 'run', completeConsolidationCheckpoints: async () => {},
         getModuleSettings: () => ({}),
         worldInfoCache: { delete: () => events.push('invalidate') },
@@ -426,7 +462,10 @@ test('an uncertain non-preview save resumes before loading sources or generating
         applyPostSummarySaveLorebookEffects: async () => events.push('refresh'),
         runPostConsolidationCommitFlow: async () => events.push('post-save'),
     });
-    const payload = { lorebookName: 'Book', consolidationCommit: checkpoint };
+    const payload = { lorebookName: 'Book', normalizedTargetTier: 17, consolidationCommit: checkpoint };
+    await assert.rejects(run({ ...payload, normalizedTargetTier: 16 }), /checkpoint tier/);
+    assert.equal(checkpoint.pending.batchId, 'pending');
+    events.length = 0;
     const result = await run(payload, null, null, { job: { payload }, patch() {}, setState() {} });
     assert.equal(result.entries.length, 1);
     assert.deepEqual(events, ['invalidate', 'resume', 'refresh', 'post-save']);

@@ -1,4 +1,4 @@
-import { SUMMARY_TARGETS, MAX_SUMMARY_TIER } from './stmb-tiers.js';
+import { SUMMARY_TARGETS, MAX_SUMMARY_TIER, normalizeAutoConsolidationTargetTiers, requireSummaryTarget } from './stmb-tiers.js';
 import { saveConsolidationBatch, getConsolidationConsumedIds, buildConsolidationRecoveryContext } from './stmb-consolidation-commit.js';
 import { captureStmbGroupPolicy, applyStmbGroupPolicy, filterStmbMemoryRole, getStmbMemoryRole, hasStmbSharedRoles } from './stmb-group-policy.js';
 import { evaluateStmbAutoSummary } from './stmb-auto-summary-policy.js';
@@ -1322,7 +1322,7 @@ function queueDeferredPostSaveEffects(sceneContext = null, effects = {}) {
 
     if (Array.isArray(effects.autoConsolidationChecks)) {
         for (const check of effects.autoConsolidationChecks) {
-            const targetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(check?.targetTier) || 1)));
+            const targetTier = requireSummaryTarget(check?.targetTier);
             const lorebookName = String(check?.lorebookName || '').trim();
             const dedupeKey = `${targetTier}:${lorebookName}`;
             if (!pending.autoConsolidationChecks.some(existing => `${existing.targetTier}:${existing.lorebookName}` === dedupeKey)) {
@@ -2198,8 +2198,8 @@ function renderSettingsMultiOptions(options, selectedValues = []) {
 
 function renderSummaryTierOptions(selectedValues = []) {
     const selected = new Set((selectedValues || []).map(value => String(Number(value))));
-    return SUMMARY_TARGETS.map(({ tier: tier }) => {
-        return `<option value="${tier}" ${selected.has(String(tier)) ? 'selected' : ''}>${escapeHtml(translate(getSummaryTierLabel(tier)))}</option>`;
+    return SUMMARY_TARGETS.map(({ tier, key, label }) => {
+        return `<option value="${tier}" ${selected.has(String(tier)) ? 'selected' : ''}>${escapeHtml(translate(label, 'STMemoryBooks_Tier_' + key))}</option>`;
     }).join('');
 }
 
@@ -2349,7 +2349,9 @@ async function showStmbPendingActions() {
                     const review = await resolveStmbConsolidationRecovery('review', record.id);
                     const details = review.record.summaries.map(item => `<h4>${escapeHtml(item.title)}</h4><pre class="whitespacenormal">${escapeHtml(item.summary)}</pre>`).join('');
                     const sources = review.sources.map(item => `<h4>${escapeHtml(item.title || item.uid)}</h4><pre class="whitespacenormal">${escapeHtml(item.missing ? translate('Source entry no longer exists.') : item.content)}</pre>`).join('');
-                    const warning = !review.canSave ? translate('A source entry was deleted. Review the generated summaries, then dismiss this save and start a new consolidation.')
+                    const warning = !review.canSave ? (review.sources.some(item => item.missing)
+                        ? translate('A source entry was deleted. Review the generated summaries, then dismiss this save and start a new consolidation.')
+                        : translate('Consolidation sources changed. Review the current lorebook before starting a new consolidation.'))
                         : review.disableOriginals ? translate('Saving accepts these summaries despite changed sources and disables their assigned source entries. Review the current sources below before saving.')
                             : translate('Saving accepts these summaries despite changed sources. Source entries will remain unchanged. Review the current sources below before saving.');
                     const choice = await new Popup(DOMPurify.sanitize(`<h3>${escapeHtml(translate('Review and save'))}</h3><p>${escapeHtml(warning)}</p>${details}<h3>${escapeHtml(translate('Current source entries'))}</h3>${sources}`), POPUP_TYPE.TEXT, '', {
@@ -9946,20 +9948,9 @@ async function saveMemoryObjectToLorebook(memoryObject, { lorebookName, range, c
     };
 }
 
-function normalizeAutoConsolidationTargetTiers(value) {
-    const source = Array.isArray(value) ? value : [value];
-    return Array.from(new Set(
-        source
-            .map(item => Number(item))
-            .filter(item => Number.isFinite(item))
-            .map(item => Math.trunc(item))
-            .filter(item => item >= 1 && item <= MAX_SUMMARY_TIER),
-    ));
-}
-
 function clearAutoConsolidationPromptState(targetTier, sceneContext = null) {
     const state = getStmbState(sceneContext);
-    const prefix = `${Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)))}:`;
+    const prefix = `${requireSummaryTarget(targetTier)}:`;
     if (typeof state.autoConsolidationLastPromptKey === 'string' && state.autoConsolidationLastPromptKey.startsWith(prefix)) {
         delete state.autoConsolidationLastPromptKey;
     }
@@ -9976,7 +9967,7 @@ function listSummaryConsolidationPresets() {
 }
 
 function persistSummaryConsolidationPopupSettings({ targetTier, requiredMin, summaryEntrySettings } = {}) {
-    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
+    const normalizedTargetTier = requireSummaryTarget(targetTier);
     const nextRequiredMin = normalizeSummaryMinChildren(
         requiredMin,
         getModuleSettings().summaryTierMinimums?.[normalizedTargetTier] ?? getDefaultSummaryMinChildren(normalizedTargetTier),
@@ -10009,11 +10000,12 @@ function persistSummaryConsolidationPopupSettings({ targetTier, requiredMin, sum
     };
 }
 
-async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack = false } = {}) {
+async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack = false, initialLorebookName = null } = {}) {
     await firstRunInitArcPromptPresets(stmbSettings);
     const configuredLorebookName = String(resolveLorebookName() || '').trim();
     const selectableLorebooks = getStmbOrdinaryUserLorebookNames();
-    let lorebookName = selectableLorebooks.includes(configuredLorebookName) ? configuredLorebookName : '';
+    const initialBook = initialLorebookName ?? configuredLorebookName;
+    let lorebookName = selectableLorebooks.includes(initialBook) ? initialBook : '';
     if (!lorebookName) {
         toastr.info(translate('No memory lorebook currently assigned, no memories found.'), 'STMB');
     }
@@ -10023,7 +10015,7 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
         lorebookData.entries = {};
     }
 
-    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(initialTargetTier) || 1)));
+    const normalizedTargetTier = requireSummaryTarget(initialTargetTier);
     const summaryEntrySettings = normalizeLorebookEntrySettings(getModuleSettings().summaryEntrySettings || {});
     const buildTierConfigs = data => {
         const groups = groupSummarySources(data?.entries);
@@ -10049,9 +10041,9 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
 
     const popupResult = await showSummaryConsolidationOptionsPopup({
         initialTargetTier: normalizedTargetTier,
-        tierOptions: SUMMARY_TARGETS.map(({ tier }) => ({
+        tierOptions: SUMMARY_TARGETS.map(({ tier, key, label }) => ({
             value: tier,
-            label: translate(getSummaryTierLabel(tier)),
+            label: translate(label, 'STMemoryBooks_Tier_' + key),
         })),
         tierConfigs: buildTierConfigs(lorebookData),
         lorebooks: selectableLorebooks,
@@ -10120,16 +10112,16 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
     });
 }
 
-async function maybePromptAutoConsolidation(targetTier, options = {}) {
+/** Offers the first ready selected tier at or above the newly available target. */
+async function maybePromptAutoConsolidation(minTargetTier, options = {}) {
     try {
         const sceneContext = options?.sceneContext || null;
-        const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
-        const configuredTargetTiers = normalizeAutoConsolidationTargetTiers(
-            getModuleSettings().autoConsolidationTargetTiers,
-        );
-        if (!getModuleSettings().autoConsolidationPromptEnabled || !configuredTargetTiers.includes(normalizedTargetTier)) {
-            return;
-        }
+        const settings = getModuleSettings();
+        if (!settings.autoConsolidationPromptEnabled) return;
+        const minimum = requireSummaryTarget(minTargetTier);
+        const targets = normalizeAutoConsolidationTargetTiers(settings.autoConsolidationTargetTiers)
+            .filter(tier => tier >= minimum);
+        if (!targets.length) return;
 
         const lorebookName = String(options?.lorebookName || resolveLorebookName() || '').trim();
         if (!lorebookName) {
@@ -10139,7 +10131,7 @@ async function maybePromptAutoConsolidation(targetTier, options = {}) {
         if (sceneContext && !isSceneContextCurrent(sceneContext)) {
             queueDeferredPostSaveEffects(sceneContext, {
                 autoConsolidationChecks: [{
-                    targetTier: normalizedTargetTier,
+                    targetTier: minimum,
                     lorebookName,
                 }],
             });
@@ -10151,37 +10143,35 @@ async function maybePromptAutoConsolidation(targetTier, options = {}) {
             lorebookData.entries = {};
         }
 
-        const requiredMin = normalizeSummaryMinChildren(
-            getModuleSettings().summaryTierMinimums?.[normalizedTargetTier],
-            getDefaultSummaryMinChildren(normalizedTargetTier),
-        );
-        const eligibleEntries = filterStmbMemoryRole(identifyEligibleSummarySourceEntries(lorebookData.entries, normalizedTargetTier), 'group', hasStmbSharedRoles(Object.values(lorebookData.entries)));
-        const eligibleCount = eligibleEntries.length;
-        if (eligibleCount < requiredMin) {
+        const groups = groupSummarySources(lorebookData.entries, { sort: false });
+        const shared = hasStmbSharedRoles(Object.values(lorebookData.entries));
+        for (const targetTier of targets) {
+            const requiredMin = normalizeSummaryMinChildren(
+                settings.summaryTierMinimums?.[targetTier],
+                getDefaultSummaryMinChildren(targetTier),
+            );
+            const sourceTier = getSourceTierForTarget(targetTier);
+            const eligibleCount = filterStmbMemoryRole(groups.get(sourceTier) || [], 'group', shared).length;
+            if (eligibleCount < requiredMin) continue;
+
+            const state = getStmbState(sceneContext);
+            const promptKey = `${targetTier}:${eligibleCount}`;
+            if (state.autoConsolidationLastPromptKey === promptKey) return;
+            state.autoConsolidationLastPromptKey = promptKey;
+
+            const shouldOpen = await showAutoConsolidationPromptPopup({
+                eligibleCount,
+                requiredMin,
+                sourcePlural: pluralizeSummaryLabel(getSummaryTierLabel(sourceTier).toLowerCase()),
+                targetLabel: getSummaryTierLabel(targetTier).toLowerCase(),
+            });
+            if (shouldOpen) {
+                await showSummaryConsolidationPopup({ initialTargetTier: targetTier, initialLorebookName: lorebookName });
+            }
             return;
         }
-
-        const state = getStmbState(sceneContext);
-        const promptKey = `${normalizedTargetTier}:${eligibleCount}`;
-        if (state.autoConsolidationLastPromptKey === promptKey) {
-            return;
-        }
-        state.autoConsolidationLastPromptKey = promptKey;
-
-        const sourceLabel = getSummaryTierLabel(getSourceTierForTarget(normalizedTargetTier)).toLowerCase();
-        const sourcePlural = pluralizeSummaryLabel(sourceLabel);
-        const targetLabel = getSummaryTierLabel(normalizedTargetTier).toLowerCase();
-        const shouldOpen = await showAutoConsolidationPromptPopup({
-            eligibleCount,
-            requiredMin,
-            sourcePlural,
-            targetLabel,
-        });
-        if (shouldOpen) {
-            await showSummaryConsolidationPopup({ initialTargetTier: normalizedTargetTier });
-        }
-    } catch (error) {
-        console.error('STMB auto-consolidation prompt check failed', error);
+    } catch {
+        console.error('STMB auto-consolidation prompt check failed');
     }
 }
 
@@ -10258,7 +10248,7 @@ async function runPostConsolidationCommitFlow({
         return;
     }
 
-    const targetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(normalizedTargetTier) || 1)));
+    const targetTier = requireSummaryTarget(normalizedTargetTier);
     clearAutoConsolidationPromptState(targetTier, sceneContext);
     if (targetTier < MAX_SUMMARY_TIER) {
         await maybePromptAutoConsolidation(targetTier + 1, {
@@ -10866,7 +10856,7 @@ async function buildGroupConsolidationWorkItems(primaryItem, targetTier, require
 
 export async function createSummaryForTier(targetTier, options = {}) {
     const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), buildStmbSceneContext());
-    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
+    const normalizedTargetTier = requireSummaryTarget(targetTier);
     if (hasActiveStmbTasks()) {
         throw new Error('STMB generation is already in progress');
     }
@@ -10976,12 +10966,11 @@ export async function createSummaryForTier(targetTier, options = {}) {
 
 function buildSummaryRepairHandler(contextBase = {}) {
     return async correctedRaw => {
+        const context = { ...contextBase, ...(lastFailedSummaryContext || {}) };
+        context.normalizedTargetTier = requireSummaryTarget(context.normalizedTargetTier);
         const repairTask = createStmbTask('STMB:summary-manual-repair');
+        const checkpoint = { completedEntries: [], completedCandidates: [] };
         try {
-            const context = {
-                ...contextBase,
-                ...(lastFailedSummaryContext || {}),
-            };
             const freshLorebookData = await loadWorldInfo(context.lorebookName) || { entries: {} };
             if (!freshLorebookData.entries || typeof freshLorebookData.entries !== 'object') {
                 freshLorebookData.entries = {};
@@ -11001,7 +10990,7 @@ function buildSummaryRepairHandler(contextBase = {}) {
             if (summaryCandidates.length === 0) {
                 throw new Error(`Model did not return a usable ${getSummaryTierLabel(context.normalizedTargetTier).toLowerCase()} summary`);
             }
-            const checkpoint = { completedEntries: [], completedCandidates: [], recovery: buildConsolidationRecoveryContext(context.sceneContext || buildStmbSceneContext(), createAikobotsUuid()) };
+            checkpoint.recovery = buildConsolidationRecoveryContext(context.sceneContext || buildStmbSceneContext(), createAikobotsUuid());
             await commitSummaryCandidates(summaryCandidates, {
                 checkpoint,
                 normalizedTargetTier: context.normalizedTargetTier,
@@ -11016,22 +11005,23 @@ function buildSummaryRepairHandler(contextBase = {}) {
                 sourceFingerprints: buildSummarySourceFingerprints(freshSourceEntries),
                 signal: repairTask.signal,
             });
-            await runPostConsolidationCommitFlow({
-                created: summaryCandidates.length,
-                normalizedTargetTier: context.normalizedTargetTier,
-                lorebookName: context.lorebookName,
-                sceneContext: context.sceneContext || null,
-            });
-            await completeConsolidationCheckpoints(checkpoint);
-            return true;
         } finally {
             repairTask.cleanup();
         }
+        // The follow-up can start another generation, which requires an idle task list.
+        await runPostConsolidationCommitFlow({
+            created: checkpoint.completedEntries.length,
+            normalizedTargetTier: context.normalizedTargetTier,
+            lorebookName: context.lorebookName,
+            sceneContext: context.sceneContext || null,
+        });
+        await completeConsolidationCheckpoints(checkpoint);
+        return true;
     };
 }
 
 async function runSummaryConsolidationNow(payload = {}, signal = null, onRateLimitWait = null, context = null) {
-    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(payload.normalizedTargetTier || payload.targetTier) || 1)));
+    const normalizedTargetTier = requireSummaryTarget(payload.normalizedTargetTier ?? payload.targetTier);
     const lorebookName = String(payload.lorebookName || '').trim() || await ensureLorebookName();
     worldInfoCache.delete(lorebookName);
     if (payload.consolidationNeedsReview) {
@@ -11042,6 +11032,9 @@ async function runSummaryConsolidationNow(payload = {}, signal = null, onRateLim
         preview: Boolean(getModuleSettings().showConsolidationPreviews && context),
         completedEntries: [], completedCandidates: [], rejectedIds: [], pending: null,
     };
+    if (checkpoint.pending && requireSummaryTarget(checkpoint.pending.targetTier) !== normalizedTargetTier) {
+        throw new RangeError('Consolidation checkpoint tier differs from the queued tier.');
+    }
     checkpoint.recovery ||= buildConsolidationRecoveryContext(payload.sceneContext || context?.job?.sceneContext || buildStmbSceneContext(), createAikobotsUuid());
     const persistCheckpoint = () => context?.patch({ payload: { ...context.job.payload, consolidationCommit: checkpoint } });
     persistCheckpoint();
@@ -11252,7 +11245,7 @@ async function executeConsolidationJob(job, context) {
         ...payload,
         sceneContext: payload.sceneContext || job?.sceneContext || null,
     };
-    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(runPayload.normalizedTargetTier || runPayload.targetTier) || 1)));
+    const normalizedTargetTier = requireSummaryTarget(runPayload.normalizedTargetTier ?? runPayload.targetTier);
     context.setState('assembling_prompt', {
         detail: `${getSummaryTierLabel(getSourceTierForTarget(normalizedTargetTier))} -> ${getSummaryTierLabel(normalizedTargetTier)}`,
     });
