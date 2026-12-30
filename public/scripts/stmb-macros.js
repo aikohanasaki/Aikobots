@@ -1,3 +1,4 @@
+import { STMB_SUMMARY_TIERS } from './stmb-tiers.js';
 import { chat_metadata, eventSource, event_types } from '../script.js';
 import { translate } from './i18n.js';
 import { MacrosParser } from './macros.js';
@@ -5,7 +6,7 @@ import { STMB_MANAGED_FLAG } from './stmb-core.js';
 import { getEntrySummaryTier } from './stmb-summary.js';
 import { METADATA_KEY, loadWorldInfo, world_names } from './world-info.js';
 
-const EMPTY_TIER_COUNTS = Object.freeze(Object.fromEntries(Array.from({ length: 7 }, (_, tier) => [tier, 0])));
+const EMPTY_TIER_COUNTS = Object.freeze(Object.fromEntries(STMB_SUMMARY_TIERS.map(({ tier }) => [tier, 0])));
 
 let getSettings = () => ({});
 let getManualLorebook = () => '';
@@ -106,7 +107,7 @@ export function initStmbMacros(options = {}) {
         return;
     }
 
-    for (let tier = 0; tier <= 6; tier++) {
+    for (const { tier } of STMB_SUMMARY_TIERS) {
         MacrosParser.registerMacro(`memtier${tier}`, () => String(tierCounts[tier] ?? 0), translate('Number of Memory Books entries at this tier.'));
     }
     MacrosParser.registerMacro('memclips', () => String(clipCount), translate('Number of Memory Books Clip entries.'));

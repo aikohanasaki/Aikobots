@@ -78,3 +78,10 @@ describe('refreshStmbMacroCache', () => {
         expect(macroCallbacks.get('memtier3')()).toBe('1');
     });
 });
+
+it('counts all tiers independently, including archived entries', async () => {
+    const entries = Array.from({ length: 18 }, (_, tier) => ({ stmbManaged: true, tier, disable: true }));
+    await refreshStmbMacroCache('Active', { entries });
+    for (let tier = 0; tier <= 17; tier++) expect(macroCallbacks.get(`memtier${tier}`)()).toBe('1');
+    expect(macroCallbacks.has('memtier18')).toBe(false);
+});

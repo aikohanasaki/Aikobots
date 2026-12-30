@@ -1,3 +1,4 @@
+import { MAX_SUMMARY_TIER } from '../public/scripts/stmb-tiers.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -369,6 +370,7 @@ test('queued consolidation fingerprints the generation sources and still rejects
     const helperStart = source.indexOf('function buildSummarySourceFingerprints(');
     const helperEnd = source.indexOf('\nfunction ', helperStart + 1);
     const run = vm.runInNewContext(source.slice(helperStart, helperEnd) + source.slice(start, end) + '; runSummaryConsolidationNow', {
+        MAX_SUMMARY_TIER,
         fingerprintLorebookEntry, getSummarySourceUid: item => String(item.uid),
         buildConsolidationRecoveryContext, buildStmbSceneContext: () => ({}), createAikobotsUuid: () => 'run',
         getModuleSettings: () => ({}), worldInfoCache: { delete() {} }, loadWorldInfo: async () => structuredClone(data),
@@ -406,6 +408,7 @@ test('an uncertain non-preview save resumes before loading sources or generating
     const start = source.indexOf('async function runSummaryConsolidationNow(');
     const end = source.indexOf('async function executeConsolidationJob(', start);
     const run = vm.runInNewContext(source.slice(start, end) + '; runSummaryConsolidationNow', {
+        MAX_SUMMARY_TIER,
         buildConsolidationRecoveryContext, buildStmbSceneContext: () => ({}), createAikobotsUuid: () => 'run', completeConsolidationCheckpoints: async () => {},
         getModuleSettings: () => ({}),
         worldInfoCache: { delete: () => events.push('invalidate') },
@@ -541,4 +544,18 @@ test('retention deletes only expired saved receipts and rejects their retries', 
         { ...input, batchCreatedAt: now + 10 * 60 * 1000 },
     ]) await assert.rejects(run(request), { type: 'StmbConsolidationCommitConflict' });
     assert.equal(saves, 1);
+});
+
+test('every consolidation tier has independent numbering and matching picker sources', async () => {
+    const { groupSummarySources, identifyEligibleSummarySourceEntries } = await import('../public/scripts/stmb-summary.js');
+    const entries = { 0: { uid: 0, stmemorybooks: true } };
+    for (let tier = 1; tier <= 17; tier++) {
+        entries[tier] = { uid: tier, ...createManagedSummaryEntryData({ title: 'Test', summary: 'Test' }, { targetTier: tier }) };
+        assert.equal(getNextSummaryNumber({ entries }, tier), 2);
+    }
+    const groups = groupSummarySources(entries);
+    for (let tier = 1; tier <= 17; tier++) {
+        assert.deepEqual(groups.get(tier - 1), identifyEligibleSummarySourceEntries(entries, tier));
+    }
+    assert.equal(entries[17].type, 'cosmogony');
 });

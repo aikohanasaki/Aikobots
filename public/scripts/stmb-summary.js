@@ -11,15 +11,8 @@ const DEFAULT_MIN_CHILDREN = 5;
 export const CONSOLIDATION_REGENERATION_PRESET_KEY = 'arc_regenerate';
 export const GROUP_CHAT_CONSOLIDATION_PRESET_KEY = 'arc_group_chat';
 
-export const STMB_SUMMARY_TIERS = Object.freeze([
-    { tier: 0, key: 'memory', label: 'Memory' },
-    { tier: 1, key: 'arc', label: 'Arc' },
-    { tier: 2, key: 'chapter', label: 'Chapter' },
-    { tier: 3, key: 'book', label: 'Book' },
-    { tier: 4, key: 'legend', label: 'Legend' },
-    { tier: 5, key: 'series', label: 'Series' },
-    { tier: 6, key: 'epic', label: 'Epic' },
-]);
+import { STMB_SUMMARY_TIERS } from './stmb-tiers.js';
+export { STMB_SUMMARY_TIERS };
 
 const SUMMARY_TIER_MAP = new Map(STMB_SUMMARY_TIERS.map(config => [config.tier, config]));
 
@@ -1177,6 +1170,8 @@ export function getSummaryTierLabel(tier) {
 export function pluralizeSummaryLabel(label) {
     const normalized = String(label || '').trim();
     if (!normalized) return '';
+    if (/^mythos$/i.test(normalized)) return normalized.slice(0, -1) + 'i';
+    if (/^(series|odyssey)$/i.test(normalized)) return /s$/i.test(normalized) ? normalized : normalized + 's';
     return /y$/i.test(normalized) ? `${normalized.slice(0, -1)}ies` : `${normalized}s`;
 }
 
@@ -1299,15 +1294,30 @@ export function identifyManagedSummaryEntries(entries, targetTier = null) {
         });
 }
 
+const compareSummarySources = (left, right) => {
+    const leftSequence = parseSequenceFromTitle(left.comment || left.title || '') ?? Number(left.uid) ?? 0;
+    const rightSequence = parseSequenceFromTitle(right.comment || right.title || '') ?? Number(right.uid) ?? 0;
+    return leftSequence - rightSequence;
+};
+
+/** Index eligible sources once for the consolidation picker. */
+export function groupSummarySources(entries) {
+    const groups = new Map();
+    for (const entry of Object.values(entries || {})) {
+        const tier = getEntrySummaryTier(entry);
+        if (!isEligibleSummarySourceEntry(entry, tier)) continue;
+        if (!groups.has(tier)) groups.set(tier, []);
+        groups.get(tier).push(entry);
+    }
+    for (const group of groups.values()) group.sort(compareSummarySources);
+    return groups;
+}
+
 export function identifyEligibleSummarySourceEntries(entries, targetTier) {
     const sourceTier = getSourceTierForTarget(targetTier);
     return Object.values(entries || {})
         .filter(entry => isEligibleSummarySourceEntry(entry, sourceTier))
-        .sort((left, right) => {
-            const leftSequence = parseSequenceFromTitle(left.comment || left.title || '') ?? Number(left.uid) ?? 0;
-            const rightSequence = parseSequenceFromTitle(right.comment || right.title || '') ?? Number(right.uid) ?? 0;
-            return leftSequence - rightSequence;
-        });
+        .sort(compareSummarySources);
 }
 
 export function resolveSelectedSummarySourceEntries(entries, targetTier, selectedEntryIds = null) {
@@ -1382,7 +1392,7 @@ export function buildSummaryAnalysisPrompt({
     );
     const targetLabel = getSummaryTierLabel(targetTier).toUpperCase();
     const childTierLabel = getSummaryTierLabel(getSourceTierForTarget(targetTier));
-    const childPlural = /y$/i.test(childTierLabel) ? `${childTierLabel.slice(0, -1)}ies` : `${childTierLabel}s`;
+    const childPlural = pluralizeSummaryLabel(childTierLabel);
     const childPluralLabel = childPlural.toUpperCase();
     const order = resolvePromptBlockOrder('consolidation', blockOrder);
     const accepted = [];

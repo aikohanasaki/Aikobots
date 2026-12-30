@@ -1,3 +1,4 @@
+import { SUMMARY_TARGETS } from '../public/scripts/stmb-tiers.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { getChatHeader, getLogicalMessageRowByUuid, getMetadata, setMetadata } from './sqlite-manager.js';
 import { advanceStmbRevision, stmbOperationConflict, writeStmbOperation } from './stmb-operations.js';
@@ -201,7 +202,7 @@ export function planStmbChatCopyBook(book, { sourceChatId, targetChatId, boundar
         for (const [key, entry] of Object.entries(book.entries || {})) {
             if (next.entries?.[key] || entry.stmemorybooks !== true || entry.stmbSummary === true
                 || entry.stmbArc === true || Number(entry.stmbSummaryTier) > 0
-                || ['arc', 'chapter', 'book', 'legend', 'series', 'epic'].includes(String(entry.type || '').toLowerCase())
+                || SUMMARY_TARGETS.some(({ key }) => key === String(entry.type || '').toLowerCase())
                 || memoryOwners.get(String(entry.uid)) !== true) continue;
             const start = resolveMessage(entry.STMB_startUuid).logicalIndex;
             const end = resolveMessage(entry.STMB_endUuid).logicalIndex;

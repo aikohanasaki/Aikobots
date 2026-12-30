@@ -1,3 +1,4 @@
+import { SUMMARY_TARGETS, MAX_SUMMARY_TIER } from './stmb-tiers.js';
 import { saveConsolidationBatch, getConsolidationConsumedIds, buildConsolidationRecoveryContext } from './stmb-consolidation-commit.js';
 import { captureStmbGroupPolicy, applyStmbGroupPolicy, filterStmbMemoryRole, getStmbMemoryRole, hasStmbSharedRoles } from './stmb-group-policy.js';
 import { evaluateStmbAutoSummary } from './stmb-auto-summary-policy.js';
@@ -111,6 +112,7 @@ import {
     getDefaultSummaryMinChildren,
     getDefaultSummaryTitleFormat,
     getSummaryTierLabel,
+    groupSummarySources,
     getSourceTierForTarget,
     formatSummaryTitle,
     identifyEligibleSummarySourceEntries,
@@ -1320,7 +1322,7 @@ function queueDeferredPostSaveEffects(sceneContext = null, effects = {}) {
 
     if (Array.isArray(effects.autoConsolidationChecks)) {
         for (const check of effects.autoConsolidationChecks) {
-            const targetTier = Math.min(6, Math.max(1, Math.trunc(Number(check?.targetTier) || 1)));
+            const targetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(check?.targetTier) || 1)));
             const lorebookName = String(check?.lorebookName || '').trim();
             const dedupeKey = `${targetTier}:${lorebookName}`;
             if (!pending.autoConsolidationChecks.some(existing => `${existing.targetTier}:${existing.lorebookName}` === dedupeKey)) {
@@ -2196,9 +2198,8 @@ function renderSettingsMultiOptions(options, selectedValues = []) {
 
 function renderSummaryTierOptions(selectedValues = []) {
     const selected = new Set((selectedValues || []).map(value => String(Number(value))));
-    return Array.from({ length: 6 }, (_, index) => {
-        const tier = index + 1;
-        return `<option value="${tier}" ${selected.has(String(tier)) ? 'selected' : ''}>${escapeHtml(getSummaryTierLabel(tier))}</option>`;
+    return SUMMARY_TARGETS.map(({ tier: tier }) => {
+        return `<option value="${tier}" ${selected.has(String(tier)) ? 'selected' : ''}>${escapeHtml(translate(getSummaryTierLabel(tier)))}</option>`;
     }).join('');
 }
 
@@ -9952,13 +9953,13 @@ function normalizeAutoConsolidationTargetTiers(value) {
             .map(item => Number(item))
             .filter(item => Number.isFinite(item))
             .map(item => Math.trunc(item))
-            .filter(item => item >= 1 && item <= 6),
+            .filter(item => item >= 1 && item <= MAX_SUMMARY_TIER),
     ));
 }
 
 function clearAutoConsolidationPromptState(targetTier, sceneContext = null) {
     const state = getStmbState(sceneContext);
-    const prefix = `${Math.min(6, Math.max(1, Math.trunc(Number(targetTier) || 1)))}:`;
+    const prefix = `${Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)))}:`;
     if (typeof state.autoConsolidationLastPromptKey === 'string' && state.autoConsolidationLastPromptKey.startsWith(prefix)) {
         delete state.autoConsolidationLastPromptKey;
     }
@@ -9975,7 +9976,7 @@ function listSummaryConsolidationPresets() {
 }
 
 function persistSummaryConsolidationPopupSettings({ targetTier, requiredMin, summaryEntrySettings } = {}) {
-    const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(targetTier) || 1)));
+    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
     const nextRequiredMin = normalizeSummaryMinChildren(
         requiredMin,
         getModuleSettings().summaryTierMinimums?.[normalizedTargetTier] ?? getDefaultSummaryMinChildren(normalizedTargetTier),
@@ -10022,32 +10023,35 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
         lorebookData.entries = {};
     }
 
-    const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(initialTargetTier) || 1)));
+    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(initialTargetTier) || 1)));
     const summaryEntrySettings = normalizeLorebookEntrySettings(getModuleSettings().summaryEntrySettings || {});
-    const buildTierConfigs = data => Array.from({ length: 6 }, (_, index) => {
-        const targetTier = index + 1;
-        const sourceTier = getSourceTierForTarget(targetTier);
-        return {
-            value: targetTier,
-            label: getSummaryTierLabel(targetTier),
-            sourceLabel: getSummaryTierLabel(sourceTier),
-            sourcePlural: pluralizeSummaryLabel(getSummaryTierLabel(sourceTier)),
-            requiredMin: normalizeSummaryMinChildren(
-                getModuleSettings().summaryTierMinimums?.[targetTier],
-                getDefaultSummaryMinChildren(targetTier),
-            ),
-            candidates: filterStmbMemoryRole(identifyEligibleSummarySourceEntries(data?.entries || {}, targetTier), 'group', hasStmbSharedRoles(Object.values(data?.entries || {}))).map(entry => ({
-                uid: entry.uid,
-                title: entry.comment || entry.title || `#${entry.uid}`,
-            })),
-        };
-    });
+    const buildTierConfigs = data => {
+        const groups = groupSummarySources(data?.entries);
+        const shared = hasStmbSharedRoles(Object.values(data?.entries || {}));
+        return SUMMARY_TARGETS.map(({ tier: targetTier }) => {
+            const sourceTier = getSourceTierForTarget(targetTier);
+            return {
+                value: targetTier,
+                label: getSummaryTierLabel(targetTier),
+                sourceLabel: getSummaryTierLabel(sourceTier),
+                sourcePlural: pluralizeSummaryLabel(getSummaryTierLabel(sourceTier)),
+                requiredMin: normalizeSummaryMinChildren(
+                    getModuleSettings().summaryTierMinimums?.[targetTier],
+                    getDefaultSummaryMinChildren(targetTier),
+                ),
+                candidates: filterStmbMemoryRole(groups.get(sourceTier) || [], 'group', shared).map(entry => ({
+                    uid: entry.uid,
+                    title: entry.comment || entry.title || `#${entry.uid}`,
+                })),
+            };
+        });
+    };
 
     const popupResult = await showSummaryConsolidationOptionsPopup({
         initialTargetTier: normalizedTargetTier,
-        tierOptions: Array.from({ length: 6 }, (_, index) => ({
-            value: index + 1,
-            label: getSummaryTierLabel(index + 1),
+        tierOptions: SUMMARY_TARGETS.map(({ tier }) => ({
+            value: tier,
+            label: translate(getSummaryTierLabel(tier)),
         })),
         tierConfigs: buildTierConfigs(lorebookData),
         lorebooks: selectableLorebooks,
@@ -10119,7 +10123,7 @@ async function showSummaryConsolidationPopup({ initialTargetTier = 1, showGoBack
 async function maybePromptAutoConsolidation(targetTier, options = {}) {
     try {
         const sceneContext = options?.sceneContext || null;
-        const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(targetTier) || 1)));
+        const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
         const configuredTargetTiers = normalizeAutoConsolidationTargetTiers(
             getModuleSettings().autoConsolidationTargetTiers,
         );
@@ -10165,7 +10169,7 @@ async function maybePromptAutoConsolidation(targetTier, options = {}) {
         state.autoConsolidationLastPromptKey = promptKey;
 
         const sourceLabel = getSummaryTierLabel(getSourceTierForTarget(normalizedTargetTier)).toLowerCase();
-        const sourcePlural = sourceLabel.endsWith('y') ? `${sourceLabel.slice(0, -1)}ies` : `${sourceLabel}s`;
+        const sourcePlural = pluralizeSummaryLabel(sourceLabel);
         const targetLabel = getSummaryTierLabel(normalizedTargetTier).toLowerCase();
         const shouldOpen = await showAutoConsolidationPromptPopup({
             eligibleCount,
@@ -10254,9 +10258,9 @@ async function runPostConsolidationCommitFlow({
         return;
     }
 
-    const targetTier = Math.min(6, Math.max(1, Math.trunc(Number(normalizedTargetTier) || 1)));
+    const targetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(normalizedTargetTier) || 1)));
     clearAutoConsolidationPromptState(targetTier, sceneContext);
-    if (targetTier < 6) {
+    if (targetTier < MAX_SUMMARY_TIER) {
         await maybePromptAutoConsolidation(targetTier + 1, {
             sceneContext,
             lorebookName,
@@ -10862,7 +10866,7 @@ async function buildGroupConsolidationWorkItems(primaryItem, targetTier, require
 
 export async function createSummaryForTier(targetTier, options = {}) {
     const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), buildStmbSceneContext());
-    const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(targetTier) || 1)));
+    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(targetTier) || 1)));
     if (hasActiveStmbTasks()) {
         throw new Error('STMB generation is already in progress');
     }
@@ -11027,7 +11031,7 @@ function buildSummaryRepairHandler(contextBase = {}) {
 }
 
 async function runSummaryConsolidationNow(payload = {}, signal = null, onRateLimitWait = null, context = null) {
-    const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(payload.normalizedTargetTier || payload.targetTier) || 1)));
+    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(payload.normalizedTargetTier || payload.targetTier) || 1)));
     const lorebookName = String(payload.lorebookName || '').trim() || await ensureLorebookName();
     worldInfoCache.delete(lorebookName);
     if (payload.consolidationNeedsReview) {
@@ -11248,7 +11252,7 @@ async function executeConsolidationJob(job, context) {
         ...payload,
         sceneContext: payload.sceneContext || job?.sceneContext || null,
     };
-    const normalizedTargetTier = Math.min(6, Math.max(1, Math.trunc(Number(runPayload.normalizedTargetTier || runPayload.targetTier) || 1)));
+    const normalizedTargetTier = Math.min(MAX_SUMMARY_TIER, Math.max(1, Math.trunc(Number(runPayload.normalizedTargetTier || runPayload.targetTier) || 1)));
     context.setState('assembling_prompt', {
         detail: `${getSummaryTierLabel(getSourceTierForTarget(normalizedTargetTier))} -> ${getSummaryTierLabel(normalizedTargetTier)}`,
     });

@@ -1,3 +1,4 @@
+import { SUMMARY_TARGETS } from './stmb-tiers.js';
 import { createAikobotsUuid } from './chat-identities.js';
 import { isDirectOpenAIRequest } from './chat-completion-parameters.js';
 import { cloneStloSettings } from './stlo-utils.js';
@@ -676,7 +677,7 @@ export function createDefaultStmbSettings() {
             summaryOrderValue: 100,
             summaryReverseStart: 9999,
             summaryEntrySettings: { ...DEFAULT_LOREBOOK_ENTRY_SETTINGS },
-            summaryTierMinimums: { 1: 5, 2: 5, 3: 5, 4: 5, 5: 5, 6: 5 },
+            summaryTierMinimums: Object.fromEntries(SUMMARY_TARGETS.map(({ tier }) => [tier, 5])),
         },
         titleFormat: STMB_DEFAULT_TITLE_FORMAT,
         promptPresets: {},
@@ -711,7 +712,7 @@ function normalizeLorebookPosition(value, fallback = 0) {
 function normalizeSummaryTierMinimums(rawValue, fallbackValue) {
     const result = {};
     const source = rawValue && typeof rawValue === 'object' ? rawValue : fallbackValue;
-    for (let tier = 1; tier <= 6; tier++) {
+    for (const { tier } of SUMMARY_TARGETS) {
         const candidate = source?.[tier] ?? source?.[String(tier)] ?? fallbackValue?.[tier];
         const parsed = Number(candidate);
         result[tier] = Number.isFinite(parsed) ? Math.max(1, Math.trunc(parsed)) : 5;

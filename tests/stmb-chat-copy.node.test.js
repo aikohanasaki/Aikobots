@@ -1,3 +1,4 @@
+import { SUMMARY_TARGETS } from '../public/scripts/stmb-tiers.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
@@ -277,7 +278,7 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
     const rollbackSource = fs.readFileSync(new URL('../src/stmb-rollback.js', import.meta.url), 'utf8');
     const planStmbChatCopyBook = vm.runInNewContext(rollbackSource.slice(rollbackSource.indexOf('const SNAPSHOT ='), rollbackSource.indexOf('/** Executes a prevalidated rollback'))
         .replaceAll('export function ', 'function ') + '; planStmbChatCopyBook', {
-        createHash, structuredClone, getStmbMemoryRole, hasStmbSharedRoles, SIDE_PROMPT_HISTORY_KEY: 'STMB_sidePromptHistory',
+        SUMMARY_TARGETS, createHash, structuredClone, getStmbMemoryRole, hasStmbSharedRoles, SIDE_PROMPT_HISTORY_KEY: 'STMB_sidePromptHistory',
         stmbOperationConflict: () => new Error('Ambiguous ordinary book'),
     });
     const endpoint = fs.readFileSync(new URL('../src/endpoints/chats.js', import.meta.url), 'utf8');
