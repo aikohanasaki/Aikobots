@@ -373,7 +373,10 @@ export function listActiveGenerationJobs(userHandle) {
             json_extract(recovery_json, '$.chatIdentity.groupId') AS groupId,
             coalesce(json_extract(recovery_json, '$.chatIdentity.characterAvatar'), json_extract(display_chat_json, '$.characterAvatar')) AS characterAvatar
         FROM generation_jobs
-        WHERE user_key = ? AND (state IN ('queued', 'running', 'cancel_requested', 'deferred') OR (google_job IS NOT NULL AND resolved_at IS NULL AND state = 'failed'))
+        WHERE user_key = ? AND (
+            state IN ('queued', 'running', 'cancel_requested', 'deferred')
+            OR (state = 'failed' AND google_job IS NOT NULL AND recovery_json IS NOT NULL AND resolved_at IS NULL)
+        )
         ORDER BY created_at, id
     `).all(getUserKey(userHandle)).map(({ google_job, google_mode, cancel_requested_at, ...job }) => ({
         ...job, ...googleJobStatus({ google_job, google_mode, cancel_requested_at, state: job.state }),
@@ -683,7 +686,7 @@ function cancelGenerationInTransaction(db, id, userHandle, intent) {
     if (row.google_job) {
         const firstStop = !row.cancel_requested_at;
         const job = parseJson(row.google_job);
-        const startCancellation = firstStop && row.state === 'deferred' && Boolean(job.interactionId);
+        const startCancellation = canStartDeferredCancellation(row, job);
         if (startCancellation) {
             job.checkUntil = 0;
             job.epoch++;
@@ -755,6 +758,11 @@ export function closeGenerationJobStore() {
     databasePath = null;
 }
 
+/** A recorded Stop can precede credential recovery. Only dispatch consumes the cancellation attempt. */
+function canStartDeferredCancellation(row, job) {
+    return row.state === 'deferred' && Boolean(job.interactionId) && !job.cancelDispatched;
+}
+
 /** Only these provider fields may be returned to a client. */
 function googleJobStatus(row, googleJob = parseJson(row.google_job)) {
     const job = googleJob || (row.google_mode && { mode: row.google_mode });
@@ -769,6 +777,7 @@ function googleJobStatus(row, googleJob = parseJson(row.google_job)) {
     if (row.state === 'cancel_requested') status = 'stopping';
     const canRelease = holdsSlot && (paused || (releaseAt !== null && now >= releaseAt));
     return { google: { managed: true, mode: job.mode, status, holdsSlot, releaseAt, canRelease,
+        canRetryCancellation: Boolean(row.cancel_requested_at) && canStartDeferredCancellation(row, job),
         canCheck: paused && Boolean(job.interactionId) && !(job.checkUntil > now) } };
 }
 

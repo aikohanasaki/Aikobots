@@ -12739,7 +12739,8 @@ function pauseGenerationRecovery(generationId, { unreadable = false, emptyGoogle
             if (retry.text() !== message) retry.text(message);
             completed = ['completed', 'failed'].includes(job.state);
             abandon.textContent = completed ? t`Discard response` : t`Cancel`;
-            abandon.hidden = job.state === 'cancel_requested' || Boolean(job.google?.releaseAt) || job.google?.status === 'submission_unconfirmed';
+            abandon.hidden = job.state === 'cancel_requested' || job.google?.status === 'submission_unconfirmed'
+                || (Boolean(job.google?.releaseAt) && !job.google.canRetryCancellation);
             actionable = job.state !== 'cancel_requested' && (!deferred || job.google?.canCheck)
                 && (job.state !== 'failed' || job.recovery?.hasPartialReply);
             if (actionable) retry.attr({ tabindex: 0, role: 'button' });

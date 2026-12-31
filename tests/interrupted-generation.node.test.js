@@ -818,7 +818,9 @@ test('recovery toasts report server status without mutating jobs and preserve ac
                     if (state === 'invalid-json') throw new SyntaxError('synthetic JSON');
                     return { id: state === 'wrong-id' ? 'other-job' : 'job',
                         recovery: { chatIdentity: { chatId: 'synthetic-chat' }, hasPartialReply: state === 'partial' },
-                        google: { managed: true, status: 'requires_action', canCheck: state === 'deferred' },
+                        google: serverState === 'deferred'
+                            ? { managed: true, status: 'unverified', releaseAt: 1000, canCheck: state === 'deferred', canRetryCancellation: state === 'deferred' }
+                            : { managed: true, status: 'requires_action', canCheck: false },
                         state: ['cleared', 'replaced'].includes(state) ? 'completed' : serverState };
                 } };
             },
@@ -851,6 +853,7 @@ test('recovery toasts report server status without mutating jobs and preserve ac
         assert.equal(attrs.role, retryable ? 'button' : 'status');
         assert.equal(attrs.tabindex, retryable ? 0 : undefined);
         if (state === 'checking') {
+            assert.equal(abandon.hidden, true);
             notice.trigger('click');
             serverState = 'completed';
             await refresh();
@@ -909,6 +912,8 @@ test('recovery toasts report server status without mutating jobs and preserve ac
             continue;
         }
         if (state === 'deferred') {
+            assert.equal(abandon.hidden, false);
+            assert.equal(abandon.textContent, 'Cancel');
             context.AbortSignal = AbortSignal;
             for (const statusCode of [500, 429, 503, 200]) {
                 calls.length = 0;

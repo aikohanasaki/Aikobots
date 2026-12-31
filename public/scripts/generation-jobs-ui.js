@@ -32,17 +32,22 @@ export async function openGenerationJobs() {
         return t`${hours} h ${minutes} min ${seconds % 60} s`;
     };
 
+    const controller = new AbortController();
+    const { signal } = controller;
     let refreshTimer;
     const load = async () => {
+        if (signal.aborted) return;
         clearTimeout(refreshTimer);
         root.querySelectorAll('button').forEach(button => { button.disabled = true; });
         notice.textContent = t`Loading generation jobs…`;
         try {
             const response = await fetchGenerationResponse('/api/backends/chat-completions/generations/active', {
-                headers: getRequestHeaders(),
+                headers: getRequestHeaders(), signal,
             });
+            if (signal.aborted) return;
             if (!response.ok) throw new Error('Generation jobs unavailable.');
             const { jobs, account, limits, serverTime, staleAfterMs } = await readGenerationJson(response);
+            if (signal.aborted) return;
             const nextRelease = Math.min(...jobs.filter(job => job.google?.releaseAt && !job.google.canRelease)
                 .map(job => job.google.releaseAt));
             if (Number.isFinite(nextRelease)) refreshTimer = setTimeout(load, Math.max(1, nextRelease - serverTime));
@@ -133,7 +138,8 @@ export async function openGenerationJobs() {
                 }
                 if (job.state === 'cancel_requested' && !job.google?.managed) {
                     addText(row, t`Cancellation requested. Stalled-worker cleanup may take about a minute. Refresh to check.`);
-                } else if (job.state !== 'cancel_requested' && !job.google?.releaseAt && job.google?.status !== 'submission_unconfirmed') {
+                } else if (job.state !== 'cancel_requested' && job.google?.status !== 'submission_unconfirmed'
+                    && (!job.google?.releaseAt || job.google.canRetryCancellation)) {
                     const cancel = document.createElement('button');
                     cancel.type = 'button';
                     cancel.className = 'menu_button red_button';
@@ -156,16 +162,19 @@ export async function openGenerationJobs() {
             }
             notice.textContent = '';
         } catch {
-            notice.textContent = t`Could not refresh generation jobs. Any displayed information is outdated. Try Refresh again.`;
+            if (!signal.aborted) notice.textContent = t`Could not refresh generation jobs. Any displayed information is outdated. Try Refresh again.`;
         } finally {
-            root.querySelectorAll('button').forEach(button => { button.disabled = false; });
+            if (!signal.aborted) root.querySelectorAll('button').forEach(button => { button.disabled = false; });
         }
     };
     refresh.addEventListener('click', load);
     const popup = callGenericPopup(root, POPUP_TYPE.TEXT, '', {
         okButton: t`Close`, allowVerticalScrolling: true, allowHorizontalScrolling: false,
+        onClose: () => {
+            controller.abort();
+            clearTimeout(refreshTimer);
+        },
     });
     await load();
     await popup;
-    clearTimeout(refreshTimer);
 }

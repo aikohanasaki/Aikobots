@@ -21,9 +21,18 @@ function setup(jobs = []) {
         limits: { concurrent: 1, outstanding: 3, standardConcurrent: 1, patronConcurrent: 4 },
     };
     const context = vm.createContext({
-        document: { createElement }, AbortSignal, clearTimeout, setTimeout,
-        fetchGenerationResponse: async () => context.fetch(),
-        readGenerationJson: response => response.json(),
+        document: { createElement }, AbortController,
+        setTimeout: callback => { state.timer = callback; return callback; },
+        clearTimeout: timer => { if (timer === state.timer) state.timer = undefined; },
+        fetchGenerationResponse: async (url, { signal }) => {
+            state.signal = signal;
+            return context.fetch();
+        },
+        readGenerationJson: response => {
+            const data = response.json();
+            state.onRead?.();
+            return data;
+        },
         googleRecoveryMessage: () => '',
         characters: [{ avatar: 'a.png', name: 'Alice' }],
         groups: [{ id: 7, name: 'Crew', chats: ['Trip'] }],
@@ -31,7 +40,10 @@ function setup(jobs = []) {
         t: (parts, ...values) => parts.reduce((text, part, i) => text + part + (values[i] ?? ''), ''),
         POPUP_RESULT: { AFFIRMATIVE: 1 }, POPUP_TYPE: { TEXT: 1 },
         Popup: { show: { confirm: async () => state.confirmed } },
-        callGenericPopup: root => { state.root = root; },
+        callGenericPopup: (root, type, value, options) => {
+            state.root = root;
+            state.close = () => options.onClose?.();
+        },
         fetch: async () => {
             state.calls.push('load');
             return { ok: !state.fail, json: async () => ({ jobs: state.jobs, account: state.account, limits: state.limits, serverTime: 100_000, staleAfterMs: 45_000 }) };
@@ -112,6 +124,42 @@ test('cancellation requires confirmation, targets one job, and refreshes authori
     await state.buttons('Refresh')[0].listeners.click();
     assert.match(state.text(), /outdated/);
     assert.equal(state.buttons('Refresh')[0].disabled, false);
+});
+
+const pendingRelease = { id: 'waiting', state: 'cancel_requested', createdAt: 0, updatedAt: 0,
+    google: { mode: 'background', managed: true, releaseAt: 110_000, canRelease: false } };
+
+test('only an undispatched Stop offers Cancel again after deferral', async () => {
+    const google = { ...pendingRelease.google, status: 'unverified', canRelease: true, canRetryCancellation: true };
+    const state = setup([{ ...pendingRelease, state: 'deferred', google }]);
+    await state.open();
+    assert.equal(state.buttons('Cancel').length, 1);
+    google.canRetryCancellation = false;
+    await state.buttons('Cancel')[0].listeners.click();
+    assert.deepEqual(state.calls, ['load', 'waiting', 'load']);
+    assert.equal(state.buttons('Cancel').length, 0);
+    assert.equal(state.buttons('Release slot').length, 1);
+});
+
+test('closing clears the scheduled refresh and aborts the popup request signal', async () => {
+    const state = setup([pendingRelease]);
+    await state.open();
+    assert.equal(typeof state.timer, 'function');
+    state.close();
+    assert.equal(state.signal.aborted, true);
+    assert.equal(state.timer, undefined);
+});
+
+test('closing during a refresh prevents late rendering and further polling', async () => {
+    const state = setup();
+    await state.open();
+    state.jobs = [pendingRelease];
+    state.onRead = state.close;
+    await state.buttons('Refresh')[0].listeners.click();
+    assert.equal(state.timer, undefined);
+    assert.match(state.text(), /no active generation jobs/);
+    await state.buttons('Refresh')[0].listeners.click();
+    assert.deepEqual(state.calls, ['load', 'load']);
 });
 
 test('unconfirmed submissions require explicit release and offer no remote lookup', async () => {
