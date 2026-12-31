@@ -696,20 +696,29 @@ test('translation joins an editor save and only persists changed post-save resul
 function messageMediaContext(message, overrides) {
     const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
     const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const utils = fs.readFileSync(new URL('../public/scripts/utils.js', import.meta.url), 'utf8');
     const context = vm.createContext({
         chat: [message], structuredClone, canUpdateStoredMessage: () => true,
         captureMessageTarget: () => () => context.chat[0] === message,
+        ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
+        translate: text => text, callGenericPopup: () => true, t: String.raw,
+        POPUP_TYPE: { CONFIRM: 1 }, POPUP_RESULT: { AFFIRMATIVE: true, CUSTOM1: 2 },
+        Popup: { show: { confirm: () => true } }, MEDIA_TYPE: { IMAGE: 'image' },
         CHAT_SAVE_RESULT: { SAVED: 'saved' }, SCROLL_BEHAVIOR: {}, event_types: {}, eventSource: { emit() {} },
         MEDIA_DISPLAY: { GALLERY: 'gallery' }, SWIPE_DIRECTION: { LEFT: 'left', RIGHT: 'right' },
         getMediaDisplay: () => 'gallery', getMediaIndex: target => target.extra.media_index ?? 0,
         ...overrides,
     });
     vm.runInContext([
-        script.slice(script.indexOf('export function syncSelectedSwipeFields('), script.indexOf('export function captureMessageTarget(')).replace('export ', ''),
+        utils.slice(utils.indexOf('export function arraysEqual('), utils.indexOf('/**', utils.indexOf('export function arraysEqual('))),
+        utils.slice(utils.indexOf('export const clamp ='), utils.indexOf('/**', utils.indexOf('export const clamp ='))),
+        script.slice(script.indexOf('export function syncSelectedSwipeFields('), script.indexOf('export function captureMessageTarget(')),
+        source.slice(source.indexOf('function isImageAttachment('), source.indexOf('function isRemoteUrl(')),
+        source.slice(source.indexOf('function applyAttachmentChange('), source.indexOf('async function viewMessageFile(')),
         source.slice(source.indexOf('function embedMessageFile('), source.indexOf('export async function appendFileContent(')),
-        source.slice(source.indexOf('async function saveMessageMediaField('), source.indexOf('export async function deleteMediaFromServer(')),
+        source.slice(source.indexOf('function clearMessageMediaMetadata('), source.indexOf('export async function deleteMediaFromServer(')),
         source.slice(source.indexOf('async function onImageSwiped('), source.indexOf('export function initChatUtilities(')),
-    ].join('\n'), context);
+    ].join('\n').replaceAll('export ', ''), context);
     return context;
 }
 
@@ -789,6 +798,140 @@ test('embedding merges only new attachments after in-place removals and selectio
     }
 });
 
+test('failed embeds preserve later edits and restore only unchanged attachment fields', async () => {
+    const extra = { files: ['first', 'second'], media: ['old'], inline_image: false };
+    const message = { extra, swipe_id: 0, swipe_info: [{ extra: structuredClone(extra) }] };
+    const context = embedPickerContext(message, {
+        populateFileAttachment: draft => {
+            Object.assign(draft.extra, { files: ['uploaded'], media: ['image'], inline_image: true });
+            return true;
+        },
+        saveSingleMessageMutation: async () => {
+            message.extra.reasoning = 'edited';
+            message.extra.files.shift();
+            message.extra.media_index = 0;
+            context.syncSelectedSwipeFields(message, ['files', 'media_index']);
+            return 'failed';
+        },
+    });
+    await context.embed();
+    assert.deepEqual(structuredClone(message.extra), {
+        files: ['second', 'uploaded'], media: ['old'], media_index: 0, inline_image: false, reasoning: 'edited',
+    });
+    assert.deepEqual(message.swipe_info[0].extra, { files: ['second', 'uploaded'], media: ['old'], inline_image: false });
+});
+
+test('attachment rollbacks require the original extra, swipe index and selected swipe object', async () => {
+    for (const action of ['file', 'media', 'embed']) {
+        for (const replace of ['extra', 'index', 'swipe']) {
+            const extra = { files: [{ url: 'file' }], media: [{ type: 'image' }] };
+            const swipe = { extra: structuredClone(extra) };
+            const message = { extra, swipe_id: 0, swipe_info: [swipe, swipe] };
+            let pending;
+            const context = embedPickerContext(message, {
+                populateFileAttachment: draft => { draft.extra.files = ['uploaded']; return true; },
+                saveSingleMessageMutation: async () => {
+                    if (replace === 'extra') message.extra = {};
+                    if (replace === 'index') message.swipe_id = 1;
+                    if (replace === 'swipe') message.swipe_info[0] = { extra: {} };
+                    pending = structuredClone(message);
+                    return 'failed';
+                },
+            });
+            if (action === 'file') await context.deleteMessageFile(null, 0, 0);
+            if (action === 'media') await context.deleteMessageMedia(0, 0, null);
+            if (action === 'embed') await context.embed();
+            assert.deepEqual(structuredClone(message), pending, `${action}: ${replace}`);
+        }
+    }
+});
+
+test('unsaved deletions respect additions and removals in the same array', async () => {
+    for (const field of ['files', 'media']) {
+        const kept = { url: 'kept' };
+        const added = { url: 'added' };
+        const message = { extra: { [field]: [{ url: 'removed' }, kept] } };
+        const context = messageMediaContext(message, {
+            saveSingleMessageMutation: async () => {
+                message.extra[field].splice(0, 1, added);
+                return 'deferred';
+            },
+        });
+        if (field === 'files') await context.deleteMessageFile(null, 0, 0);
+        else await context.deleteMessageMedia(0, 0, null);
+        assert.deepEqual(structuredClone(message.extra[field]), [added]);
+    }
+});
+
+test('failed media deletion restores cleared swipe metadata without replacing a translation or newer title', async () => {
+    const extra = { media: [{ type: 'image' }], media_index: 0, inline_image: true, title: 'old', append_title: true };
+    const before = structuredClone(extra);
+    const message = { extra, swipe_id: 0, swipe_info: [{ extra: structuredClone(extra) }] };
+    const context = messageMediaContext(message, {
+        saveSingleMessageMutation: async () => {
+            assert.deepEqual(extra, {});
+            assert.deepEqual(message.swipe_info[0].extra, {});
+            extra.display_text = 'translation';
+            extra.title = 'new';
+            message.swipe_info[0].extra.title = 'updated swipe title';
+            return 'failed';
+        },
+    });
+    await context.deleteMessageMedia(0, 0, null);
+    assert.equal(message.extra, extra);
+    assert.deepEqual(extra, { ...before, display_text: 'translation', title: 'new' });
+    assert.deepEqual(message.swipe_info[0].extra, { ...before, title: 'updated swipe title' });
+});
+
+test('chat-wide image deletion after hydration rolls back failed and deferred saves and cleans up only saved deletions', async () => {
+    for (const result of ['failed', 'deferred', 'saved']) {
+        const image = { type: 'image', url: 'image' };
+        const audio = { type: 'audio', url: 'audio' };
+        const first = { media: [image], media_index: 0, inline_image: true, title: 'old', append_title: true };
+        const mixed = { media: [image, audio], media_index: 1, inline_image: false };
+        const edited = { media: [image, audio], media_index: 1 };
+        const chat = [{ extra: { media: [image] } }];
+        const calls = [];
+        const context = messageMediaContext(chat[0], {
+            chat, Popup: { show: { confirm: (title, text, options) => {
+                options.onClose({ inputResults: new Map([['delete_all_images_in_chat_checkbox', true], ['delete_media_files_checkbox', true]]) });
+                return 2;
+            } } },
+            hydrateCurrentChatForEditing: async () => {
+                chat.splice(0, 1, { extra: first }, { extra: mixed }, { extra: edited }, { extra: { media: [audio] } }, {});
+                return true;
+            },
+            saveChatConditional: async () => {
+                calls.push('save');
+                assert.deepEqual(first, {});
+                assert.deepEqual(structuredClone(mixed), { media: [audio], media_index: 0 });
+                if (result === 'saved') return result;
+                first.display_text = 'translation';
+                edited.media.push({ type: 'image', url: 'generated' });
+                edited.media_index = 1;
+                return result;
+            },
+            isChatSynchronized: () => true,
+            deleteMediaFromServer: attachment => { calls.push(attachment.url); return true; },
+        });
+        context.refreshRenderedMessageMedia = () => calls.push('render');
+        await context.deleteMessageMedia(0, 0, null);
+        if (result === 'saved') {
+            assert.deepEqual(calls, ['save', 'image', 'image', 'image', 'render']);
+            assert.deepEqual(first, {});
+            assert.deepEqual(structuredClone(mixed), { media: [audio], media_index: 0 });
+            continue;
+        }
+        assert.deepEqual(calls, ['save']);
+        assert.deepEqual(structuredClone(chat), [
+            { extra: { media: [image], media_index: 0, inline_image: true, title: 'old', append_title: true, display_text: 'translation' } },
+            { extra: { media: [image, audio], media_index: 1, inline_image: false } },
+            { extra: { media: [audio, { type: 'image', url: 'generated' }], media_index: 1 } },
+            { extra: { media: [audio] } }, {},
+        ]);
+    }
+});
+
 test('media controls restore failed and deferred changes, including absent overrides, on the selected swipe', async () => {
     const element = { find: () => ({ hasClass: () => false }) };
     const overrides = { media_display: 'gallery', media_index: 0 };
@@ -838,9 +981,6 @@ test('failed gallery saves preserve generated media and newer selections', async
 });
 
 test('file deletion requires a successful save but only rendering requires the original target', async () => {
-    const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
-    const start = source.indexOf('async function deleteMessageFile(');
-    const end = source.indexOf('async function viewMessageFile(', start);
     const file = { url: 'synthetic.txt' };
     for (const [result, switchChat, expected] of [
         ['saved', false, ['save', file.url, 'render']],
@@ -851,10 +991,8 @@ test('file deletion requires a successful save but only rendering requires the o
         const message = { extra: { files: [file] } };
         const chat = [message];
         const calls = [];
-        const context = vm.createContext({
-            chat, ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
-            captureMessageTarget: () => () => chat[0] === message, syncSelectedSwipeFields() {}, translate: text => text, callGenericPopup: () => true,
-            POPUP_TYPE: { CONFIRM: 1 }, POPUP_RESULT: { AFFIRMATIVE: true }, CHAT_SAVE_RESULT: { SAVED: 'saved' },
+        const context = messageMediaContext(message, {
+            chat,
             saveSingleMessageMutation: async () => {
                 calls.push('save');
                 if (switchChat) chat[0] = { extra: {} };
@@ -862,7 +1000,6 @@ test('file deletion requires a successful save but only rendering requires the o
             },
             deleteFileFromServer: async url => calls.push(url), appendMediaToMessage: () => calls.push('render'), SCROLL_BEHAVIOR: {},
         });
-        vm.runInContext(source.slice(start, end), context);
         await context.deleteMessageFile(null, 0, 0);
         assert.deepEqual(calls, expected);
         assert.deepEqual(message.extra.files, result === 'saved' ? [] : [file]);
@@ -870,9 +1007,6 @@ test('file deletion requires a successful save but only rendering requires the o
 });
 
 test('saved media cleanup survives a chat switch or loss of synchronization without rendering', async () => {
-    const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
-    const start = source.indexOf('function clearMessageMediaMetadata(');
-    const end = source.indexOf('async function switchMessageMediaDisplay(', start);
     for (const [scenario, expected] of [
         ['current', ['save', 'delete', 'render']],
         ['switch', ['save', 'delete']],
@@ -884,10 +1018,8 @@ test('saved media cleanup survives a chat switch or loss of synchronization with
         const message = { extra: { media: [attachment] } };
         const chat = [message];
         const calls = [];
-        const context = vm.createContext({
-            chat, ensurePromptRelevantMessageEditable: () => true, chatElement: { find: () => ({ length: 1 }) },
-            captureMessageTarget: () => () => chat[0] === message, syncSelectedSwipeFields() {}, t: String.raw,
-            POPUP_RESULT: { CUSTOM1: 2 }, CHAT_SAVE_RESULT: { SAVED: 'saved' },
+        const context = messageMediaContext(message, {
+            chat,
             Popup: { show: { confirm: (title, text, options) => {
                 options.onClose({ inputResults: new Map([['delete_media_files_checkbox', scenario !== 'keep file']]) });
                 return true;
@@ -905,7 +1037,6 @@ test('saved media cleanup survives a chat switch or loss of synchronization with
             },
             appendMediaToMessage: () => calls.push('render'), SCROLL_BEHAVIOR: {},
         });
-        vm.runInContext(source.slice(start, end), context);
         await context.deleteMessageMedia(0, 0, null);
         assert.deepEqual(calls, expected, scenario);
     }

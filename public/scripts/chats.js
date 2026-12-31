@@ -62,6 +62,7 @@ import {
     getFileExtension,
     convertTextToBase64,
     isSameFile,
+    arraysEqual,
     clamp,
     appendErrorCode,
 } from './utils.js';
@@ -1027,6 +1028,51 @@ async function onFileAttach(fileList) {
 }
 
 /**
+ * Apply an attachment edit and return an undo function scoped to its message and swipe.
+ * Edits replace arrays so the original attachments retain their hydrated URL accessors.
+ */
+function applyAttachmentChange(messageId, message, fields, change, { syncSwipe = true } = {}) {
+    const { extra: originalExtra, swipe_id: swipeId } = message;
+    const hadExtra = Object.hasOwn(message, 'extra');
+    const extra = (message.extra ??= {});
+    const swipe = message.swipe_info?.[swipeId];
+    const swipeExtra = swipe?.extra;
+    const previous = [];
+    function remember(target, key) {
+        previous.push({ target, key, owned: Object.hasOwn(target, key), value: target[key] });
+    }
+    for (const key of fields) {
+        remember(extra, key);
+        if (syncSwipe && swipeExtra && swipeExtra !== extra && Object.hasOwn(swipeExtra, key)) remember(swipeExtra, key);
+    }
+
+    change(extra);
+    if (syncSwipe) syncSelectedSwipeFields(message, fields);
+    for (const field of previous) {
+        field.present = Object.hasOwn(field.target, field.key);
+        field.applied = field.target[field.key];
+        if (Array.isArray(field.applied)) field.items = field.applied.slice();
+    }
+
+    return () => {
+        // A rejected save can already have blocked writes, so check identity independently of editability.
+        if (chat[messageId] !== message || message.extra !== extra || message.swipe_id !== swipeId
+            || message.swipe_info?.[swipeId] !== swipe) return;
+        for (const { target, key, owned, value, present, applied, items } of previous) {
+            if (owned === present && value === applied) continue;
+            if (target !== extra && swipe.extra !== target) continue;
+            if (Object.hasOwn(target, key) !== present || target[key] !== applied || (items && !arraysEqual(items, applied))) continue;
+            if (owned) target[key] = value;
+            else delete target[key];
+        }
+        if (originalExtra == null && !Object.keys(extra).length) {
+            if (hadExtra) message.extra = originalExtra;
+            else delete message.extra;
+        }
+    };
+}
+
+/**
  * Deletes file from a message.
  * @param {JQuery<HTMLElement>} messageBlock Message block element
  * @param {number} messageId Message ID
@@ -1072,14 +1118,12 @@ async function deleteMessageFile(messageBlock, messageId, fileIndex) {
 
     if (!current() || message.extra.files[fileIndex] !== file) return;
     const url = message.extra.files[fileIndex]?.url;
-    message.extra.files.splice(fileIndex, 1);
-    syncSelectedSwipeFields(message, ['files']);
+    const undo = applyAttachmentChange(messageId, message, ['files'], extra => {
+        extra.files = extra.files.toSpliced(fileIndex, 1);
+    });
 
     if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) {
-        if (chat[messageId] === message && !message.extra.files.includes(file)) {
-            message.extra.files.splice(fileIndex, 0, file);
-            syncSelectedSwipeFields(message, ['files']);
-        }
+        undo();
         return;
     }
     await deleteFileFromServer(url);
@@ -1164,26 +1208,19 @@ function embedMessageFile(messageId, messageBlock) {
             return;
         }
         // Attachments can be removed in place while the upload is pending.
-        const fields = [];
-        const updatedExtra = { ...originalExtra };
+        const changes = {};
         if (draft.extra.files?.length) {
-            updatedExtra.files = [...(originalExtra?.files ?? []), ...draft.extra.files];
-            fields.push('files');
+            changes.files = [...(originalExtra?.files ?? []), ...draft.extra.files];
         }
         if (draft.extra.media?.length) {
-            updatedExtra.media = [...(originalExtra?.media ?? []), ...draft.extra.media];
-            updatedExtra.media_index = updatedExtra.media.length - 1;
-            updatedExtra.inline_image = draft.extra.inline_image;
-            fields.push('media', 'media_index', 'inline_image');
+            changes.media = [...(originalExtra?.media ?? []), ...draft.extra.media];
+            changes.media_index = changes.media.length - 1;
+            changes.inline_image = draft.extra.inline_image;
         }
-        message.extra = updatedExtra;
-        syncSelectedSwipeFields(message, fields);
+        const undo = applyAttachmentChange(messageId, message, Object.keys(changes), extra => Object.assign(extra, changes));
         const saveResult = await saveSingleMessageMutation(messageId, message);
         if (saveResult !== CHAT_SAVE_RESULT.SAVED) {
-            if (message.extra === updatedExtra) {
-                message.extra = originalExtra;
-                syncSelectedSwipeFields(message, fields);
-            }
+            undo();
             appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
             return;
         }
@@ -1793,41 +1830,41 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
     }
 
     if (!current() || message.extra.media[mediaIndex] !== selectedMedia) return;
-    const originalExtra = { ...message.extra, media: [...message.extra.media] };
+    const fields = ['media', 'media_index', 'inline_image', 'title', 'append_title'];
+    const rollbacks = [];
     const deleteMedia = [];
     const deleteAllImages = value === POPUP_RESULT.CUSTOM1;
     const deleteImagesFromChat = deleteAllImages && deleteAllImagesInChat;
 
-    if (deleteImagesFromChat) {
-        if (!await hydrateCurrentChatForEditing()) {
-            return;
+    if (deleteAllImages) {
+        if (deleteImagesFromChat && !await hydrateCurrentChatForEditing()) return;
+        const targets = deleteImagesFromChat ? chat.entries() : [[messageId, message]];
+        for (const [id, target] of targets) {
+            if (!Array.isArray(target?.extra?.media) || !target.extra.media.some(isImageAttachment)) continue;
+            rollbacks.push(applyAttachmentChange(id, target, fields, () => {
+                deleteMedia.push(...removeImageAttachmentsFromMessage(target));
+            }, { syncSwipe: !deleteImagesFromChat }));
         }
-
-        for (const chatMessage of chat) {
-            deleteMedia.push(...removeImageAttachmentsFromMessage(chatMessage));
-        }
-    } else if (deleteAllImages) {
-        deleteMedia.push(...removeImageAttachmentsFromMessage(message));
     } else {
-        const previousMediaIndex = Number(message.extra.media_index);
-        const deletedAttachment = message.extra.media[mediaIndex];
-        deleteMedia.push(deletedAttachment);
-        message.extra.media.splice(mediaIndex, 1);
-
-        if (message.extra.media.length === 0) {
-            clearMessageMediaMetadata(message);
-        } else {
-            if (isImageAttachment(deletedAttachment) && !message.extra.media.some(isImageAttachment)) {
-                delete message.extra.inline_image;
+        deleteMedia.push(selectedMedia);
+        rollbacks.push(applyAttachmentChange(messageId, message, fields, extra => {
+            const previousMediaIndex = Number(extra.media_index);
+            extra.media = extra.media.toSpliced(mediaIndex, 1);
+            if (extra.media.length === 0) {
+                clearMessageMediaMetadata(message);
+                return;
+            }
+            if (isImageAttachment(selectedMedia) && !extra.media.some(isImageAttachment)) {
+                delete extra.inline_image;
             }
 
             if (Number.isInteger(previousMediaIndex)) {
                 const newIndex = previousMediaIndex === mediaIndex
                     ? (mediaIndex > 0 ? mediaIndex - 1 : 0)
                     : (previousMediaIndex > mediaIndex ? previousMediaIndex - 1 : previousMediaIndex);
-                message.extra.media_index = clamp(newIndex, 0, message.extra.media.length - 1);
+                extra.media_index = clamp(newIndex, 0, extra.media.length - 1);
             }
-        }
+        }));
     }
 
     if (deleteMedia.length === 0) {
@@ -1835,16 +1872,11 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
         return;
     }
 
-    const fields = ['media', 'media_index', 'inline_image', 'title', 'append_title'];
-    if (!deleteImagesFromChat) syncSelectedSwipeFields(message, fields);
     const result = deleteImagesFromChat
         ? await saveChatConditional()
         : await saveSingleMessageMutation(messageId, message);
     if (result !== CHAT_SAVE_RESULT.SAVED) {
-        if (!deleteImagesFromChat && chat[messageId] === message) {
-            message.extra = originalExtra;
-            syncSelectedSwipeFields(message, fields);
-        }
+        for (const undo of rollbacks) undo();
         return;
     }
 
