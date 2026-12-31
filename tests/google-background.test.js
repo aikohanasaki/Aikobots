@@ -72,6 +72,51 @@ it('recovers a disconnected stream from the same ID and publishes the exact suff
     expect(JSON.stringify(events).includes('synthetic-private')).toBe(false);
 });
 
+it('verifies a Continue prefill after reopening the job without the original prompt', async () => {
+    const prefill = { type: 'model_output', content: [{ type: 'text', text: 'Earlier answer' }] };
+    const input = [completed.steps[0], prefill];
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', step: { type: 'model_output' }, index: 0 },
+        { event_type: 'step.delta', index: 0, delta: { text: 'Hel' } },
+    )).mockResolvedValueOnce(json({ ...completed, steps: [input[0], completed.steps[1], completed.steps[1]] }));
+    await runGoogleJob({ ...options, body: { ...options.body, input, stream: true }, fetchImpl });
+    expect(current()).toMatchObject({ state: 'deferred', google: { status: 'mismatch' }, lastEventSequence: 1 });
+    closeGenerationJobStore();
+    const existing = claimGoogleJob(id, handle, Date.now(), 'check');
+    expect(JSON.stringify(existing).includes('Earlier answer')).toBe(false);
+    fetchImpl.mockResolvedValueOnce(json({ ...completed, steps: [...input, completed.steps[1]] }));
+    await runGoogleJob({ id, handle, key: options.key, existing, purpose: 'check', fetchImpl });
+    expect(current().state).toBe('completed');
+    expect(getGenerationEventsAfter(id, handle, 0).events.map(e => e.eventBlock))
+        .toEqual([expect.stringContaining('"Hel"'), expect.stringContaining('"lo"'), 'data: [DONE]']);
+});
+
+it('keeps an output-only answer that repeats the assistant prefill', async () => {
+    const body = { ...options.body, input: completed.steps };
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created))
+        .mockResolvedValueOnce(json({ ...completed, steps: [completed.steps[1]] }));
+    await runGoogleJob({ ...options, body, fetchImpl });
+    expect(current().result.choices[0].message.content).toBe('Hello');
+});
+
+it('defers an ambiguous lone assistant step when the input also contains only that step', async () => {
+    const input = [completed.steps[1]];
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created)).mockResolvedValueOnce(json({ ...completed, steps: input }));
+    await runGoogleJob({ ...options, body: { ...options.body, input }, fetchImpl });
+    expect(current()).toMatchObject({ state: 'deferred', google: { status: 'mismatch' }, result: null });
+});
+
+it('excludes assistant-only input from the answer and continuation history', async () => {
+    const input = [{ type: 'model_output', content: [{ type: 'text', text: 'Earlier answer' }] }];
+    const complete = jest.fn();
+    const fetchImpl = jest.fn().mockResolvedValueOnce(json(created))
+        .mockResolvedValueOnce(json({ ...completed, steps: [...input, completed.steps[1]] }));
+    await runGoogleJob({ ...options, body: { ...options.body, input }, conversation: { complete }, fetchImpl });
+    expect(current().result.choices[0].message.content).toBe('Hello');
+    expect(complete).toHaveBeenCalledWith({ ...completed, steps: [completed.steps[1]] });
+});
+
 it('resumes from initial text and publishes each summary and answer part once', async () => {
     const start = { event_type: 'step.start', event_id: 'first/start', index: 0, step: {
         type: 'thought', summary: [{ type: 'text', text: 'R' }],

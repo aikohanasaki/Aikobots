@@ -626,7 +626,7 @@ it.each([false, true])('retains sanitized provider errors (stream=%s)', async st
 });
 
 /** Run the detached dispatcher with a real job sink and read back its durable output. */
-async function runDetachedGemini(stream, retryLimit) {
+async function runDetachedGemini(stream, retryLimit, parameters = {}) {
     const { GenerationJobResponse } = await import('../src/generation-job-response.js');
     const store = await import('../src/generation-job-store.js');
     const root = mkdtempSync(path.join(os.tmpdir(), 'google-detached-'));
@@ -645,6 +645,7 @@ async function runDetachedGemini(stream, retryLimit) {
                 service_tier: 'flex', stream, google_503_retries: retryLimit, temperature: 1, max_tokens: 100, stop: [],
                 prompt_context: { promptInspection: { chatScope: 'synthetic', mesId: 1, swipeId: 0 } },
                 messages: [{ role: 'user', content: 'synthetic' }],
+                ...parameters,
             },
         }, sink);
         return store.getGenerationEventsAfter(id, userHandle, 0);
@@ -667,6 +668,35 @@ it('dispatches eligible detached Gemini work in background and retrieves the sam
     expect(job).toMatchObject({
         state: 'completed', google: { mode: 'background' }, result: { choices: [{ message: { content: 'reply' } }] },
     });
+});
+
+it('recovers only newly generated text after a stateful Continue stream disconnects', async () => {
+    const accepted = { id: 'synthetic-id', status: 'in_progress' };
+    const frames = [
+        { event_type: 'interaction.created', interaction: accepted },
+        { event_type: 'step.start', index: 0, step: { type: 'model_output' } },
+        { event_type: 'step.delta', index: 0, delta: { text: 'Hel' } },
+    ];
+    fetchMock.mockResolvedValueOnce(new nodeFetch.Response(frames.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')))
+        .mockImplementationOnce(async () => {
+            const { input } = JSON.parse(fetchMock.mock.calls[0][1].body);
+            return nodeFetch.Response.json({ ...accepted, status: 'completed', steps: [
+                ...input, { type: 'model_output', content: [{ type: 'text', text: 'Hello' }] },
+            ] });
+        });
+    const { job, events } = await runDetachedGemini(true, 0, {
+        type: 'continue', messages: [{ role: 'user', content: 'synthetic' }, { role: 'assistant', content: 'Earlier answer' }],
+    });
+    const request = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(request).toMatchObject({ store: true, background: true, stream: true });
+    expect(request.input.at(-1)).toEqual({ type: 'model_output', content: [{ type: 'text', text: 'Earlier answer' }] });
+    expect(fetchMock.mock.calls.map(([, options]) => options.method)).toEqual(['POST', 'GET']);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/interactions\/synthetic-id$/);
+    expect(job.google.status).toBe('completed');
+    expect(job.state).toBe('completed');
+    expect(events.at(-1).eventBlock).toBe('data: [DONE]');
+    expect(events.slice(0, -1).flatMap(e => JSON.parse(e.eventBlock.slice(6)).candidates?.[0].content.parts ?? []))
+        .toEqual([{ text: 'Hel' }, { text: 'lo' }]);
 });
 
 it('keeps a consumed retry when legacy fallback succeeds immediately', async () => {

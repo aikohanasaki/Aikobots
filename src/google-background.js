@@ -18,6 +18,13 @@ const CREATION_TIMEOUT_MS = 30 * 60_000;
 const POLL_MS = 3000;
 const CANCEL_TIMEOUT_MS = 10_000;
 
+/** Identify the exact text-only assistant steps without retaining prompt text across workers. */
+function prefillTag(key, id, steps) {
+    if (!steps.every(step => step.type === 'model_output' && Array.isArray(step.content) && step.content.length === 1
+        && step.content[0]?.type === 'text' && typeof step.content[0].text === 'string')) return null;
+    return keyTag(key, JSON.stringify([id, steps.map(step => step.content[0].text)]));
+}
+
 /** Reconstruct only published model parts, ignoring application metadata and progress. */
 function savedParts(id, handle) {
     const parts = [];
@@ -171,7 +178,14 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         if (!validId(interaction?.id) || (job.interactionId && interaction.id !== job.interactionId)
             || (interaction.model && interaction.model !== job.model)) throw new Error('Interaction mismatch.');
         if (!job.interactionId) {
-            save({ interactionId: interaction.id, mode: interaction.background === false ? 'foreground' : mode, status: 'in_progress' });
+            // Use the accepted input after any previous_interaction_id reset.
+            let prefill;
+            if (body.input?.at(-1)?.type === 'model_output') {
+                const start = body.input.findLastIndex(step => step.type === 'user_input') + 1;
+                const tail = body.input.slice(start);
+                prefill = { count: tail.length, afterUser: start > 0, tag: prefillTag(key, id, tail) };
+            }
+            save({ interactionId: interaction.id, mode: interaction.background === false ? 'foreground' : mode, status: 'in_progress', prefill });
             creating = false;
             if (job.stream && job.metadata && !owner()?.stop) save({}, [block({ x_sillytavern: job.metadata })]);
         }
@@ -196,8 +210,20 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         const saved = job.stream ? savedParts(id, handle) : [];
         // A stored GET can include input steps. Never send them or tool payloads to the client.
         const raw = interaction.steps || [];
-        const steps = raw.slice(raw.findLastIndex(step => step.type === 'user_input') + 1)
-            .filter(step => ['model_output', 'thought'].includes(step.type));
+        let start = raw.findLastIndex(step => step.type === 'user_input') + 1;
+        const prefill = job.prefill;
+        // If the submitted input had a user step, its absence identifies an output-only response.
+        if (prefill && (start > 0 || !prefill.afterUser)) {
+            const echo = raw.slice(start, start + prefill.count);
+            const matches = prefill.tag && echo.length === prefill.count && prefillTag(key, id, echo) === prefill.tag;
+            // With no user step, a lone matching assistant step could itself be the answer.
+            if ((start > 0 && !matches) || (start === 0 && matches && raw.length === prefill.count)) {
+                defer('mismatch');
+                return true;
+            }
+            if (matches) start += prefill.count;
+        }
+        const steps = raw.slice(start).filter(step => ['model_output', 'thought'].includes(step.type));
         const reply = job.stream ? null : fromGoogleInteraction({ steps, usage: interaction.usage });
         let parts = job.stream ? streamParts(steps) : reply.responseContent.parts;
         if (parts?.length === 0 && (streamed || status === 'requires_action' || status === 'failed')) parts = saved;
