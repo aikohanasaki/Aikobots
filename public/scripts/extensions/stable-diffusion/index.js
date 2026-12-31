@@ -2,8 +2,8 @@ import { Popper } from '../../../lib.js';
 import {
     animation_duration,
     captureMessageTarget,
-    saveSingleMessageMutation,
-    syncSelectedSwipeFields,
+    applyMessageExtensionChange,
+    saveMessageExtensionChanges,
     appendMediaToMessage,
     event_types,
     eventSource,
@@ -4371,17 +4371,19 @@ async function sdMessageButton($icon, { animate, pendingSave = false } = {}) {
         return;
     }
 
-    // If already contains an image and it's not inline - leave it as is
-    message.extra ??= {};
-    message.extra.media = list;
-    message.extra.inline_image = !(list.length && !message.extra.inline_image);
-    message.extra.media.push(newMediaAttachment);
-    message.extra.media_index = list.length - 1;
-    syncSelectedSwipeFields(message, ['media', 'media_index', 'inline_image']);
+    const inline = !(list.length && !message.extra.inline_image);
+    // The gallery's onImageSwiped owns the pending save and checks the original array identity.
+    const updatedMedia = pendingSave ? list : list.slice();
+    updatedMedia.push(newMediaAttachment);
+    const undo = applyMessageExtensionChange(message, {
+        media: updatedMedia,
+        media_index: updatedMedia.length - 1,
+        inline_image: inline,
+    });
 
     appendMediaToMessage(message, messageElement, SCROLL_BEHAVIOR.KEEP);
 
-    if (!pendingSave) await saveSingleMessageMutation(messageId, message);
+    if (!pendingSave) await saveMessageExtensionChanges(messageId, message, [undo]);
 }
 
 async function onCharacterPromptShareInput() {

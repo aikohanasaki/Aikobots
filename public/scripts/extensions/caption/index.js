@@ -1,7 +1,7 @@
 import { t, translate } from '../../i18n.js';
 import { ensureImageFormatSupported, getBase64Async, getFileExtension, getStringHash, isTrueBoolean, saveBase64AsFile } from '../../utils.js';
 import { getContext, getApiUrl, doExtrasFetch, extension_settings, modules, renderExtensionTemplateAsync } from '../../extensions.js';
-import { appendMediaToMessage, chat_metadata, eventSource, event_types, getRequestHeaders, captureMessageTarget, isCurrentChatSqlite, saveSingleMessageMutation, syncSelectedSwipeFields, saveSettingsDebounced, substituteParamsExtended } from '../../../script.js';
+import { appendMediaToMessage, applyMessageExtensionChange, chat_metadata, eventSource, event_types, getRequestHeaders, captureMessageTarget, isCurrentChatSqlite, saveMessageExtensionChanges, saveSettingsDebounced, substituteParamsExtended } from '../../../script.js';
 import { getMessageTimeStamp } from '../../RossAscends-mods.js';
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
 import { getMultimodalCaption } from '../shared.js';
@@ -124,7 +124,7 @@ async function wrapCaptionTemplate(caption) {
  * Appends caption to an existing message.
  * @param {ChatMessage} message Message data
  * @param {number} mediaIndex Index of the image to caption
- * @returns {Promise<void>}
+ * @returns {Promise<(() => boolean) | false | undefined>} Undo action when a caption changed.
  */
 async function captionExistingMessage(messageId, message, mediaIndex, options) {
     if (!Array.isArray(message?.extra?.media) || message.extra.media.length === 0) {
@@ -166,22 +166,12 @@ async function captionExistingMessage(messageId, message, mediaIndex, options) {
     if (!current() || message.extra?.media?.[mediaIndex] !== mediaAttachment || mediaAttachment.url !== source
         || message.mes !== originalText || mediaAttachment.title !== originalTitle) return false;
     if (mediaAttachment.captioned && mediaAttachment.title === wrappedCaption) return false;
-    const messageText = String(message.mes).trim();
-
-    if (!messageText) {
-        message.extra.inline_image = false;
-        message.mes = wrappedCaption;
-        if (message.swipes?.[message.swipe_id] === originalText) message.swipes[message.swipe_id] = wrappedCaption;
-        mediaAttachment.title = wrappedCaption;
-        mediaAttachment.captioned = true;
-    } else {
-        message.extra.inline_image = true;
-        mediaAttachment.append_title = true;
-        mediaAttachment.title = wrappedCaption;
-        mediaAttachment.captioned = true;
-    }
-    syncSelectedSwipeFields(message, ['media', 'inline_image']);
-    return true;
+    const inline = Boolean(String(message.mes).trim());
+    return applyMessageExtensionChange(message, { media: message.extra.media, inline_image: inline }, {
+        text: inline ? originalText : wrappedCaption,
+        attachment: mediaAttachment,
+        caption: { title: wrappedCaption, captioned: true, ...(inline && { append_title: true }) },
+    });
 }
 
 /**
@@ -739,7 +729,7 @@ jQuery(async function () {
 
         const message = getContext().chat[messageId];
         const current = captureMessageTarget(messageId, message, options);
-        let changed = false;
+        const changes = [];
         if (Array.isArray(message?.extra?.media) && message.extra.media.length > 0) {
             for (let mediaIndex = 0; mediaIndex < message.extra.media.length; mediaIndex++) {
                 const mediaAttachment = message.extra.media[mediaIndex];
@@ -755,15 +745,16 @@ jQuery(async function () {
                 }
                 try {
                     if (!current()) return;
-                    changed = await captionExistingMessage(messageId, message, mediaIndex, options) || changed;
+                    const undo = await captionExistingMessage(messageId, message, mediaIndex, options);
+                    if (undo) changes.push(undo);
                 } catch (e) {
                     console.error(`Auto-captioning failed for message ID ${messageId}, media index ${mediaIndex}`, e);
                     continue;
                 }
             }
         }
-        if (changed && current() && isCurrentChatSqlite() && !options?.pendingSave) {
-            await saveSingleMessageMutation(messageId, message);
+        if (changes.length && current() && isCurrentChatSqlite() && !options?.pendingSave) {
+            await saveMessageExtensionChanges(messageId, message, changes);
         }
     };
 
@@ -781,9 +772,10 @@ jQuery(async function () {
             const messageId = Number(messageBlock.attr('mesid'));
             const mediaIndex = Number(mediaContainer.attr('data-index'));
             const data = getContext().chat[messageId];
-            if (!await captionExistingMessage(messageId, data, mediaIndex)) return;
+            const undo = await captionExistingMessage(messageId, data, mediaIndex);
+            if (!undo) return;
             appendMediaToMessage(data, messageBlock, SCROLL_BEHAVIOR.KEEP);
-            await saveSingleMessageMutation(messageId, data);
+            await saveMessageExtensionChanges(messageId, data, [undo]);
         } catch (e) {
             console.error('Message image recaption failed', e);
             toastr.error(e.message || 'Unknown error', translate('Failed to caption'));

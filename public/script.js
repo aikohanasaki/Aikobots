@@ -136,6 +136,7 @@ import {
 } from './scripts/bookmarks.js';
 
 import {
+    arraysEqual,
     debounce,
     delay,
     trimToEndSentence,
@@ -16464,6 +16465,83 @@ export function canUpdateStoredMessage(messageId, message, persistedReply = fals
     if (!swipe.ok || swipe.ambiguousConflicts.length) return false;
     if (message.swipes && !isValidAikobotsUuid(swipe.selectedSwipeUuid)) return false;
     return findMessageByAikobotsUuid(chat, uuid).message === message;
+}
+
+/**
+ * Apply an optimistic extension update and capture just the fields it owns.
+ * Update captions in place to preserve hydrated URL accessors and pending media backfills.
+ * @returns {function(): boolean} Undo the change if it still belongs to this swipe.
+ */
+export function applyMessageExtensionChange(message, fields, { text = message.mes, attachment, caption } = {}) {
+    const { swipe_id: index, swipes, extra: originalExtra } = message;
+    const swipe = message.swipe_info?.[index];
+    const swipeUuid = swipe?.[AIKOBOTS_SWIPE_UUID_KEY];
+    const swipeExtra = swipe?.extra;
+    const hadExtra = Object.hasOwn(message, 'extra');
+    const extra = (message.extra ??= {});
+    const previousText = message.mes;
+    const updateSwipeText = text !== previousText && Array.isArray(swipes) && swipes[index] === previousText;
+    const keys = Object.keys(fields);
+    const previous = [];
+    function remember(target, key) {
+        previous.push({ target, key, owned: Object.hasOwn(target, key), value: target[key] });
+    }
+    if (attachment) {
+        for (const key of Object.keys(caption)) remember(attachment, key);
+        Object.assign(attachment, caption);
+    }
+    for (const key of keys) {
+        remember(extra, key);
+        if (swipeExtra && swipeExtra !== extra && Object.hasOwn(swipeExtra, key)) remember(swipeExtra, key);
+        if (fields[key] === undefined) delete extra[key];
+        else extra[key] = fields[key];
+    }
+    syncSelectedSwipeFields(message, keys);
+    if (text !== previousText) message.mes = text;
+    if (updateSwipeText) swipes[index] = text;
+    for (const field of previous) {
+        field.applied = field.target[field.key];
+        if (Array.isArray(field.applied)) field.items = field.applied.slice();
+    }
+
+    return () => {
+        if (message.extra !== extra || message.swipe_id !== index || message.swipe_info?.[index] !== swipe
+            || swipe?.[AIKOBOTS_SWIPE_UUID_KEY] !== swipeUuid || swipe?.extra !== swipeExtra || message.mes !== text
+            || (updateSwipeText && (message.swipes !== swipes || swipes[index] !== text))) return false;
+        for (const { target, key, applied, items } of previous) {
+            if (target[key] !== applied || (items && !arraysEqual(items, applied))) return false;
+        }
+        for (const { target, key, owned, value } of previous) {
+            if (owned) target[key] = value;
+            else delete target[key];
+        }
+        if (originalExtra == null && !Object.keys(extra).length) {
+            if (hadExtra) message.extra = originalExtra;
+            else delete message.extra;
+        }
+        if (text !== previousText) message.mes = previousText;
+        if (updateSwipeText) swipes[index] = previousText;
+        return true;
+    };
+}
+
+/** Roll back failed extension changes in reverse order, preserving queued and uncertain saves. */
+export async function saveMessageExtensionChanges(messageId, message, changes, options) {
+    const key = getActiveChatRevisionKey();
+    const uuid = message[AIKOBOTS_MESSAGE_UUID_KEY];
+    const result = await saveSingleMessageMutation(messageId, message, options);
+    if (result !== CHAT_SAVE_RESULT.FAILED || key !== getActiveChatRevisionKey()
+        || chat[messageId] !== message || message[AIKOBOTS_MESSAGE_UUID_KEY] !== uuid) return result;
+    const pending = recovery?.pendingRequest?.requestBody;
+    if (pending && (!pending.message_uuid || pending.message_uuid === uuid)) return result;
+    let restored = false;
+    for (const undo of changes.toReversed()) {
+        if (undo && undo()) restored = true;
+    }
+    if (restored && !(activeMessageEditSession && activeMessageEditSession.messageUuid === uuid)) {
+        updateMessageBlock(Number(messageId), message);
+    }
+    return result;
 }
 
 /** Persist one existing message through the active storage backend. */

@@ -464,20 +464,149 @@ test('single-message saves target only a loaded UUID and reject stale or ambiguo
     }
 });
 
+/** Exercise extension rollback with the real swipe mirroring and synthetic save outcomes. */
+function extensionContext(chat, overrides = {}) {
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const utils = fs.readFileSync(new URL('../public/scripts/utils.js', import.meta.url), 'utf8');
+    const context = vm.createContext({
+        chat, structuredClone, getContext: () => ({ chat }), getActiveChatRevisionKey: () => 'chat',
+        AIKOBOTS_MESSAGE_UUID_KEY: 'aikobots_message_uuid', AIKOBOTS_SWIPE_UUID_KEY: 'aikobots_swipe_uuid',
+        captureMessageTarget: (id, target) => () => chat[id] === target,
+        isCurrentChatSqlite: () => true, activeMessageEditSession: null, recovery: null,
+        CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed', DEFERRED: 'deferred' },
+        saveSingleMessageMutation: async () => 'failed', updateMessageBlock() {},
+        ...overrides,
+    });
+    vm.runInContext([
+        utils.slice(utils.indexOf('export function arraysEqual('), utils.indexOf('/**', utils.indexOf('export function arraysEqual('))),
+        script.slice(script.indexOf('export function syncSelectedSwipeFields('), script.indexOf('export function captureMessageTarget(')),
+        script.slice(script.indexOf('export function applyMessageExtensionChange('), script.indexOf('export async function saveSingleMessageMutation(')),
+    ].join('\n').replaceAll('export ', ''), context);
+    return context;
+}
+
+test('rejected auto-captions restore hydrated attachments, empty text and the selected swipe for another attempt', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/extensions/caption/index.js', import.meta.url), 'utf8');
+    const media = [{ source: 'upload', title: 'old' }, { source: 'upload', url: 'second.png' }];
+    Object.defineProperty(media[0], 'url', { get: () => 'first.png' });
+    const message = {
+        mes: '', extra: { media }, swipe_id: 0, swipes: ['', 'other'],
+        swipe_info: [{ extra: { media: [], inline_image: true } }, { extra: {} }],
+    };
+    const original = structuredClone(message);
+    let attempts = 0;
+    let renders = 0;
+    const context = extensionContext([message], {
+        extension_settings: { caption: { auto_mode: true } }, MEDIA_SOURCE: { UPLOAD: 'upload' },
+        MEDIA_TYPE: { AUDIO: 'audio', VIDEO: 'video' }, File, fetch: async () => new Response('image'),
+        getCaptionForFile: async () => 'caption', wrapCaptionTemplate: text => text,
+        updateMessageBlock() { renders++; },
+        saveSingleMessageMutation: async () => {
+            assert.equal(message.extra.media[0].url, 'first.png');
+            assert.equal(message.mes, 'caption');
+            assert.ok(message.extra.media.every(item => item.captioned));
+            return ++attempts === 1 ? 'failed' : 'saved';
+        },
+    });
+    vm.runInContext([
+        source.slice(source.indexOf('async function captionExistingMessage('), source.indexOf('/**', source.indexOf('async function captionExistingMessage('))),
+        source.slice(source.indexOf('const onMessageEvent ='), source.indexOf('eventSource.on(event_types.MESSAGE_SENT')),
+        'this.caption = onMessageEvent;',
+    ].join('\n'), context);
+    await context.caption(0);
+    assert.deepEqual(message, original);
+    assert.equal(message.extra.media, media);
+    assert.equal(renders, 1);
+    await context.caption(0);
+    assert.equal(attempts, 2);
+    assert.equal(message.swipes[0], 'caption');
+    assert.equal(message.extra.media[1].append_title, true);
+});
+
+test('generated attachments roll back only their own failed save and keep queued or uncertain work', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/extensions/stable-diffusion/index.js', import.meta.url), 'utf8');
+    const button = source.slice(source.indexOf('async function sdMessageButton('), source.indexOf('async function onCharacterPromptShareInput('));
+    for (const result of ['failed', 'deferred', 'saved', 'uncertain', 'newer', 'switched', 'pending']) {
+        const message = {
+            mes: 'test', aikobots_message_uuid: 'uuid', extra: { media: [{ url: 'old' }] },
+            swipe_id: 0, swipe_info: [{ extra: { media_index: 3 } }, { extra: {} }],
+        };
+        const media = message.extra.media;
+        const original = structuredClone(message);
+        let renders = 0;
+        const context = extensionContext([message], {
+            jQuery: () => ({}), AbortController, SCROLL_BEHAVIOR: {}, appendMediaToMessage() {},
+            generateMediaSwipe: async () => ({ url: 'new' }), updateMessageBlock() { renders++; },
+            saveSingleMessageMutation: async () => {
+                assert.notEqual(result, 'pending');
+                if (result === 'newer') message.extra.media.push({ url: 'later' });
+                if (result === 'switched') message.swipe_id = 1;
+                if (result === 'uncertain') context.recovery = { pendingRequest: { requestBody: { message_uuid: 'uuid' } } };
+                return ['saved', 'deferred'].includes(result) ? result : 'failed';
+            },
+        });
+        vm.runInContext(button, context);
+        await context.sdMessageButton({ hasClass: () => false, closest: () => ({ attr: () => '0' }) }, { pendingSave: result === 'pending' });
+        if (result === 'failed') {
+            assert.deepEqual(message, original);
+            assert.equal(renders, 1);
+        } else {
+            if (result === 'pending') assert.equal(message.extra.media, media);
+            assert.equal(message.extra.media[1].url, 'new');
+            assert.equal(message.extra.media_index, 1);
+            assert.equal(renders, 0);
+        }
+    }
+});
+
+test('rejected translations restore deleted overrides, outgoing text and reasoning without overwriting newer edits', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/extensions/translate/index.js', import.meta.url), 'utf8');
+    const message = {
+        mes: 'input', extra: { reasoning: 'reason', display_text: 'shown', reasoning_display_text: 'shown reason' },
+        swipe_id: 0, swipes: ['input'], swipe_info: [{ extra: { display_text: 'prior' } }],
+    };
+    const original = structuredClone(message);
+    const context = extensionContext([message], {
+        $: () => ({ closest: () => ({ attr: () => '0' }) }), isGeneratingSwipe: () => false,
+        extension_settings: { translate: {} }, substituteParams: text => text, translate: async () => 'translated',
+        updateReasoningUI() {}, shouldTranslate: () => true, outgoingTypes: [],
+    });
+    const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    vm.runInContext([
+        section('async function translateIncomingMessage(', 'async function translateProviderOneRing('),
+        section('async function translateOutgoingMessage(', 'function shouldTranslate('),
+        section('function createEventHandler(', 'async function onTranslateInputMessageClick('),
+        section('async function onMessageTranslateClick(', 'const handleIncomingMessage ='),
+        section('const handleOutgoingMessage =', 'const handleImpersonateReady ='),
+        'this.outgoing = handleOutgoingMessage;',
+    ].join('\n'), context);
+    await context.onMessageTranslateClick();
+    assert.deepEqual(message, original);
+    await context.outgoing(0);
+    assert.deepEqual(message, original);
+    delete message.extra.display_text;
+    delete message.extra.reasoning_display_text;
+    context.saveSingleMessageMutation = async () => {
+        message.extra.display_text = 'newer';
+        return 'failed';
+    };
+    await context.onMessageTranslateClick();
+    assert.equal(message.extra.display_text, 'newer');
+    assert.equal(Object.hasOwn(message.extra, 'reasoning_display_text'), false);
+});
+
 test('translation joins an editor save and only persists changed post-save results', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/extensions/translate/index.js', import.meta.url), 'utf8');
     const message = { mes: 'input', extra: {} };
     const chat = [message];
     const saves = [];
     let resolveTranslation;
-    const context = vm.createContext({
-        getContext: () => ({ chat }), isGeneratingSwipe: () => false,
-        captureMessageTarget: (id, target) => () => chat[id] === target,
-        canUpdateStoredMessage: () => true, isCurrentChatSqlite: () => true, syncSelectedSwipeFields() {},
+    const context = extensionContext(chat, {
+        isGeneratingSwipe: () => false, canUpdateStoredMessage: () => true,
         extension_settings: { translate: { target_language: 'fr' } }, autoModeOptions: { NONE: 'none' },
         incomingTypes: [], outgoingTypes: [], shouldTranslate: () => true, substituteParams: text => text,
         translate: async () => 'translated', updateMessageBlock() {}, updateReasoningUI() {},
-        saveSingleMessageMutation: async id => saves.push(id),
+        saveSingleMessageMutation: async id => { saves.push(id); return 'saved'; },
     });
     const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
     vm.runInContext([

@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "initialRequestCount": 10,
-  "initialGzipBytes": 1768997,
+  "initialGzipBytes": 1769567,
   "builtinExtensionCount": 13,
   "stmbModuleCount": 41,
   "assets": [
@@ -13,9 +13,9 @@
     },
     {
       "name": "app.js",
-      "bytes": 2032111,
-      "gzipBytes": 556877,
-      "sha256": "b74cf9f4916a554a0f457e5fffca072a6f83e9b7cfc7caef950db089db047d0c"
+      "bytes": 2033689,
+      "gzipBytes": 557468,
+      "sha256": "f3695b2fafb6e69561ee4669d83796975507bbe228840a447b33d23bcfeea618"
     },
     {
       "name": "chunks/account-stats-dashboard.js",
@@ -37,9 +37,9 @@
     },
     {
       "name": "chunks/builtins.js",
-      "bytes": 905949,
-      "gzipBytes": 188895,
-      "sha256": "4e59743574bda918348a444bc3181a045d23529ab3f0c7987ae28c9bb96ee160"
+      "bytes": 905743,
+      "gzipBytes": 188874,
+      "sha256": "736f47a7a65437a50a88416facad15f565ed67908df95f36e55330dabed76d4c"
     },
     {
       "name": "legacy.js",
