@@ -94,7 +94,7 @@ test('legacy type-only summaries retain tier numbering and protect their childre
     assert.throws(() => summaries.verifySummarySourceFingerprints(data, { 1: summaries.fingerprintLorebookEntry(child) }), { type: 'StmbSourceChanged' });
 });
 
-test('auto prompts skip unready tiers, count group entries once and stop after Cosmogony', async () => {
+test('auto prompts skip unready and previously offered tiers, count group entries once and stop after Cosmogony', async () => {
     const state = {};
     const settings = { autoConsolidationPromptEnabled: true, autoConsolidationTargetTiers: [17, 7, 1], summaryTierMinimums: { 7: 2, 17: 1 } };
     const entries = [
@@ -125,6 +125,16 @@ test('auto prompts skip unready tiers, count group entries once and stop after C
     settings.summaryTierMinimums[7] = 1;
     await after({ created: 1, normalizedTargetTier: 6, lorebookName: 'Selected' });
     assert.deepEqual(opened[1], [7, 'Selected']);
+
+    settings.autoConsolidationTargetTiers = [1, 2];
+    state.autoConsolidationLastPromptKey = '1:5';
+    for (let i = 0; i < 5; i++) {
+        entries.push({ stmemorybooks: true, type: 'memory', STMB_memoryRole: 'group' });
+        entries.push({ stmemorybooks: true, type: 'arc', STMB_memoryRole: 'group' });
+    }
+    await check(1, { lorebookName: 'Selected' });
+    assert.deepEqual(opened.slice(2), [[2, 'Selected']]);
+    assert.equal(state.autoConsolidationLastPromptKey, '2:5');
 });
 
 test('manual repair releases the active task before offering a follow-up and cleans up on failure', async () => {

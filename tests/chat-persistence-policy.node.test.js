@@ -911,6 +911,51 @@ test('saved media cleanup survives a chat switch or loss of synchronization with
     }
 });
 
+test('SQLite tail autosaves survive quiet generation and foreground startup but reject streamed or replaced targets', async () => {
+    const identities = await import('../public/scripts/chat-identities.js');
+    const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const message = { aikobots_message_uuid: crypto.randomUUID(), mes: 'first edit' };
+    const writes = [];
+    let timer;
+    let generating = true;
+    const context = vm.createContext({
+        ...identities, chat: [message], chatLoadState: {}, pendingStreamingSqliteMutation: null,
+        isChatSynchronized: () => true, currentChatFileNameLooksSqlite: () => true,
+        isChatMessageLoaded: () => true, isGenerating: () => generating,
+        getActiveChatRevisionKey: () => 'chat', captureMessageEditChatIdentity: () => ({}),
+        setTimeout: callback => (timer = callback), clearTimeout: () => { timer = null; },
+        CHAT_SAVE_RESULT: { SAVED: 'saved', FAILED: 'failed' },
+        saveMessageUpdateByUuid: async target => { writes.push(target.mes); return 'saved'; },
+        deferAuthoritativeReloadAfterMessageEdit: () => false,
+    });
+    vm.runInContext([
+        source.slice(source.indexOf('const SQLITE_AUTO_EDIT_SAVE_DELAY'), source.indexOf('function messageEditAuto(')),
+        source.slice(source.indexOf('export function captureMessageTarget('), source.indexOf('export function applyMessageExtensionChange(')),
+    ].join('\n').replaceAll('export ', ''), context);
+
+    assert.equal(context.canUpdateStoredMessage(0, message), false);
+    context.scheduleSqliteAutoEditSave(message);
+    timer();
+    assert.deepEqual(writes, ['first edit']);
+
+    generating = false;
+    message.mes = 'second edit';
+    context.scheduleSqliteAutoEditSave(message);
+    generating = true;
+    assert.equal(await context.flushPendingSqliteMessageUpdateSave(), 'saved');
+    assert.equal(timer, null);
+    assert.deepEqual(writes, ['first edit', 'second edit']);
+
+    context.scheduleSqliteAutoEditSave(message);
+    context.pendingStreamingSqliteMutation = { messageUuid: message.aikobots_message_uuid };
+    assert.equal(await context.flushPendingSqliteMessageUpdateSave(), 'failed');
+    context.pendingStreamingSqliteMutation = null;
+    context.scheduleSqliteAutoEditSave(message);
+    context.chat[0] = { ...message };
+    assert.equal(await context.flushPendingSqliteMessageUpdateSave(), 'failed');
+    assert.equal(writes.length, 2);
+});
+
 test('reasoning autosave retains ordinary swipe protection and flushes a different pending message', async () => {
     const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
     const start = source.indexOf('const SQLITE_AUTO_EDIT_SAVE_DELAY');

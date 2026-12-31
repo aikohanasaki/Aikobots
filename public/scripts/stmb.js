@@ -10156,7 +10156,7 @@ async function maybePromptAutoConsolidation(minTargetTier, options = {}) {
 
             const state = getStmbState(sceneContext);
             const promptKey = `${targetTier}:${eligibleCount}`;
-            if (state.autoConsolidationLastPromptKey === promptKey) return;
+            if (state.autoConsolidationLastPromptKey === promptKey) continue;
             state.autoConsolidationLastPromptKey = promptKey;
 
             const shouldOpen = await showAutoConsolidationPromptPopup({

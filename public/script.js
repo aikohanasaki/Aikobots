@@ -15920,7 +15920,8 @@ export function scheduleSqliteAutoEditSave(message, editContext = {}) {
         message,
         ...editContext,
         chatIdentity: captureMessageEditChatIdentity(),
-        current: previous?.message === message ? previous.current : captureMessageTarget(chat.indexOf(message), message),
+        // Quiet generation and generation startup can overlap an edit to an already stored message.
+        current: previous?.message === message ? previous.current : captureMessageTarget(chat.indexOf(message), message, { persistedReply: true }),
     };
     if (sqliteAutoEditSaveTimer) {
         clearTimeout(sqliteAutoEditSaveTimer);

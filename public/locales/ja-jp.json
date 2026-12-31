@@ -12,7 +12,7 @@
     "Google reached the output limit. Use Continue for more.": "Google の出力上限に達しました。「続ける」で続きを生成できます。",
     "Partial reply. Use Continue for more.": "回答は途中です。「続ける」で続きを生成できます。",
     "Google requires additional input.": "Google が追加の入力を求めています。",
-    "Google has not confirmed cancellation. Check My Generation Jobs.": "Google のキャンセル確認が取れていません。生成ジョブ一覧をご確認ください。",
+    "Google has not confirmed cancellation. Check My Generation Jobs.": "Google のキャンセル確認が取れていません。自分の生成ジョブをご確認ください。",
     "Recovery paused. Google may still be generating and billing.": "復旧は一時停止中です。Google で生成と課金が続いている可能性があります。",
     "Google: awaiting acceptance": "Google：受付待ち",
     "Google: foreground": "Google：フォアグラウンド",
