@@ -789,17 +789,13 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
             }
             if (isLorebookLoading) return false;
 
-            const currentTier = Number(popupDialog.querySelector('#stmb-summary-tier')?.value ?? targetTier);
-            const config = getTierConfig(currentTier);
+            const requiredMin = commitRequiredMin();
             const selectedCount = Array.from(popupDialog.querySelectorAll('.stmb-summary-source-item') || [])
                 .filter(input => input.checked)
                 .length;
-            const requiredMin = normalizeSummaryMinChildren(
-                popupDialog.querySelector('#stmb-summary-required-min')?.value,
-                config.requiredMin ?? data?.requiredMin ?? 5,
-            );
 
             if (selectedCount < requiredMin) {
+                const config = getActiveTierConfig();
                 toastr.error(t`Select at least ${requiredMin} ${String(config.sourcePlural || 'source entries').toLowerCase()} before running consolidation`, 'STMB');
                 return false;
             }
@@ -824,6 +820,16 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
     const dialog = popup.dlg;
     const getCurrentTier = () => Number(dialog?.querySelector('#stmb-summary-tier')?.value ?? targetTier);
     const getActiveTierConfig = () => getTierConfig(getCurrentTier());
+    const requiredInput = dialog?.querySelector('#stmb-summary-required-min');
+    const readRequiredMin = () => normalizeSummaryMinChildren(requiredInput?.value, getActiveTierConfig().requiredMin ?? data?.requiredMin ?? 5);
+    /** Write the normalized minimum only on blur or submission so edits can temporarily be empty. */
+    const commitRequiredMin = () => {
+        const requiredMin = readRequiredMin();
+        if (requiredInput) {
+            requiredInput.value = String(requiredMin);
+        }
+        return requiredMin;
+    };
     const getCurrentPresetKey = () => String(dialog?.querySelector('#stmb-summary-preset')?.value || data?.defaultPresetKey || 'arc_default');
     const syncEffectivePrompt = () => {
         const promptEl = dialog?.querySelector('#stmb-summary-effective-prompt');
@@ -845,10 +851,9 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         if (typeof data?.onPersist !== 'function') {
             return null;
         }
-        const activeConfig = getActiveTierConfig();
         const payload = {
             targetTier: getCurrentTier(),
-            requiredMin: normalizeSummaryMinChildren(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
+            requiredMin: readRequiredMin(),
             summaryEntrySettings: readSummaryEntrySettings(),
         };
         data.onPersist(payload);
@@ -863,17 +868,13 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
     };
     const renderTierState = ({ preserveSelection = false } = {}) => {
         const config = getActiveTierConfig();
-        const requiredInput = dialog?.querySelector('#stmb-summary-required-min');
+        const requiredMin = readRequiredMin();
         const listEl = dialog?.querySelector('#stmb-summary-source-list');
         const tipEl = dialog?.querySelector('#stmb-summary-tip');
         const statusEl = dialog?.querySelector('#stmb-summary-lock-status');
         const selectedBefore = preserveSelection
             ? new Set(Array.from(dialog?.querySelectorAll('.stmb-summary-source-item') || []).filter(input => input.checked).map(input => String(input.value)))
             : null;
-        const requiredMin = normalizeSummaryMinChildren(requiredInput?.value, config.requiredMin ?? data?.requiredMin ?? 5);
-        if (requiredInput) {
-            requiredInput.value = String(requiredMin);
-        }
 
         if (tipEl) {
             tipEl.textContent = t`Tip: uncheck ${String(config.sourcePlural || 'source entries').toLowerCase()} that should not be included.`;
@@ -955,15 +956,17 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
 
     dialog?.querySelector('#stmb-summary-tier')?.addEventListener('change', () => {
         const config = getActiveTierConfig();
-        const requiredInput = dialog?.querySelector('#stmb-summary-required-min');
         if (requiredInput) {
             requiredInput.value = String(config.requiredMin ?? data?.requiredMin ?? 5);
         }
         renderTierState();
         persistSelections();
     });
-    dialog?.querySelector('#stmb-summary-required-min')?.addEventListener('input', () => {
+    requiredInput?.addEventListener('input', () => {
         renderTierState({ preserveSelection: true });
+    });
+    requiredInput?.addEventListener('blur', () => {
+        commitRequiredMin();
         persistSelections();
     });
     dialog?.querySelector('#stmb-summary-select-all')?.addEventListener('click', event => {
@@ -1024,7 +1027,6 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         return { action: 'cancel' };
     }
 
-    const activeConfig = getActiveTierConfig();
     const selectedEntryIds = Array.from(dialog?.querySelectorAll('.stmb-summary-source-item') || [])
         .filter(input => input.checked)
         .map(input => String(input.value));
@@ -1035,7 +1037,7 @@ export async function showSummaryConsolidationOptionsPopup(data = {}) {
         targetTier: getCurrentTier(),
         presetKey: getCurrentPresetKey(),
         promptText: getSelectedPresetPromptText(getCurrentPresetKey()),
-        requiredMin: normalizeSummaryMinChildren(dialog?.querySelector('#stmb-summary-required-min')?.value, activeConfig.requiredMin ?? data?.requiredMin ?? 5),
+        requiredMin: readRequiredMin(),
         maxItemsPerPass: readInt(dialog?.querySelector('#stmb-summary-max-items-per-pass')?.value, data?.maxItemsPerPass ?? 15),
         tokenTarget: readInt(dialog?.querySelector('#stmb-summary-token-target')?.value, data?.tokenTarget ?? 30000),
         maxPasses: readInt(dialog?.querySelector('#stmb-summary-max-passes')?.value, data?.maxPasses ?? 10),

@@ -19,6 +19,55 @@ test('tier selection rejects invalid values and preserves ascending opt-in order
     assert.equal(summaries.normalizeSummaryMinChildren(undefined), 5);
 });
 
+test('consolidation previews the draft minimum and commits it on blur or submit', async () => {
+    const popups = fs.readFileSync(new URL('../public/scripts/stmb-popups.js', import.meta.url), 'utf8');
+    const fn = popups.match(/async function showSummaryConsolidationOptionsPopup\([\s\S]*?^}$/m)[0];
+    const input = Object.assign(new EventTarget(), { value: '5' });
+    const saved = [];
+    const show = vm.runInNewContext(`(${fn})`, {
+        normalizeSummaryMinChildren: summaries.normalizeSummaryMinChildren,
+        escapeHtml: String, translate: String, DOMPurify: { sanitize: String },
+        POPUP_TYPE: { TEXT: 1 }, POPUP_RESULT: { AFFIRMATIVE: 1 },
+        Popup: class {
+            constructor(html, type, value, options) {
+                this.options = options;
+                this.okButton = { style: {} };
+                this.dlg = Object.assign(new EventTarget(), {
+                    querySelector: selector => selector === '#stmb-summary-required-min' ? input : null,
+                    querySelectorAll: () => [{ checked: true, value: '1' }, { checked: true, value: '2' }],
+                });
+            }
+            show() {
+                assert.equal(this.okButton.disabled, true);
+                input.value = '';
+                input.dispatchEvent(new Event('input'));
+                assert.equal(input.value, '');
+                input.value += '2';
+                input.dispatchEvent(new Event('input'));
+                assert.equal(input.value, '2');
+                assert.equal(this.okButton.disabled, false);
+                assert.deepEqual(saved, []);
+                input.value = '2.5';
+                input.dispatchEvent(new Event('input'));
+                assert.equal(input.value, '2.5');
+                input.dispatchEvent(new Event('blur'));
+                assert.equal(input.value, '2');
+                assert.deepEqual(saved, [2]);
+                input.value = '';
+                input.dispatchEvent(new Event('input'));
+                this.result = 1;
+                assert.equal(this.options.onClosing(this), true);
+                assert.equal(input.value, '1');
+                this.options.onClose();
+                return this.result;
+            }
+        },
+    });
+    const result = await show({ onPersist: payload => saved.push(payload.requiredMin) });
+    assert.equal(result.requiredMin, 1);
+    assert.deepEqual(saved, [2, 1]);
+});
+
 test('all target selectors have intact translations and only Cosmogony has no implicit parent', () => {
     for (const locale of ['de-de', 'fr-fr', 'ja-jp', 'pt-pt', 'ru-ru']) {
         const labels = JSON.parse(fs.readFileSync(new URL(`../public/locales/${locale}.json`, import.meta.url), 'utf8'));
