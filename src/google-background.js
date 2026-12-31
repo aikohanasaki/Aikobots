@@ -34,6 +34,27 @@ function savedParts(id, handle) {
     }
 }
 
+/** Use the same text blocks and single trailing signature for step starts and recovered steps. */
+function streamParts(steps) {
+    const parts = [];
+    for (const step of steps) {
+        const thought = step.type === 'thought';
+        if (!thought && step.type !== 'model_output') return null;
+        const flags = thought ? { thought: true } : {};
+        const content = (thought ? step.summary : step.content) ?? [];
+        if (!Array.isArray(content) || (thought ? step.content : step.summary)?.length) return null;
+        for (const item of content) {
+            if (item?.type !== 'text' || typeof item.text !== 'string') return null;
+            if (item.text) parts.push({ text: item.text, ...flags });
+        }
+        if (step.signature) {
+            if (typeof step.signature !== 'string') return null;
+            parts.push({ text: '', ...flags, thoughtSignature: step.signature });
+        }
+    }
+    return parts;
+}
+
 /** Match the exact streamed prefix, including thought transitions and signatures. */
 export function missingGoogleParts(saved, complete) {
     const remainder = complete.map(part => ({ ...part }));
@@ -50,7 +71,8 @@ export function missingGoogleParts(saved, complete) {
             if (!next.text && !next.thoughtSignature) remainder.shift();
         }
         if (part.thoughtSignature) {
-            if (remainder[0]?.text !== '' || remainder[0]?.thoughtSignature !== part.thoughtSignature) return null;
+            const next = remainder[0];
+            if (next?.text !== '' || !!next.thought !== !!part.thought || next.thoughtSignature !== part.thoughtSignature) return null;
             remainder.shift();
         }
     }
@@ -176,10 +198,10 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
         const raw = interaction.steps || [];
         const steps = raw.slice(raw.findLastIndex(step => step.type === 'user_input') + 1)
             .filter(step => ['model_output', 'thought'].includes(step.type));
-        const reply = fromGoogleInteraction({ steps, usage: interaction.usage });
-        let parts = reply.responseContent.parts;
-        if (!parts.length && (streamed || status === 'requires_action' || status === 'failed')) parts = saved;
-        const suffix = missingGoogleParts(saved, parts);
+        const reply = job.stream ? null : fromGoogleInteraction({ steps, usage: interaction.usage });
+        let parts = job.stream ? streamParts(steps) : reply.responseContent.parts;
+        if (parts?.length === 0 && (streamed || status === 'requires_action' || status === 'failed')) parts = saved;
+        const suffix = parts && missingGoogleParts(saved, parts);
         if (!suffix || parts.some(part => typeof part.text !== 'string')) {
             defer('mismatch');
             return true;
@@ -241,16 +263,21 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                 if (event.event_type === 'step.start') {
                     changes.index = event.index;
                     changes.type = ['model_output', 'thought'].includes(event.step?.type) ? event.step.type : null;
-                    if (event.step?.content?.length || event.step?.summary?.length) return false;
+                    if (changes.type) {
+                        const parts = streamParts([event.step]);
+                        if (!parts) return false;
+                        for (const part of parts) blocks.push(output([part]));
+                    } else if (event.step?.content?.length || event.step?.summary?.length) return false;
                 } else if (event.event_type === 'step.delta') {
                     if (event.index !== job.index) return false;
                     const delta = event.delta;
                     const text = delta?.text ?? delta?.content?.text;
+                    const flags = job.type === 'thought' ? { thought: true } : {};
                     if (job.type && typeof text === 'string' && text) {
-                        blocks.push(output([{ text, ...(job.type === 'thought' ? { thought: true } : {}) }]));
+                        blocks.push(output([{ text, ...flags }]));
                     }
-                    if (job.type === 'model_output' && delta?.type === 'thought_signature' && typeof delta.signature === 'string') {
-                        blocks.push(output([{ text: '', thoughtSignature: delta.signature }]));
+                    if (job.type && delta?.type === 'thought_signature' && typeof delta.signature === 'string' && delta.signature) {
+                        blocks.push(output([{ text: '', ...flags, thoughtSignature: delta.signature }]));
                     }
                 } else if (event.event_type === 'step.stop') {
                     changes.type = null;
@@ -361,7 +388,7 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                     const interaction = await response.json();
                     if (finish(interaction)) return;
                     if (manual) {
-                        defer(job.status === 'requires_action' ? 'requires_action' : 'in_progress');
+                        defer(interaction.status);
                         return;
                     }
                     if (job.stream && job.mode === 'background' && job.cursor && !job.noResume) {

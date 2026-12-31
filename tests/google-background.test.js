@@ -72,6 +72,74 @@ it('recovers a disconnected stream from the same ID and publishes the exact suff
     expect(JSON.stringify(events).includes('synthetic-private')).toBe(false);
 });
 
+it('resumes from initial text and publishes each summary and answer part once', async () => {
+    const start = { event_type: 'step.start', event_id: 'first/start', index: 0, step: {
+        type: 'thought', summary: [{ type: 'text', text: 'R' }],
+    } };
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created }, start,
+    )).mockResolvedValueOnce(json(created)).mockResolvedValueOnce(stream(
+        start,
+        { event_type: 'step.delta', index: 0, delta: { type: 'thought_summary', content: { type: 'text', text: 'S' } } },
+        { event_type: 'step.stop', index: 0 },
+        { event_type: 'step.start', index: 1, step: { type: 'model_output', content: [
+            { type: 'text', text: 'He' }, { type: 'text', text: 'l' },
+        ] } },
+        { event_type: 'step.delta', index: 1, delta: { text: 'lo' } },
+        { event_type: 'interaction.completed', interaction: { ...created, status: 'completed' } },
+    ));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl, wait: async () => {} });
+    expect(fetchImpl.mock.calls[2][0]).toContain('last_event_id=first%2Fstart');
+    expect(current()).toMatchObject({ state: 'completed', lastEventSequence: 6 });
+    const { events } = getGenerationEventsAfter(id, handle, 0);
+    expect(events.slice(0, -1).map(e => JSON.parse(e.eventBlock.slice(6)).candidates[0].content.parts)).toEqual([
+        [{ text: 'R', thought: true }], [{ text: 'S', thought: true }], [{ text: 'He' }], [{ text: 'l' }], [{ text: 'lo' }],
+    ]);
+});
+
+it.each([
+    { type: 'user_input', content: [{ type: 'text', text: 'synthetic-private' }] },
+    { type: 'model_output', content: [{ type: 'text', text: 'partial' }, { type: 'image' }] },
+])('falls back without checkpointing unsupported initial content (case %#)', async step => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', index: 0, step, event_id: 'unsupported' },
+        { event_type: 'interaction.completed', interaction: { ...created, status: 'completed' } },
+    )).mockResolvedValueOnce(json(completed));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl });
+    expect(current()).toMatchObject({ state: 'completed', lastEventSequence: 2 });
+    const { events } = getGenerationEventsAfter(id, handle, 0);
+    expect(events.map(e => e.eventBlock)).toEqual([expect.stringContaining('"Hello"'), 'data: [DONE]']);
+});
+
+it.each([[], ['R'], ['R', 'S']])('matches a signed thought before recovering just the answer suffix (case %#)', async (...texts) => {
+    const summary = texts.map(text => ({ type: 'text', text }));
+    const thought = { type: 'thought', summary, signature: 'dummy' };
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
+        { event_type: 'interaction.created', interaction: created },
+        { event_type: 'step.start', index: 0, step: { type: 'thought' } },
+        ...summary.map(content => ({ event_type: 'step.delta', index: 0, delta: { type: 'thought_summary', content } })),
+        { event_type: 'step.delta', index: 0, delta: { type: 'thought_signature', signature: thought.signature } },
+        { event_type: 'step.stop', index: 0 },
+        { event_type: 'step.start', index: 1, step: { type: 'model_output' } },
+        { event_type: 'step.delta', index: 1, delta: { text: 'Hel' } },
+    )).mockResolvedValueOnce(json({ ...completed, steps: [thought, completed.steps[1]] }));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, fetchImpl });
+    expect(current().state).toBe('completed');
+    const { events } = getGenerationEventsAfter(id, handle, 0);
+    expect(events.slice(0, -1).map(e => JSON.parse(e.eventBlock.slice(6)).candidates[0].content.parts[0])).toEqual([
+        ...texts.map(text => ({ text, thought: true })),
+        { text: '', thought: true, thoughtSignature: thought.signature }, { text: 'Hel' }, { text: 'lo' },
+    ]);
+});
+
+it('rejects changed or misplaced signatures and accepts a previously combined signed part', () => {
+    const signature = { text: '', thought: true, thoughtSignature: 'dummy' };
+    expect(missingGoogleParts([signature], [{ ...signature, thoughtSignature: 'different' }])).toBeNull();
+    expect(missingGoogleParts([signature], [{ ...signature, thought: false }])).toBeNull();
+    expect(missingGoogleParts([{ ...signature, text: 'R' }], [{ text: 'R', thought: true }, signature])).toEqual([]);
+});
+
 it.each([
     ['failed', 'model_output', 'unfinished', true],
     ['failed', 'model_output', '   ', undefined],
@@ -121,6 +189,7 @@ it.each([false, true])('reconciles paused output across restart and manual check
     };
     const answer = text => ({ ...paused, steps: [{ type: 'model_output', content: [{ type: 'text', text }] }] });
     expect((await check(paused)).google.status).toBe('requires_action');
+    expect(await check(created)).toMatchObject({ state: 'deferred', google: { status: 'in_progress', canCheck: true } });
     expect((await check(answer('Hello world'))).google.status).toBe('requires_action');
     for (const text of ['Hello', 'Different']) {
         const job = await check({ ...answer(text), status: 'failed' });
