@@ -286,10 +286,14 @@ test('a local change during the server read prevents replacement and asks for an
     assert.equal(warnings, 1);
 });
 
-test('deferred chat saves retain options and resume once for both queue entry points', async () => {
+function loadChatSaveQueue(context) {
     const source = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
     const start = source.indexOf('async function drainChatSaveQueue()');
     const end = source.indexOf(' * Saves the chat to the server.', start);
+    vm.runInContext(source.slice(start, end).replace('export async function', 'async function').replace(/\/\*\*\s*$/, ''), context);
+}
+
+test('deferred chat saves retain options and resume once for both queue entry points', async () => {
     for (const swipe of [true, false]) {
         for (const immediate of [true, false]) {
             const writes = [];
@@ -302,7 +306,7 @@ test('deferred chat saves retain options and resume once for both queue entry po
                 streaming: !swipe, isPendingStreamingSqliteMutationActive: () => context.streaming,
                 saveChatOnce: async options => { writes.push(options); return 'saved'; },
             });
-            vm.runInContext(source.slice(start, end).replace('export async function', 'async function').replace(/\/\*\*\s*$/, ''), context);
+            loadChatSaveQueue(context);
             assert.equal(await context.saveChatConditional({ immediate, forceFull: true }), 'deferred');
             assert.equal(context.chatSaveDirty, true);
             assert.equal(writes.length, 0);
@@ -315,6 +319,101 @@ test('deferred chat saves retain options and resume once for both queue entry po
             assert.equal(writes[0].forceFull, true);
             assert.equal(context.chatSaveDirty, false);
         }
+    }
+});
+
+/** Exercise /addswipe with the real swipe synchronization and reload guard. */
+async function createAddSwipeContext(message, sqlite) {
+    const identities = await import('../public/scripts/chat-identities.js');
+    const commands = fs.readFileSync(new URL('../public/scripts/slash-commands.js', import.meta.url), 'utf8');
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const context = vm.createContext({
+        ...identities, structuredClone, chat: [message], chat_metadata: { tainted: true },
+        CHAT_SAVE_RESULT: { SAVED: 'saved', DEFERRED: 'deferred', FAILED: 'failed' },
+        isCurrentChatSqlite: () => sqlite, isSwipingAllowed: () => true, canUpdateStoredMessage: () => true,
+        uuidv4: () => crypto.randomUUID(), getMessageTimeStamp: () => 'now', extractMessageBias: () => null,
+        sanitizeChatExtraForSwipeInfo: extra => extra, isTrueBoolean: value => value === 'true',
+        isChatSynchronized: () => true, deferChatReloadForMessageEdit: () => false, resumeChatRecovery() {},
+        reloadChatMutex: { update: async () => assert.fail('unexpected full reload') },
+    });
+    const section = (start, end) => script.slice(script.indexOf(start), script.indexOf(end, script.indexOf(start))).replaceAll('export ', '');
+    vm.runInContext([
+        commands.slice(commands.indexOf('async function addSwipeCallback('), commands.indexOf('async function deleteSwipeCallback(')),
+        section('function createSwipeInfoExtra(', 'function normalizeTimedWorldInfoState('),
+        section('export function syncMesToSwipe(', ' * Applies model-provided reasoning blocks').replace(/\/\*\*\s*$/, ''),
+        section('export async function reloadCurrentChat(', '/**'),
+    ].join('\n'), context);
+    return context;
+}
+
+test('/addswipe returns the ID and refreshes a deferred swipe without clearing the pending save', async () => {
+    const message = { mes: 'original', extra: {} };
+    const context = await createAddSwipeContext(message, false);
+    const writes = [];
+    const renders = [];
+    Object.assign(context, {
+        setTimeout, clearTimeout, CHAT_SAVE_QUEUE_COALESCE_TIMEOUT: 1,
+        chatSaveQueuePromise: null, chatSaveQueueTimer: null, chatSaveRequestOptions: {},
+        SWIPE_STATE: { SWIPING: 1 }, swipeState: 1, isPendingStreamingSqliteMutationActive: () => false,
+        saveChatOnce: async () => { writes.push([...message.swipes]); return 'saved'; },
+        addOneMessage: (target, options) => renders.push([options.type, options.forceId, target.mes, target.swipe_id]),
+        updateSwipeCounter: id => renders.push(['counter', id, message.swipes.length]),
+    });
+    loadChatSaveQueue(context);
+    assert.equal(await context.addSwipeCallback({}, 'alternate'), '1');
+    assert.equal(message.mes, 'original');
+    assert.equal(await context.addSwipeCallback({ switch: 'true' }, 'new'), '2');
+    assert.deepEqual(renders, [['counter', 0, 2], ['swipe', 0, 'new', 2], ['counter', 0, 3]]);
+    assert.equal(context.chatSaveDirty, true);
+    assert.deepEqual(writes, []);
+    context.swipeState = 0;
+    context.resumeChatSaveAfterSwipeGeneration();
+    await context.chatSaveQueuePromise;
+    assert.deepEqual(writes, [['original', 'alternate', 'new']]);
+});
+
+test('/addswipe reloads after a completed save on either backend', async () => {
+    for (const sqlite of [true, false]) {
+        const context = await createAddSwipeContext({ mes: 'original', extra: {} }, sqlite);
+        let reloads = 0;
+        context[sqlite ? 'saveSingleMessageMutation' : 'saveChatConditional'] = async () => 'saved';
+        context.reloadChatMutex.update = async () => { reloads++; };
+        assert.equal(await context.addSwipeCallback({ switch: 'true' }, 'new'), '1');
+        assert.equal(context.chat[0].mes, 'new');
+        assert.equal(reloads, 1);
+    }
+});
+
+test('/addswipe restores the original SQLite message on failure, including missing swipe fields', async () => {
+    for (const selected of ['false', 'true']) {
+        for (const message of [
+            { mes: 'original', extra: { note: 'keep' } },
+            { mes: 'original', swipe_id: 0, swipes: ['original'], swipe_info: [{ aikobots_swipe_uuid: crypto.randomUUID() }], extra: {} },
+        ]) {
+            const original = structuredClone(message);
+            const context = await createAddSwipeContext(message, true);
+            context.saveSingleMessageMutation = async (id, target) => {
+                assert.equal(target, context.chat[id]);
+                assert.equal(target.swipes[1], 'new');
+                assert.equal(target.mes, selected === 'true' ? 'new' : 'original');
+                return 'failed';
+            };
+            assert.equal(await context.addSwipeCallback({ switch: selected }, 'new'), '');
+            assert.deepEqual(context.chat[0], original);
+        }
+    }
+});
+
+test('/addswipe does not roll back a newer edit or replacement on late SQLite failure', async () => {
+    for (const replace of [false, true]) {
+        const context = await createAddSwipeContext({ mes: 'original', extra: {} }, true);
+        context.saveSingleMessageMutation = async (id, target) => {
+            if (replace) context.chat[id] = { mes: 'newer' };
+            else target.mes = 'newer';
+            return 'failed';
+        };
+        assert.equal(await context.addSwipeCallback({ switch: 'true' }, 'new'), '');
+        assert.equal(context.chat[0].mes, 'newer');
     }
 });
 

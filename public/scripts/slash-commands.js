@@ -3657,7 +3657,8 @@ async function echoCallback(args, value) {
  * @param {string} value - The swipe text to add (unnamed argument)
  */
 async function addSwipeCallback(args, value) {
-    const lastMessage = chat[chat.length - 1];
+    const messageId = chat.length - 1;
+    const lastMessage = chat[messageId];
 
     if (!lastMessage) {
         toastr.warning(t`No messages to add swipes to.`);
@@ -3680,7 +3681,8 @@ async function addSwipeCallback(args, value) {
     }
 
     const sqlite = isCurrentChatSqlite();
-    if (sqlite && (!isSwipingAllowed() || !canUpdateStoredMessage(chat.length - 1, lastMessage))) return '';
+    if (sqlite && (!isSwipingAllowed() || !canUpdateStoredMessage(messageId, lastMessage))) return '';
+    const beforeAdd = sqlite ? structuredClone(lastMessage) : null;
     if (!Array.isArray(lastMessage.swipes)) {
         lastMessage.swipes = [lastMessage.mes];
         lastMessage.swipe_info = sqlite ? [{ [AIKOBOTS_SWIPE_UUID_KEY]: uuidv4() }] : [{}];
@@ -3710,7 +3712,7 @@ async function addSwipeCallback(args, value) {
     if (isTrueBoolean(args.switch)) {
         // Make sure ad-hoc changes to extras are saved before swiping away
         if (sqlite) {
-            syncSwipeToMes(chat.length - 1, newSwipeId);
+            syncSwipeToMes(messageId, newSwipeId);
         } else {
             syncMesToSwipe();
             lastMessage.swipe_id = newSwipeId;
@@ -3719,9 +3721,18 @@ async function addSwipeCallback(args, value) {
         }
     }
 
-    const result = sqlite ? await saveSingleMessageMutation(chat.length - 1, lastMessage) : await saveChatConditional();
-    if (result !== CHAT_SAVE_RESULT.SAVED) return '';
-    await reloadCurrentChat();
+    const submitted = sqlite ? JSON.stringify(lastMessage) : null;
+    const result = sqlite ? await saveSingleMessageMutation(messageId, lastMessage) : await saveChatConditional();
+    if (result === CHAT_SAVE_RESULT.FAILED) {
+        // Leave newer edits to chat recovery if the message changed during the write.
+        if (sqlite && chat[messageId] === lastMessage && JSON.stringify(lastMessage) === submitted) {
+            chat[messageId] = beforeAdd;
+        }
+        return '';
+    }
+    await reloadCurrentChat(result === CHAT_SAVE_RESULT.DEFERRED
+        ? { deferredSwipe: { messageId, message: lastMessage, swipeId: newSwipeId } }
+        : undefined);
 
     return String(newSwipeId);
 }

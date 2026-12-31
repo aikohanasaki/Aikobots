@@ -7839,6 +7839,7 @@ export const reloadChatMutex = new SimpleMutex(reloadCurrentChatUnsafe);
 /**
  * Reloads the active chat unless an open edit requires the authoritative reload to be deferred.
  * @param {object} [options] Reload options accepted by reloadCurrentChatUnsafe.
+ * @param {{messageId: number, message: ChatMessage, swipeId: number}} [options.deferredSwipe] Added swipe to display locally while saving is blocked.
  * @returns {Promise<boolean|void>} True only when the authoritative chat was loaded successfully.
  */
 export async function reloadCurrentChat(options = {}) {
@@ -7848,6 +7849,16 @@ export async function reloadCurrentChat(options = {}) {
     }
 
     try {
+        // clearChat requires a completed save. A swipe can itself be waiting for this command.
+        if (options.deferredSwipe && (hasActiveSwipeOperation() || isPendingStreamingSqliteMutationActive())) {
+            const { messageId, message, swipeId } = options.deferredSwipe;
+            if (chat[messageId] !== message) return false;
+            if (message.swipe_id === swipeId) {
+                addOneMessage(message, { type: 'swipe', forceId: messageId, scroll: false, showSwipes: false });
+            }
+            await updateSwipeCounter(messageId);
+            return false;
+        }
         return await reloadChatMutex.update(options);
     } finally {
         resumeChatRecovery();
