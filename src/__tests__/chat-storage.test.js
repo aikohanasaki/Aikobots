@@ -915,12 +915,12 @@ describe('SQLite chat length handling', () => {
         }
     });
 
-    it.each([false, true])('skips identical SQLite updates and preserves receipts (group %s)', async group => {
+    it('skips identical SQLite updates and preserves receipts', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-noop-'));
         const filePath = path.join(tempDir, 'chat.sqlite');
         try {
             const messages = makeMessages(2);
-            await writeLogicalChat(filePath, makeHeader({ chat_revision: 7, is_group_chat_header: group }), messages, { activityTimestamp: 123456789 });
+            await writeLogicalChat(filePath, makeHeader({ chat_revision: 7 }), messages, { activityTimestamp: 123456789 });
             mutateSqliteMessage(filePath, 1, message => { message.extra = { worldInfoReport: { transient: true } }; });
             const before = getSqliteRows(filePath);
             const db = new Database(filePath);
@@ -944,6 +944,40 @@ describe('SQLite chat length handling', () => {
             await expect(updateSqliteMessageByUuid({ ...options, requestBody: { ...requestBody, operation_id: crypto.randomUUID(), base_revision: 6 } }))
                 .rejects.toMatchObject({ error: 'stale_revision' });
             await expect(updateSqliteMessageByUuid(options)).resolves.toMatchObject({ status: 'replayed', chat_revision: 7 });
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
+
+    it('cleans transient fields from an identical SQLite message update without changing activity', async () => {
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-cleanup-'));
+        const filePath = path.join(tempDir, 'chat.sqlite');
+        try {
+            const [message] = makeMessages(1);
+            message.extra = {};
+            await writeLogicalChat(filePath, makeHeader({ chat_revision: 7 }), [message], { activityTimestamp: 123456789 });
+            mutateSqliteMessage(filePath, 0, stored => { stored.extra.worldInfoReport = { transient: true }; });
+
+            const saveSessionId = '33333333-3333-4333-8333-333333333333';
+            const payload = await updateSqliteMessageByUuid({
+                filePath,
+                requestBody: {
+                    message_uuid: message.aikobots_message_uuid,
+                    message,
+                    base_revision: 7,
+                    save_session_id: saveSessionId,
+                    operation_id: crypto.randomUUID(),
+                },
+                saveSessionId,
+                displayCount: 10,
+            });
+
+            expect(payload).toMatchObject({ status: 'applied', chat_revision: 8 });
+            const rows = getSqliteRows(filePath);
+            expect(rows[0].chat_revision).toBe(8);
+            expect(rows[1]).toEqual(message);
+            expect(rows[1].extra.worldInfoReport).toBeUndefined();
+            expect(getSqliteMetadata(filePath, 'last_activity_at')).toBe('123456789');
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }

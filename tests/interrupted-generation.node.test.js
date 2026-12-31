@@ -1869,13 +1869,13 @@ test('closing a failed tab also clears its earlier empty 503s and preserves unce
     assert.deepEqual([...context.pausedGenerationRecoveries.keys()], ['other']);
 });
 
-test('tab closure and later saves preserve partial replies known to either recovery source', async () => {
+test('tab closure preserves partial replies and later saves supersede only failures without a partial reply', async () => {
     for (const active of [false, true]) {
-        for (const serverPartial of [false, true]) {
+        for (const [serverPartial, localPartial] of [[false, true], [true, false], [false, false]]) {
             const chatIdentity = { chatId: 'chat', groupId: 'group' };
             const failed = { state: 'failed', chatIdentity, createdAt: 1, generationId: 'older' };
             const server = { ...failed, hasPartialReply: serverPartial };
-            const local = { ...failed, hasPartialReply: !serverPartial };
+            const local = { ...failed, hasPartialReply: localPartial };
             const resolved = [];
             let current = active;
             const context = vm.createContext({
@@ -1895,12 +1895,18 @@ test('tab closure and later saves preserve partial replies known to either recov
                 declaration(script, 'function clearPausedGenerationRecovery('), declaration(script, 'async function closeChatWorkspaceTab('),
                 declaration(script, 'async function acknowledgeGenerationRecovery('),
             ].join('\n'), context);
-            await context.closeChatWorkspaceTab({ key: 'tab', ownerType: 'group', ownerId: 'group', chatId: 'chat' });
-            assert.deepEqual(resolved, []);
+            // Closing the tab would resolve an empty failure before the later save.
+            const hasPartialReply = serverPartial || localPartial;
+            if (hasPartialReply) {
+                await context.closeChatWorkspaceTab({ key: 'tab', ownerType: 'group', ownerId: 'group', chatId: 'chat' });
+                assert.deepEqual(resolved, []);
+            }
             context.latestGenerationRecoveries.push({ ...failed, state: 'completed', generationId: 'newer', createdAt: 2 });
             await context.acknowledgeGenerationRecovery('newer', { supersedeFailures: true });
-            assert.deepEqual(resolved, ['newer']);
-            await context.acknowledgeGenerationRecovery('older', { supersedeFailures: true });
+            if (hasPartialReply) {
+                assert.deepEqual(resolved, ['newer']);
+                await context.acknowledgeGenerationRecovery('older', { supersedeFailures: true });
+            }
             assert.deepEqual(resolved, ['newer', 'older']);
         }
     }

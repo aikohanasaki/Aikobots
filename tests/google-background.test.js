@@ -470,7 +470,7 @@ it('retains the remaining lookup retry budget across worker takeover', async () 
     const existing = claimGoogleJob(id, handle, Date.now() - 45000);
     await runGoogleJob({ id, handle, key: options.key, existing, fetchImpl });
     expect(fetchImpl.mock.calls.map(([, opts]) => opts.method)).toEqual(['POST', 'POST', 'GET', 'GET']);
-    expect(current().state).toBe('completed');
+    expect(current()).toMatchObject({ state: 'completed', googleRetry: { attempt: 2, limit: 2 } });
 });
 
 it('shares submission retries with explicit 503 stream failures before acceptance', async () => {
