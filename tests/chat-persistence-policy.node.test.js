@@ -505,6 +505,151 @@ test('translation joins an editor save and only persists changed post-save resul
     assert.deepEqual(saves, [0]);
 });
 
+/** Run the attachment handlers with the real selected-swipe synchronization and synthetic I/O. */
+function messageMediaContext(message, overrides) {
+    const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    const context = vm.createContext({
+        chat: [message], structuredClone, canUpdateStoredMessage: () => true,
+        captureMessageTarget: () => () => context.chat[0] === message,
+        CHAT_SAVE_RESULT: { SAVED: 'saved' }, SCROLL_BEHAVIOR: {}, event_types: {}, eventSource: { emit() {} },
+        MEDIA_DISPLAY: { GALLERY: 'gallery' }, SWIPE_DIRECTION: { LEFT: 'left', RIGHT: 'right' },
+        getMediaDisplay: () => 'gallery', getMediaIndex: target => target.extra.media_index ?? 0,
+        ...overrides,
+    });
+    vm.runInContext([
+        script.slice(script.indexOf('export function syncSelectedSwipeFields('), script.indexOf('export function captureMessageTarget(')).replace('export ', ''),
+        source.slice(source.indexOf('function embedMessageFile('), source.indexOf('export async function appendFileContent(')),
+        source.slice(source.indexOf('async function saveMessageMediaField('), source.indexOf('export async function deleteMediaFromServer(')),
+        source.slice(source.indexOf('async function onImageSwiped('), source.indexOf('export function initChatUtilities(')),
+    ].join('\n'), context);
+    return context;
+}
+
+/** Reuse one picker that fires change only when the selection changes. */
+function embedPickerContext(message, overrides) {
+    class HTMLInputElement {
+        value = '';
+        files = [{ name: 'retry.txt' }];
+    }
+    const input = new HTMLInputElement();
+    const picker = {
+        off() { return this; },
+        on(event, handler) { this.change = handler; return this; },
+        val(value) { input.value = value; return this; },
+        trigger() {
+            const name = input.files[0].name;
+            if (input.value === name) return;
+            input.value = name;
+            this.upload = this.change({ target: input });
+        },
+    };
+    const context = messageMediaContext(message, {
+        HTMLInputElement, $: () => picker, validateFile: () => true, appendMediaToMessage() {},
+        ...overrides,
+    });
+    context.embed = () => {
+        context.embedMessageFile(0, {});
+        return picker.upload;
+    };
+    return context;
+}
+
+test('embedding the same file retries after a failed save rolls back', async () => {
+    const message = { extra: { files: ['kept'] } };
+    let saves = 0;
+    const context = embedPickerContext(message, {
+        populateFileAttachment: async draft => {
+            draft.extra.files = ['uploaded'];
+            return true;
+        },
+        saveSingleMessageMutation: async () => ++saves === 1 ? 'failed' : 'saved',
+    });
+    await context.embed();
+    assert.deepEqual(message.extra.files, ['kept']);
+    await context.embed();
+    assert.equal(saves, 2);
+    assert.deepEqual(structuredClone(message.extra.files), ['kept', 'uploaded']);
+});
+
+test('embedding merges only new attachments after in-place removals and selection changes', async () => {
+    for (const addMedia of [false, true]) {
+        const extra = { files: ['removed', 'kept'], media: ['removed', 'first', 'second'], media_index: 0, inline_image: true };
+        const message = { extra, swipe_id: 0, swipe_info: [{ extra: structuredClone(extra) }] };
+        const context = embedPickerContext(message, {
+            populateFileAttachment: async draft => {
+                extra.files.splice(0, 1);
+                extra.media.splice(0, 1);
+                extra.media_index = 1;
+                extra.inline_image = false;
+                context.syncSelectedSwipeFields(message, ['files', 'media', 'media_index', 'inline_image']);
+                (draft.extra.files ??= []).push('uploaded');
+                if (addMedia) {
+                    (draft.extra.media ??= []).push('new');
+                    draft.extra.media_index = draft.extra.media.length - 1;
+                    draft.extra.inline_image = true;
+                }
+                return true;
+            },
+            saveSingleMessageMutation: async () => 'saved',
+        });
+        await context.embed();
+        assert.deepEqual(structuredClone(message.extra), {
+            files: ['kept', 'uploaded'], media: addMedia ? ['first', 'second', 'new'] : ['first', 'second'],
+            media_index: addMedia ? 2 : 1, inline_image: addMedia,
+        });
+        assert.deepEqual(message.swipe_info[0].extra, structuredClone(message.extra));
+    }
+});
+
+test('media controls restore failed and deferred changes, including absent overrides, on the selected swipe', async () => {
+    const element = { find: () => ({ hasClass: () => false }) };
+    const overrides = { media_display: 'gallery', media_index: 0 };
+    for (const result of ['failed', 'deferred', 'saved']) {
+        for (const [initial, swipeInitial] of [[overrides, overrides], [{}, {}], [{}, overrides]]) {
+            const extra = { media: ['first', 'second'], ...initial };
+            const message = { extra, swipe_id: 0, swipe_info: [{ extra: { ...swipeInitial } }] };
+            const before = structuredClone(extra);
+            const renders = [];
+            const context = messageMediaContext(message, {
+                saveSingleMessageMutation: async () => result, appendMediaToMessage: () => renders.push(true),
+            });
+            await context.onImageSwiped(0, element, 'right');
+            await context.switchMessageMediaDisplay(0, element, 'list');
+            const changed = { media_display: 'list', media_index: 1 };
+            assert.deepEqual(message.extra, result === 'saved' ? { ...before, ...changed } : before);
+            assert.deepEqual(message.swipe_info[0].extra, result === 'saved' && swipeInitial === overrides ? changed : swipeInitial);
+            assert.equal(renders.length, result === 'saved' ? 2 : 0);
+        }
+    }
+});
+
+test('failed gallery saves preserve generated media and newer selections', async () => {
+    const extra = { media: ['first', 'second'], media_index: 1 };
+    const message = { extra, swipe_id: 0, swipe_info: [{ extra: structuredClone(extra) }] };
+    const context = messageMediaContext(message, {
+        eventSource: { emit() {
+            extra.media.push('generated');
+            extra.media_index = 2;
+            context.syncSelectedSwipeFields(message, ['media', 'media_index']);
+        } },
+        saveSingleMessageMutation: async () => 'failed',
+    });
+    const element = { find: () => ({ hasClass: () => false }) };
+    await context.onImageSwiped(0, element, 'right');
+    assert.equal(extra.media_index, 2);
+    assert.deepEqual(message.swipe_info[0].extra, extra);
+    context.eventSource.emit = () => {};
+    context.saveSingleMessageMutation = async () => {
+        extra.media_index = 1;
+        context.syncSelectedSwipeFields(message, ['media_index']);
+        return 'failed';
+    };
+    await context.onImageSwiped(0, element, 'right');
+    assert.equal(extra.media_index, 1);
+    assert.deepEqual(message.swipe_info[0].extra, extra);
+});
+
 test('file deletion requires a successful save but only rendering requires the original target', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/chats.js', import.meta.url), 'utf8');
     const start = source.indexOf('async function deleteMessageFile(');

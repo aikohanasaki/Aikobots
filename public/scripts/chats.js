@@ -1138,6 +1138,7 @@ function embedMessageFile(messageId, messageBlock) {
     $('#embed_file_input')
         .off('change')
         .on('change', parseAndUploadEmbed)
+        .val('')
         .trigger('click');
 
     async function parseAndUploadEmbed(/** @type {JQuery.ChangeEvent} */ e) {
@@ -1157,18 +1158,23 @@ function embedMessageFile(messageId, messageBlock) {
         const current = captureMessageTarget(messageId, message);
         if (!current()) return;
         const originalExtra = message.extra;
-        const draft = { extra: { ...originalExtra } };
-        if (originalExtra?.files) draft.extra.files = [...originalExtra.files];
-        if (originalExtra?.media) draft.extra.media = [...originalExtra.media];
+        const draft = { extra: {} };
         const populated = await populateFileAttachment(draft, 'embed_file_input', { resetInput: false });
         if (!populated || !current() || message.extra !== originalExtra) {
             return;
         }
-        // Preserve unrelated changes made while the upload was in progress.
-        const fields = ['files', 'media', 'media_index', 'inline_image'];
+        // Attachments can be removed in place while the upload is pending.
+        const fields = [];
         const updatedExtra = { ...originalExtra };
-        for (const field of fields) {
-            if (Object.hasOwn(draft.extra, field)) updatedExtra[field] = draft.extra[field];
+        if (draft.extra.files?.length) {
+            updatedExtra.files = [...(originalExtra?.files ?? []), ...draft.extra.files];
+            fields.push('files');
+        }
+        if (draft.extra.media?.length) {
+            updatedExtra.media = [...(originalExtra?.media ?? []), ...draft.extra.media];
+            updatedExtra.media_index = updatedExtra.media.length - 1;
+            updatedExtra.inline_image = draft.extra.inline_image;
+            fields.push('media', 'media_index', 'inline_image');
         }
         message.extra = updatedExtra;
         syncSelectedSwipeFields(message, fields);
@@ -1864,6 +1870,33 @@ async function deleteMessageMedia(messageId, mediaIndex, messageBlock) {
     }
 }
 
+/** Save a media control change and undo it only if it still belongs to this message and swipe. */
+async function saveMessageMediaField(messageId, message, field, value) {
+    const { extra, swipe_id: swipeId } = message;
+    const swipe = message.swipe_info?.[swipeId];
+    const hadField = Object.hasOwn(extra, field);
+    const previous = extra[field];
+    // Imported swipes can own a value even when the message has no override.
+    const swipeExtra = swipe?.extra;
+    const mirrored = swipeExtra && swipeExtra !== extra && Object.hasOwn(swipeExtra, field);
+    const previousSwipeValue = swipeExtra?.[field];
+    extra[field] = value;
+    syncSelectedSwipeFields(message, [field]);
+
+    const result = await saveSingleMessageMutation(messageId, message);
+    // A rejected save can already have put the chat into recovery, blocking new writes.
+    if (chat[messageId] !== message || message.extra !== extra || message.swipe_id !== swipeId
+        || message.swipe_info?.[swipeId] !== swipe || extra[field] !== value) return false;
+    if (result === CHAT_SAVE_RESULT.SAVED) return true;
+
+    if (hadField) extra[field] = previous;
+    else delete extra[field];
+    if (mirrored && swipe.extra === swipeExtra && swipeExtra[field] === value) {
+        swipeExtra[field] = previousSwipeValue;
+    }
+    return false;
+}
+
 /**
  * Switches the media display mode for a message.
  * @param {number} messageId Message ID
@@ -1889,9 +1922,7 @@ async function switchMessageMediaDisplay(messageId, messageBlock, targetDisplay)
     }
 
     if (!canUpdateStoredMessage(messageId, message)) return;
-    message.extra.media_display = targetDisplay;
-    syncSelectedSwipeFields(message, ['media_display']);
-    if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return;
+    if (!await saveMessageMediaField(messageId, message, 'media_display', targetDisplay)) return;
     appendMediaToMessage(message, messageBlock, SCROLL_BEHAVIOR.KEEP);
 }
 
@@ -2910,20 +2941,16 @@ async function onImageSwiped(messageId, element, direction) {
         return;
     }
 
-    // Switch to previous image or wrap around if at the beginning
+    let newIndex;
     if (direction === SWIPE_DIRECTION.LEFT) {
-        const newIndex = currentIndex === 0 ? media.length - 1 : currentIndex - 1;
-        message.extra.media_index = newIndex;
+        newIndex = currentIndex === 0 ? media.length - 1 : currentIndex - 1;
+    } else if (direction === SWIPE_DIRECTION.RIGHT) {
+        newIndex = currentIndex + 1 >= media.length ? 0 : currentIndex + 1;
+    } else {
+        return;
     }
 
-    // Switch to next image or generate a new one if at the end
-    if (direction === SWIPE_DIRECTION.RIGHT) {
-        const newIndex = currentIndex === media.length - 1 ? 0 : currentIndex + 1;
-        message.extra.media_index = newIndex >= media.length ? 0 : newIndex;
-    }
-
-    syncSelectedSwipeFields(message, ['media_index']);
-    if (await saveSingleMessageMutation(messageId, message) !== CHAT_SAVE_RESULT.SAVED) return;
+    if (!await saveMessageMediaField(messageId, message, 'media_index', newIndex)) return;
     appendMediaToMessage(message, element);
 }
 
