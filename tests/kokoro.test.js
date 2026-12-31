@@ -61,8 +61,8 @@ it('does not start playback if the session locks while reading the preview blob'
     expect(globalThis.Audio).not.toHaveBeenCalled();
 });
 
-it('rejects pending synthesis and initialization on session lock', async () => {
-    jest.useFakeTimers();
+/** Initialize the provider with a worker whose replies the test controls. */
+async function initializeProvider() {
     globalThis.Worker = class {
         postMessage = jest.fn();
         terminate = jest.fn();
@@ -73,6 +73,39 @@ it('rejects pending synthesis and initialization on session lock', async () => {
     const worker = provider.worker;
     worker.onmessage({ data: { action: 'initialized', success: true } });
     await started;
+    return { provider, worker };
+}
+
+it('rejects synthesis with the lock reason while the worker audio blob is being read', async () => {
+    const { provider, worker } = await initializeProvider();
+    const reading = Promise.withResolvers();
+    const conversion = Promise.withResolvers();
+    jest.spyOn(globalThis, 'fetch').mockResolvedValue({
+        blob: () => {
+            reading.resolve();
+            return conversion.promise;
+        },
+    });
+    const revoke = jest.spyOn(URL, 'revokeObjectURL');
+    const synthesis = provider.generateTts('Hello', 'af_heart').next();
+    const { requestId } = worker.postMessage.mock.lastCall[0].data;
+    const blobUrl = 'blob:synthetic-audio';
+    const handling = worker.onmessage({ data: { action: 'generatedTts', success: true, requestId, blobUrl } });
+    await reading.promise;
+
+    const reason = new Error('Session locked');
+    activeSessionDelivery.abort(reason);
+    await expect(synthesis).rejects.toBe(reason);
+    expect(provider.pendingRequests.size).toBe(0);
+
+    conversion.resolve(new Blob(['audio']));
+    await handling;
+    expect(revoke).toHaveBeenCalledWith(blobUrl);
+});
+
+it('rejects pending synthesis and initialization on session lock', async () => {
+    jest.useFakeTimers();
+    const { provider, worker } = await initializeProvider();
 
     const preview = provider.previewTtsVoice('af_heart');
     const synthesis = provider.generateTts('Hello', 'af_heart').next();

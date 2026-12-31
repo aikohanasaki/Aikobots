@@ -633,11 +633,15 @@ async function translateMessageEdit(messageId, options) {
     const message = chat[messageId];
 
     if (!options?.pendingSave && !canUpdateStoredMessage(messageId, message)) return;
+    const autoTranslate = shouldTranslate(message.is_user ? outgoingTypes : incomingTypes);
     let undo;
-    if (message.extra?.display_text && (message.is_system || extension_settings.translate.auto_mode == autoModeOptions.NONE)) {
-        undo = applyMessageExtensionChange(message, { display_text: undefined });
+    if (message.extra?.display_text != null && (message.is_system || !autoTranslate)) {
+        // Closing an unchanged editor also emits MESSAGE_UPDATED and renders the raw text.
+        if (options?.textChanged !== false) {
+            undo = applyMessageExtensionChange(message, { display_text: undefined });
+        }
         updateMessageBlock(messageId, message);
-    } else if ((message.is_user && shouldTranslate(outgoingTypes)) || (!message.is_user && shouldTranslate(incomingTypes))) {
+    } else if (autoTranslate) {
         undo = await translateIncomingMessage(messageId, options);
     }
 
@@ -652,11 +656,12 @@ async function translateMessageReasoningEdit(messageId) {
     const message = chat[messageId];
 
     if (!canUpdateStoredMessage(messageId, message)) return;
+    const autoTranslate = shouldTranslate(message.is_user ? outgoingTypes : incomingTypes);
     let undo;
-    if (message.extra?.reasoning_display_text && (message.is_system || extension_settings.translate.auto_mode == autoModeOptions.NONE)) {
+    if (message.extra?.reasoning_display_text != null && (message.is_system || !autoTranslate)) {
         undo = applyMessageExtensionChange(message, { reasoning_display_text: undefined });
         updateReasoningUI(Number(messageId));
-    } else if ((message.is_user && shouldTranslate(outgoingTypes)) || (!message.is_user && shouldTranslate(incomingTypes))) {
+    } else if (autoTranslate) {
         undo = await translateIncomingMessageReasoning(messageId);
     }
 

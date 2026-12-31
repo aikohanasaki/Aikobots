@@ -3799,6 +3799,7 @@ function createMessageEditSession(messageId, fieldType = null) {
         swipeUuid: getActiveSwipeUuid(message),
         fieldType: fieldType ?? getMessageEditFieldType(message),
         originalMessageId: Number(messageId),
+        originalText: message.mes,
         originalSwipeId: typeof message?.swipe_id === 'number' ? message.swipe_id : null,
         originalSwipesLength: Array.isArray(message?.swipes) ? message.swipes.length : null,
         originalSwipes: Array.isArray(message?.swipes) ? structuredClone(message.swipes) : null,
@@ -16110,6 +16111,7 @@ async function messageEditCancel(messageId = this_edit_mes_id) {
     }
 
     let text = chat[messageId]['mes'];
+    const textChanged = target.ok && target.session.originalText !== text;
     let thisMesDiv;
     // If this is the button then select it's parent. Otherwise, select by messageId.
     if (clickedMessage.length > 0) {
@@ -16146,7 +16148,7 @@ async function messageEditCancel(messageId = this_edit_mes_id) {
     this_edit_mes_id = undefined;
     clearActiveMessageEditSession();
     showSwipeButtons();
-    await eventSource.emit(event_types.MESSAGE_UPDATED, messageId);
+    await eventSource.emit(event_types.MESSAGE_UPDATED, messageId, { textChanged });
     await finishMessageEditProtection();
 }
 
@@ -16991,6 +16993,7 @@ async function finishMessageEdit(div) {
     }
 
     let { mesBlock, text, mes, bias, messageId, ordinaryTextEdit, selectedSwipeUuid } = updateResult;
+    const originalText = activeMessageEditSession.originalText;
     const editChatIdentity = captureMessageEditChatIdentity();
     if (pendingSqliteAutoEditMessage?.message === mes) cancelPendingSqliteAutoEditSave();
     if (messageId == 0) {
@@ -17046,7 +17049,10 @@ async function finishMessageEdit(div) {
 
     let saveResult;
     try {
-        await eventSource.emit(event_types.MESSAGE_UPDATED, messageId, { pendingSave: currentChatFileNameLooksSqlite() });
+        await eventSource.emit(event_types.MESSAGE_UPDATED, messageId, {
+            pendingSave: currentChatFileNameLooksSqlite(),
+            textChanged: originalText !== mes.mes,
+        });
         if (!isMessageEditChatIdentityActive(editChatIdentity) || chat[messageId] !== mes) {
             return false;
         }

@@ -595,6 +595,64 @@ test('rejected translations restore deleted overrides, outgoing text and reasoni
     assert.equal(Object.hasOwn(message.extra, 'reasoning_display_text'), false);
 });
 
+test('reasoning edits remain changed when autosave or the combined editor already applied the draft', () => {
+    const source = fs.readFileSync(new URL('../public/scripts/reasoning.js', import.meta.url), 'utf8');
+    const message = { extra: { reasoning: 'initial' } };
+    const textarea = { length: 1, 0: { defaultValue: 'initial' }, val: () => message.extra.reasoning };
+    const messageBlock = { find: () => textarea };
+    const context = vm.createContext({ getReasoningEditTarget: () => ({ message, messageBlock }) });
+    const start = source.indexOf('export function applyVisibleReasoningEditDraft(');
+    vm.runInContext(source.slice(start, source.indexOf('/**', start)).replace('export ', ''), context);
+    assert.equal(context.applyVisibleReasoningEditDraft(messageBlock).changed, false);
+    message.extra.reasoning = 'already applied';
+    assert.equal(context.applyVisibleReasoningEditDraft(messageBlock).changed, true);
+});
+
+test('excluded edits clear only the edited translation and its selected swipe copy', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/extensions/translate/index.js', import.meta.url), 'utf8');
+    const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    for (const [is_user, auto_mode] of [[true, 'responses'], [false, 'inputs'], [false, 'none']]) {
+        const extra = { display_text: 'old', reasoning_display_text: 'old reason', reasoning: 'edited reason' };
+        const message = {
+            is_user, mes: 'edited', extra: { ...extra }, swipe_id: 1, swipes: ['other', 'edited'],
+            swipe_info: [{ extra: { ...extra } }, { extra: { ...extra } }],
+        };
+        const original = structuredClone(message);
+        let saves = 0;
+        const renders = [];
+        const context = extensionContext([message], {
+            extension_settings: { translate: { auto_mode } }, canUpdateStoredMessage: () => true,
+            updateMessageBlock: () => renders.push(message.extra.display_text ?? message.mes),
+            updateReasoningUI: () => renders.push(message.extra.reasoning_display_text ?? message.extra.reasoning),
+            saveSingleMessageMutation: async () => { saves++; return 'saved'; },
+        });
+        vm.runInContext([
+            section('export const autoModeOptions', 'const defaultSettings').replace('export ', ''),
+            section('function shouldTranslate(', 'function createEventHandler('),
+            section('async function translateMessageEdit(', 'async function removeReasoningDisplayText('),
+        ].join('\n'), context);
+
+        await context.translateMessageEdit(0, { textChanged: false });
+        await context.translateMessageEdit(0, { textChanged: false, pendingSave: true });
+        assert.deepEqual(message, original);
+        assert.deepEqual(renders, ['old', 'old']);
+
+        await context.translateMessageEdit(0, { textChanged: true, pendingSave: true });
+        assert.equal(saves, 0);
+        assert.equal(Object.hasOwn(message.extra, 'display_text'), false);
+        assert.equal(message.extra.reasoning_display_text, 'old reason');
+        assert.deepEqual(message.swipe_info[1].extra, message.extra);
+
+        await context.translateMessageReasoningEdit(0);
+        assert.equal(saves, 1);
+        assert.deepEqual(renders, ['old', 'old', 'edited', 'edited reason']);
+        assert.deepEqual(message.extra, { reasoning: 'edited reason' });
+        assert.deepEqual(message.swipe_info[1].extra, message.extra);
+        assert.deepEqual(message.swipe_info[0], original.swipe_info[0]);
+        assert.deepEqual(message.swipes, original.swipes);
+    }
+});
+
 test('translation joins an editor save and only persists changed post-save results', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/extensions/translate/index.js', import.meta.url), 'utf8');
     const message = { mes: 'input', extra: {} };

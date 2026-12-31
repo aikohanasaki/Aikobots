@@ -132,10 +132,11 @@ export function applyVisibleReasoningEditDraft(messageBlock) {
     }
     const newReasoning = String(textarea.val());
     const reasoningExtra = target.swipeInfo?.extra ?? target.message.extra;
-    const changed = newReasoning !== reasoningExtra.reasoning;
-    if (changed) {
+    if (newReasoning !== reasoningExtra.reasoning) {
         updateReasoningTargetFromValue(target, newReasoning);
     }
+    // Autosave or the combined editor may already have applied this draft.
+    const changed = (reasoningExtra.reasoning ?? '') !== textarea[0].defaultValue;
     return { ...target, textarea, changed };
 }
 
@@ -1396,7 +1397,7 @@ function setReasoningEventHandlers() {
         const textarea = document.createElement('textarea');
         const reasoningBlock = messageBlock.find('.mes_reasoning');
         textarea.classList.add('reasoning_edit_textarea');
-        textarea.value = reasoning;
+        textarea.defaultValue = reasoning;
         $(textarea).insertBefore(reasoningBlock);
 
         if (!CSS.supports('field-sizing', 'content')) {

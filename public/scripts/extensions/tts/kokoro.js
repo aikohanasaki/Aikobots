@@ -148,7 +148,7 @@ export class KokoroTtsProvider {
         });
     }
 
-    handleWorkerMessage(event) {
+    async handleWorkerMessage(event) {
         const { action, success, ready, error, requestId, blobUrl } = event.data;
 
         switch (action) {
@@ -165,24 +165,26 @@ export class KokoroTtsProvider {
             } break;
             case 'generatedTts': {
                 const request = this.pendingRequests.get(requestId);
-                if (request) {
-                    if (success) {
-                        fetch(blobUrl).then(response => response.blob()).then(audioBlob => {
-                            // Clean up the blob URL
-                            URL.revokeObjectURL(blobUrl);
-
-                            request.resolve(new Response(audioBlob, {
-                                headers: {
-                                    'Content-Type': 'audio/wav',
-                                },
-                            }));
-                        }).catch(error => {
-                            request.reject(new Error('Failed to fetch TTS audio blob: ' + error));
-                        });
-                    } else {
-                        request.reject(new Error(error || 'TTS generation failed'));
-                    }
+                if (!request) break;
+                if (!success) {
+                    request.reject(new Error(error || 'TTS generation failed'));
                     this.pendingRequests.delete(requestId);
+                    break;
+                }
+
+                try {
+                    const response = await fetch(blobUrl);
+                    const audioBlob = await response.blob();
+                    request.resolve(new Response(audioBlob, {
+                        headers: {
+                            'Content-Type': 'audio/wav',
+                        },
+                    }));
+                } catch (error) {
+                    request.reject(new Error('Failed to fetch TTS audio blob: ' + error));
+                } finally {
+                    this.pendingRequests.delete(requestId);
+                    URL.revokeObjectURL(blobUrl);
                 }
             } break;
             case 'readyStatus':
