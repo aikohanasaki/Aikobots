@@ -164,7 +164,9 @@ export function planStmbChatCopyBook(book, { sourceChatId, targetChatId, boundar
         if (visiting.has(key)) throw stmbOperationConflict('StmbRecoveryOwnershipUnclear');
         visiting.add(key);
         let belongs;
-        if (isSummaryEntry(entry)) {
+        // Legacy type-only summaries can have a UUID range without a source list.
+        const requiresSources = entry.stmbSummary === true || entry.stmbArc === true || entry.stmbSourceEntryUids !== undefined;
+        if (isSummaryEntry(entry) && requiresSources) {
             if (!Array.isArray(entry.stmbSourceEntryUids) || entry.stmbSourceEntryUids.length === 0) throw stmbOperationConflict('StmbRecoveryOwnershipUnclear');
             const ownership = entry.stmbSourceEntryUids.map(uid => {
                 const child = book.entries[String(uid)];

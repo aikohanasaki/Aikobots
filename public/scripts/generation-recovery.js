@@ -377,8 +377,8 @@ export function reportGenerationCancellation(generationId, reason, { t, notify =
         case 'START_HTTP_408':
         case 'START_HTTP_5XX':
         case 'START_NOT_ADMITTED': message = t`Aikobots did not confirm acceptance of the generation snapshot. The job may still be running. Reload this chat to recover.`; break;
-        case 'START_REVISION_MISMATCH':
-        case 'START_ID_MISMATCH': message = t`Aikobots did not confirm acceptance of the generation snapshot. The job may still be running. Reload this chat to recover.`; break;
+        case 'START_REVISION_MISMATCH': message = t`The generation-start confirmation referenced a different chat revision. Cancellation requested.`; break;
+        case 'START_ID_MISMATCH': message = t`The generation-start confirmation referenced a different generation. Cancellation requested.`; break;
         case 'RECOVERY_ANCHOR_CHANGED': message = t`The saved recovery anchor no longer matches the last chat message. Cancellation requested.`; break;
         case 'RECOVERY_SWIPE_CHANGED': message = t`The saved recovery swipe target no longer matches its anchor message. Cancellation requested.`; break;
         case 'SESSION_LOCKED': message = t`This tab became read-only during generation. Cancellation requested.`; break;
@@ -387,7 +387,7 @@ export function reportGenerationCancellation(generationId, reason, { t, notify =
             code = 'APPLICATION_ABORT';
             message = t`The application aborted generation without a specific cancellation reason. Cancellation requested.`;
     }
-    const recoveryPending = ['START_TIMEOUT', 'START_CONNECTION', 'START_HTTP_408', 'START_HTTP_5XX', 'START_INVALID_REPLY', 'START_NOT_ADMITTED', 'START_ID_MISMATCH', 'START_REVISION_MISMATCH'].includes(code);
+    const recoveryPending = ['START_TIMEOUT', 'START_CONNECTION', 'START_HTTP_408', 'START_HTTP_5XX', 'START_INVALID_REPLY', 'START_NOT_ADMITTED'].includes(code);
     const referenceId = recoveryPending && UUID_PATTERN.test(generationId) ? generationId : '';
     const error = Object.assign(new Error(`[${code}] ${message}`), {
         generationCancellationCode: code,

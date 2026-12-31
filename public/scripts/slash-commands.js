@@ -3682,7 +3682,12 @@ async function addSwipeCallback(args, value) {
 
     const sqlite = isCurrentChatSqlite();
     if (sqlite && (!isSwipingAllowed() || !canUpdateStoredMessage(messageId, lastMessage))) return '';
-    const beforeAdd = sqlite ? structuredClone(lastMessage) : null;
+    // Swipe sync replaces extra, but can backfill identities on any swipe. Keep hydrated attachments by reference.
+    const beforeAdd = sqlite ? { ...lastMessage } : null;
+    if (Array.isArray(beforeAdd?.swipes)) beforeAdd.swipes = beforeAdd.swipes.slice();
+    if (Array.isArray(beforeAdd?.swipe_info)) {
+        beforeAdd.swipe_info = beforeAdd.swipe_info.map(info => info && typeof info === 'object' && !Array.isArray(info) ? { ...info } : info);
+    }
     if (!Array.isArray(lastMessage.swipes)) {
         lastMessage.swipes = [lastMessage.mes];
         lastMessage.swipe_info = sqlite ? [{ [AIKOBOTS_SWIPE_UUID_KEY]: uuidv4() }] : [{}];

@@ -292,7 +292,11 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
         const books = new Map(['Book', 'Tracker'].map((name, index) => [name, { entries: { 1: { uid: 1, stmemorybooks: true,
             STMB_startUuid: messages[index].aikobots_message_uuid,
             STMB_endUuid: messages[index === 0 ? 1 : 2].aikobots_message_uuid } } }]));
+        const legacySummary = { uid: 2, stmemorybooks: true, type: ' Chapter ',
+            STMB_startUuid: messages[0].aikobots_message_uuid, STMB_endUuid: messages[1].aikobots_message_uuid };
+        books.get('Book').entries[2] = legacySummary;
         books.get('Tracker').entries[2] = { uid: 2, stmemorybooks: true, type: ' Odyssey ', stmbSourceEntryUids: [1] };
+        books.get('Tracker').entries[3] = { ...legacySummary, uid: 3, STMB_endUuid: messages[2].aikobots_message_uuid };
         const original = structuredClone({ parent, books, messages });
         const copies = new Map();
         let child = null;
@@ -344,6 +348,10 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
         const label = isGroup ? 'Checkpoint' : 'Branch';
         assert.equal(Object.keys(copies.get(`Tracker ${label} 1`).entries).length, 0);
         assert.equal(copies.get(`Book ${label} 1`).entries[1].STMB_startUuid, child.messages[0].aikobots_message_uuid);
+        const copiedSummary = copies.get(`Book ${label} 1`).entries[2];
+        assert.equal(copiedSummary.STMB_chatId, 'child');
+        assert.equal(copiedSummary.STMB_startUuid, child.messages[0].aikobots_message_uuid);
+        assert.equal(copiedSummary.STMB_endUuid, child.messages[1].aikobots_message_uuid);
         assert.deepEqual(child.messages.map(message => message.is_system), [true, false]);
         assert.notEqual(child.messages[0].aikobots_message_uuid, messages[0].aikobots_message_uuid);
         assert.equal(child.chat_metadata.STMemoryBooks.highestMemoryProcessed, 1);
@@ -354,6 +362,7 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
         options.request.body.selected_swipe_uuid = 'alternate-swipe';
         options.request.body.operation_id = 'copy-2';
         assert.equal((await copy(options)).ok, true);
+        assert.equal(copies.get(`Book ${label} 1`).entries[2], undefined);
         assert.deepEqual(child.messages.map(message => message.is_system), [false, false]);
         assert.deepEqual({ parent, books, messages }, original);
         child = null; copies.clear();
@@ -365,6 +374,12 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
         assert.equal((await copy(options)).ok, true);
         assert.deepEqual(child.messages.map(message => message.is_system), [false, false]);
         child = null; copies.clear();
+        for (const invalid of [{ STMB_endUuid: randomUUID() }, { stmbSummary: true }, { stmbSourceEntryUids: [] }, { stmbSourceEntryUids: [99] }]) {
+            books.get('Book').entries[2] = { ...legacySummary, ...invalid };
+            await assert.rejects(copy(options), { code: 'stmb_copy_rollback_unsafe' });
+            assert.equal(copies.size, 0);
+        }
+        books.get('Book').entries[2] = legacySummary;
         delete books.get('Tracker').entries[1].STMB_startUuid;
         await assert.rejects(copy(options), { code: 'stmb_copy_rollback_unsafe' });
         assert.equal(child, null);

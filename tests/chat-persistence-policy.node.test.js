@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 
@@ -399,9 +401,128 @@ test('/addswipe restores the original SQLite message on failure, including missi
                 return 'failed';
             };
             assert.equal(await context.addSwipeCallback({ switch: selected }, 'new'), '');
-            assert.deepEqual(context.chat[0], original);
+            // Compare values in the same realm as the fixture.
+            assert.deepEqual(structuredClone(context.chat[0]), original);
         }
     }
+});
+
+test('/addswipe rollback preserves hydrated images on the message and its original swipe', async () => {
+    const media = messageMediaContext({});
+    for (const selected of ['false', 'true']) {
+        const legacy = media.hydrateMediaAttachment({ type: 'image', url: 'legacy.png' });
+        const stored = media.hydrateMediaAttachment({ type: 'image', mediaId: 'stored', url: 'original.png' });
+        const extra = { media: [legacy, stored] };
+        const swipeExtra = { media: [stored] };
+        const message = {
+            mes: 'original', extra, swipe_id: 0, swipes: ['original'],
+            swipe_info: [{ aikobots_swipe_uuid: crypto.randomUUID(), extra: swipeExtra }],
+        };
+        const context = await createAddSwipeContext(message, true);
+        context.saveSingleMessageMutation = async () => {
+            assert.notEqual(message.swipe_info[0].extra, swipeExtra);
+            assert.equal(swipeExtra.media.length, 1);
+            return 'failed';
+        };
+        assert.equal(await context.addSwipeCallback({ switch: selected }, 'new'), '');
+        const restored = context.chat[0];
+        assert.equal(restored.extra, extra);
+        assert.equal(restored.swipe_info[0].extra, swipeExtra);
+        assert.equal(restored.extra.media[0], legacy);
+        assert.equal(restored.extra.media[0].url, 'legacy.png');
+        assert.equal(restored.swipe_info[0].extra.media[0], stored);
+        assert.equal(stored.url, '/api/media/stored/content');
+        delete stored.mediaId;
+        assert.equal(stored.url, 'original.png');
+    }
+});
+
+test('/addswipe recovers a committed SQLite update after a lost response before allowing another edit', async t => {
+    const { setConfigFilePath } = await import('../src/util.js');
+    setConfigFilePath(fs.existsSync(path.resolve('config.yaml')) ? path.resolve('config.yaml') : path.resolve('../config.yaml'));
+    const { loadDb, setMessages } = await import('../src/sqlite-manager.js');
+    const { buildChunkedChatPayload, updateSqliteMessageByUuid } = await import('../src/endpoints/chats.js');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'addswipe-recovery-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const filePath = path.join(root, 'chat.sqlite');
+    const message = { aikobots_message_uuid: crypto.randomUUID(), name: 'Test', mes: 'original', extra: {} };
+    const db = await loadDb(filePath);
+    try {
+        setMessages(db, [{ chat_revision: 1, chat_metadata: { tainted: true } }, message]);
+    } finally {
+        db.close();
+    }
+
+    const context = await createAddSwipeContext(message, true);
+    const session = crypto.randomUUID();
+    let revision = 1;
+    let now = 0;
+    let writes = 0;
+    Object.assign(context, await import('../public/scripts/chat-chunking.js'), {
+        AbortSignal, console: { debug() {}, warn() {}, error: console.error }, t: String.raw,
+        Date: { now: () => now }, delay: () => { now += 180_000; }, setTimeout() {},
+        chatRevisionOperationQueue: Promise.resolve(), sqliteMessageUpdateSaveQueue: Promise.resolve(),
+        pendingMessageUpdates: 0, pendingSqliteAutoEditMessage: null, pendingStreamingSqliteMutation: null,
+        observeIndependentWrite() {}, getActiveChatRevisionKey: () => 'chat', currentChatFileNameLooksSqlite: () => true,
+        getChatSaveRevision: () => revision, setChatSaveRevision: value => { revision = value; },
+        getChatSaveSessionId: () => session, selected_group: null, getCurrentChatDetails: () => null,
+        characters: [{ name: 'Test', chat: 'chat', avatar: 'test.png' }],
+        isGenerating: () => false, isChatMessageLoaded: () => true, getRequestHeaders: () => ({}),
+        getConfiguredLongChatDisplayCount: () => 10, getInitialChatDisplayCount: () => 10,
+        fetch: async (url, { body }) => {
+            assert.equal(url, '/api/chats/message/update');
+            const result = await updateSqliteMessageByUuid({ filePath, requestBody: JSON.parse(body), saveSessionId: session, displayCount: 10 });
+            if (++writes === 1) throw new Error('Lost response after commit');
+            return Response.json(result);
+        },
+        adoptChatSaveRevision: ({ incomingRevision }) => { revision = incomingRevision; return { adopted: true }; },
+        setCurrentChatStorageMode() {}, recovery: null, isChatSaving: false, chatSaveDirty: false,
+        hasPendingDebouncedChatSave: () => false, hasPendingMetadataSave: () => false,
+        showRecoveryWarning() {}, recoveryDrafts: () => [], is_send_press: false, messageEditSaveInFlight: false,
+        isPendingStreamingSqliteMutationActive: () => false, hasActiveSwipeOperation: () => false,
+        Popup: { show: { confirm: () => true } }, POPUP_RESULT: { AFFIRMATIVE: true },
+        toastr: { warning() {}, error: message => assert.fail(message) }, isViewingLiveTail: () => true,
+        fetchChunkedChat: async () => ({ ...await buildChunkedChatPayload(filePath), revisionChatKey: 'chat' }),
+        chatLoadState: {}, resetChatLoadState() {}, ensureMessageMediaIsArray() {}, normalizeActiveChatIdentities() {},
+        mergeLoadedRange() {}, isChatFullyHydrated: () => true, getTotalChatMessages: () => context.chat.length,
+        this_chid: 0, activeChatRevisionIdentity: null, activeChatRevisionOpaqueKey: 'chat', chat_create_date: '',
+        activeMessageEditSession: null, this_edit_mes_id: undefined, visibleChatStartId: 0, visibleChatEndId: 0,
+        chatSaveRequestOptions: {}, extension_prompts: {}, deferredAuthoritativeReloadChatIdentity: null,
+        chatElement: { scrollTop: () => 0, children: () => ({ detach: () => ({ remove() {} }) }) },
+        isLoaderVisible: () => true, capturePendingMetadataSave() {}, cancelPendingSqliteAutoEditSave() {},
+        preserveNeutralChat() {}, clearChat() {}, clearTemporaryCharacterChat() {}, humanizedDateTime: () => 'now',
+        LONG_CHAT_DISPLAY_MIN: 100, ensureDeferredLoaderShown() {}, waitForLoaderPaint() {}, getChatResult() {},
+        eventSource: { emit() {} }, prefetchCurrentChatTailBuffer() {}, getCurrentChatId: () => 'chat', refreshSwipeButtons() {},
+        reviewStmbOperations() {}, resumePendingGenerationForCurrentChat() {},
+    });
+    const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8');
+    vm.runInContext([
+        'isChatSynchronized', 'requireChatRecovery', 'queueAcknowledgedChatRevisionRequest', 'queueChatRevisionOperation',
+        'canUpdateStoredMessage', 'saveSingleMessageMutation', 'saveMessageUpdateByUuid', 'saveSqliteChatMutation',
+        'getCurrentSqliteChatMutationOwnerFields', 'getSqliteChatMutationEndpoint', 'protectMutation', 'recoverChat',
+        'hasRecoveryWork', 'reloadCurrentChatUnsafe', 'loadCharacterChat', 'chunkedPayloadIncludesLatestTail', 'applyChunkedChatPayload',
+    ].map(name => {
+        const start = script.indexOf('function ' + name + '(');
+        assert.ok(start >= 0, name);
+        return script.slice(script.lastIndexOf('\n', start) + 1, script.indexOf('\n}', start) + 2).replace(/^export /, '');
+    }).join('\n'), context);
+    context.reloadChatMutex.update = context.reloadCurrentChatUnsafe;
+
+    assert.equal(await context.addSwipeCallback({}, 'alternate'), '');
+    assert.equal(writes, 1);
+    const pending = context.recovery.pendingRequest.requestBody;
+    assert.equal(pending.message_uuid, message.aikobots_message_uuid);
+    assert.equal(context.canUpdateStoredMessage(0, context.chat[0]), false);
+    await context.recoverChat(context.recovery);
+    const restored = context.chat[0];
+    assert.equal(context.canUpdateStoredMessage(0, restored), true);
+    assert.deepEqual(restored.swipes, ['original', 'alternate']);
+    assert.equal(restored.swipe_info[1].aikobots_swipe_uuid, pending.message.swipe_info[1].aikobots_swipe_uuid);
+    assert.equal(revision, 2);
+    restored.mes = 'edited';
+    context.syncMesToSwipe();
+    assert.equal(await context.saveSingleMessageMutation(0, restored), 'saved');
+    assert.deepEqual((await buildChunkedChatPayload(filePath)).messages[0].swipes, ['edited', 'alternate']);
 });
 
 test('/addswipe does not roll back a newer edit or replacement on late SQLite failure', async () => {
@@ -714,6 +835,7 @@ function messageMediaContext(message, overrides) {
         utils.slice(utils.indexOf('export const clamp ='), utils.indexOf('/**', utils.indexOf('export const clamp ='))),
         script.slice(script.indexOf('export function syncSelectedSwipeFields('), script.indexOf('export function captureMessageTarget(')),
         source.slice(source.indexOf('function isImageAttachment('), source.indexOf('function isRemoteUrl(')),
+        source.slice(source.indexOf('function getMediaContentUrl('), source.indexOf('export function markImageAttachmentUnavailable(')),
         source.slice(source.indexOf('function applyAttachmentChange('), source.indexOf('async function viewMessageFile(')),
         source.slice(source.indexOf('function embedMessageFile('), source.indexOf('export async function appendFileContent(')),
         source.slice(source.indexOf('function clearMessageMediaMetadata('), source.indexOf('export async function deleteMediaFromServer(')),

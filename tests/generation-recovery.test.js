@@ -128,6 +128,23 @@ describe('pending generation recovery', () => {
             expect(notices.at(-1).message).not.toContain('Cancellation requested');
         }
     });
+    it.each([
+        ['START_ID_MISMATCH', 'different generation', '11111111-2222-4333-8444-555555555555'],
+        ['START_REVISION_MISMATCH', 'different chat revision', '22222222-3333-4444-8555-666666666666'],
+    ])('reports %s as a timed cancellation without a recovery reference', (code, cause, id) => {
+        const notices = [];
+        const error = reportGenerationCancellation(id, { generationCancellationCode: code }, {
+            t: strings => strings.join(''),
+            notify: (message, title, options) => { notices.push({ message, title, options }); },
+        });
+        expect(error).not.toHaveProperty('generationRecoveryAvailable');
+        expect(error).not.toHaveProperty('generationId');
+        expect(notices).toMatchObject([{
+            message: `[${code}] The generation-start confirmation referenced a ${cause}. Cancellation requested.`,
+            title: 'Generation cancellation requested',
+            options: { timeOut: 10000, extendedTimeOut: 20000, tapToDismiss: true },
+        }]);
+    });
     it('reports only fixed cancellation causes once per generation and keeps retry diagnostics out of storage', async () => {
         const storage = createStorage();
         const notices = [];

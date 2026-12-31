@@ -4806,7 +4806,7 @@ function addRecoveredSwipes(db, header, body, target, texts, revision, saveSessi
     }
 }
 
-/** Resolve a completed response only after its placement commits under the logical chat lock. */
+/** Resolve a completed or partial response only after its placement commits under the logical chat lock. */
 async function decideGenerationRecovery(request, filePath, handle) {
     const { generation_id: id, action, texts, name } = request.body;
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
@@ -4815,7 +4815,8 @@ async function decideGenerationRecovery(request, filePath, handle) {
     try {
         await request.activeSessionOperation?.assertAllowed();
         const job = getGenerationJob(id, handle);
-        if (!job?.recovery || (job.state !== 'completed' && !job.recovery.hasPartialReply)) throw new ChatMutationError(409, 'recovery_unavailable');
+        const hasPartialReply = job?.state === 'failed' && job.recovery?.hasPartialReply === true;
+        if (!job?.recovery || (job.state !== 'completed' && !hasPartialReply)) throw new ChatMutationError(409, 'recovery_unavailable');
         const header = getChatHeader(db);
         assertSupportedChatStorage(header);
         const revision = getChatRevision(header);
