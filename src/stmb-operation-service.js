@@ -143,6 +143,7 @@ function acknowledgeStmbOperation(db, request, operation, retryRange = null) {
     try {
         writeStmbOperation(db, operation);
         const result = buildStmbOperationResult(db, operation, retryRange);
+        if (request.body.action === 'retry') result.operation = publicStmbOperation(operation);
         recordOperationReceipt(db, request.body.operation_id, request.body, result);
         db.run('COMMIT');
         return result;

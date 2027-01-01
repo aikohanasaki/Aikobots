@@ -7,6 +7,7 @@ import { waitForGenerationReadiness, waitForGenerationSettlement, settlePromiseB
 import { SimpleMutex } from '../public/scripts/util/SimpleMutex.js';
 import { getSupersededFailedGenerationIds, normalizePendingGeneration } from '../public/scripts/generation-recovery.js';
 import { getLatestChatWorkspaceRecovery } from '../public/scripts/chat-workspace-tabs.js';
+import { generationResponseError, readGenerationJson, retryGenerationTransport } from '../public/scripts/generation-transport.js';
 
 const script = fs.readFileSync(new URL('../public/script.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
 const groupChats = fs.readFileSync(new URL('../public/scripts/group-chats.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
@@ -479,7 +480,11 @@ test('failed Google recovery requires an answer and saves it before acknowledgem
             oai_settings: { chat_completion_source: 'makersuite' }, chat_completion_sources: { MAKERSUITE: 'makersuite' },
             beginOpenAIResponseMetadata: () => 'request', pendingGenerationAdmissions: new Map(),
             recordGenerationAdmission() {}, createGoogleRetryNotice: () => ({ clear() {} }),
-            waitForGenerationResult: async () => Response.json(result, { status: 502 }),
+            generationResponseError, readGenerationJson, retryGenerationTransport,
+            getRequestHeaders: () => ({}),
+            fetchGenerationResponse: async url => url.endsWith('/result')
+                ? Response.json(result, { status: 502 })
+                : Response.json({ id: recovery.generationId, state: recovery.state }),
             toastr: { ...context.toastr, error() {} },
             applyAssemblyResponseMetadata() {}, applyTimedWorldInfoResponseData() {}, checkQuotaError() {}, checkModerationError() {},
             main_api: 'openai', streamingProcessor: null, generationRecoveryContext: recovery, originalType: 'normal',
@@ -497,6 +502,7 @@ test('failed Google recovery requires an answer and saves it before acknowledgem
             declaration(openai, 'function isTimeoutErrorCode('), declaration(openai, 'function isGoogle503('),
             declaration(openai, 'function formatProviderErrorMessage('),
             declaration(openai, 'function isFailedGooglePartial('), declaration(openai, 'function attachOpenAIResponseMetadataOwner('),
+            declaration(openai, 'async function waitForGenerationResult('), declaration(openai, 'async function readGenerationStatus('),
             declaration(openai, 'async function sendOpenAIRequest('), declaration(script, 'export function extractMessageFromData('),
             declaration(script, 'function extractMultiSwipes('), declaration(script, 'export async function saveReply('),
             script.slice(start, script.indexOf('    /**\n     * Exception handler for finishGenerating', start)),

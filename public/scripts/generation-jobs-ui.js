@@ -35,8 +35,11 @@ export async function openGenerationJobs() {
     const controller = new AbortController();
     const { signal } = controller;
     let refreshTimer;
+    let loadSequence = 0;
     const load = async () => {
         if (signal.aborted) return;
+        const sequence = ++loadSequence;
+        const isCurrent = () => !signal.aborted && sequence === loadSequence;
         clearTimeout(refreshTimer);
         root.querySelectorAll('button').forEach(button => { button.disabled = true; });
         notice.textContent = t`Loading generation jobs…`;
@@ -44,10 +47,10 @@ export async function openGenerationJobs() {
             const response = await fetchGenerationResponse('/api/backends/chat-completions/generations/active', {
                 headers: getRequestHeaders(), signal,
             });
-            if (signal.aborted) return;
+            if (!isCurrent()) return;
             if (!response.ok) throw new Error('Generation jobs unavailable.');
             const { jobs, account, limits, serverTime, staleAfterMs } = await readGenerationJson(response);
-            if (signal.aborted) return;
+            if (!isCurrent()) return;
             const nextRelease = Math.min(...jobs.filter(job => job.google?.releaseAt && !job.google.canRelease)
                 .map(job => job.google.releaseAt));
             if (Number.isFinite(nextRelease)) refreshTimer = setTimeout(load, Math.max(1, nextRelease - serverTime));
@@ -162,9 +165,9 @@ export async function openGenerationJobs() {
             }
             notice.textContent = '';
         } catch {
-            if (!signal.aborted) notice.textContent = t`Could not refresh generation jobs. Any displayed information is outdated. Try Refresh again.`;
+            if (isCurrent()) notice.textContent = t`Could not refresh generation jobs. Any displayed information is outdated. Try Refresh again.`;
         } finally {
-            if (!signal.aborted) root.querySelectorAll('button').forEach(button => { button.disabled = false; });
+            if (isCurrent()) root.querySelectorAll('button').forEach(button => { button.disabled = false; });
         }
     };
     refresh.addEventListener('click', load);

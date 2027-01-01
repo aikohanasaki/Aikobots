@@ -28,6 +28,7 @@ jest.unstable_mockModule('../src/prompting/chat-completion-assembly.js', () => (
 }));
 
 let createGeneration;
+let generationResult;
 let streamGeneration;
 let normalizeGenerationPreparation;
 let admitGenerationSnapshot;
@@ -75,6 +76,7 @@ beforeAll(async () => {
         layer.route?.path === '/generations'
         && layer.route.methods?.post,
     ).route.stack[0].handle;
+    generationResult = module.router.stack.find(layer => layer.route?.path === '/generations/:id/result').route.stack[0].handle;
     streamGeneration = module.router.stack.find(layer => layer.route?.path === '/generations/:id/stream').route.stack[0].handle;
 });
 
@@ -160,6 +162,22 @@ describe('server-first generation preparation', () => {
         expect(getGenerationJob(id, 'alice')).toBeNull();
     });
 
+    it('returns HTTP 409 with recovery status for a deferred non-streaming Google result', async () => {
+        const id = '55555555-5555-4555-8555-555555555555';
+        createGenerationJob({ id, userHandle: 'alice', requestFingerprint: 'synthetic' });
+        markGenerationJobRunning(id, 'alice');
+        const job = beginGoogleJob(id, 'alice', { stream: false });
+        checkpointGoogleJob(id, 'alice', job, { mode: 'background', interactionId: 'synthetic-id', status: 'in_progress' }, [], 'deferred');
+
+        const response = new MockResponse();
+        await generationResult({ user: { profile: { handle: 'alice' } }, params: { id } }, response);
+        expect(response.statusCode).toBe(409);
+        expect(response.body).toEqual({
+            state: 'deferred',
+            google: expect.objectContaining({ status: 'in_progress', canCheck: true }),
+        });
+    });
+
     it.each(['user_stop', 'release'])('ends managed streaming with a cancellation error after %s', async intent => {
         const id = '55555555-5555-4555-8555-555555555555';
         createGenerationJob({ id, userHandle: 'alice', requestFingerprint: 'synthetic' });
@@ -232,8 +250,6 @@ describe('server-first generation preparation', () => {
         let reply = ' reply';
         if (status === 'failed') {
             const { runGoogleJob } = await import('../src/google-background.js');
-            const { router } = await import('../src/endpoints/backends/chat-completions.js');
-            const result = router.stack.find(layer => layer.route?.path === '/generations/:id/result').route.stack[0].handle;
             markGenerationJobRunning(id, 'alice');
             const fetchImpl = jest.fn();
             if (stream) {
@@ -252,7 +268,7 @@ describe('server-first generation preparation', () => {
             expect(job.recovery.hasPartialReply).toBe(true);
             expect(JSON.stringify(job.recovery)).not.toContain(reply);
             const response = new MockResponse();
-            await result({ ...request, params: { id } }, response);
+            await generationResult({ ...request, params: { id } }, response);
             expect(response.statusCode).toBe(502);
             if (stream) {
                 expect(job.result).toBeNull();

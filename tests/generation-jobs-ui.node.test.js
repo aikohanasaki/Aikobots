@@ -28,9 +28,9 @@ function setup(jobs = []) {
             state.signal = signal;
             return context.fetch();
         },
-        readGenerationJson: response => {
+        readGenerationJson: async response => {
             const data = response.json();
-            state.onRead?.();
+            await state.onRead?.();
             return data;
         },
         googleRecoveryMessage: () => '',
@@ -128,6 +128,54 @@ test('cancellation requires confirmation, targets one job, and refreshes authori
 
 const pendingRelease = { id: 'waiting', state: 'cancel_requested', createdAt: 0, updatedAt: 0,
     google: { mode: 'background', managed: true, releaseAt: 110_000, canRelease: false } };
+
+/** Hold the timer snapshot until the release has triggered a newer refresh. */
+async function overlapReleaseAndTimer() {
+    const releasable = { ...pendingRelease, id: 'ready', google: { ...pendingRelease.google, canRelease: true } };
+    const state = setup([releasable, pendingRelease]);
+    await state.open();
+    const release = Promise.withResolvers();
+    const older = Promise.withResolvers();
+    const newer = Promise.withResolvers();
+    const newerStarted = Promise.withResolvers();
+    state.acknowledged = release.promise;
+    state.onRead = () => {
+        state.jobs = [];
+        state.onRead = () => {
+            newerStarted.resolve();
+            return newer.promise;
+        };
+        release.resolve(true);
+        return older.promise;
+    };
+    const action = state.buttons('Release slot')[0].listeners.click();
+    const timer = state.timer();
+    await newerStarted.promise;
+    return { state, action, timer, older, newer };
+}
+
+test('a late timer snapshot cannot restore jobs, controls or polling after release', async () => {
+    const { state, action, timer, older, newer } = await overlapReleaseAndTimer();
+    newer.resolve();
+    await action;
+    older.resolve();
+    await timer;
+    assert.match(state.text(), /no active generation jobs/);
+    assert.match(state.text(), /Concurrent slots occupied: 0 \/ 1/);
+    assert.equal(state.buttons('Release slot').length, 0);
+    assert.equal(state.timer, undefined);
+});
+
+test('a superseded timer failure leaves the newer refresh in control of notices and buttons', async () => {
+    const { state, action, timer, older, newer } = await overlapReleaseAndTimer();
+    older.reject(new Error('Stale response'));
+    await timer;
+    assert.match(state.text(), /Loading generation jobs/);
+    assert.ok(state.root.querySelectorAll('button').every(button => button.disabled));
+    newer.resolve();
+    await action;
+    assert.equal(state.buttons('Refresh')[0].disabled, false);
+});
 
 test('only an undispatched Stop offers Cancel again after deferral', async () => {
     const google = { ...pendingRelease.google, status: 'unverified', canRelease: true, canRetryCancellation: true };

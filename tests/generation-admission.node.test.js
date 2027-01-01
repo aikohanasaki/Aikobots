@@ -155,6 +155,26 @@ test('non-streaming polling recovers a stalled response body and retains the sam
     assert.equal(timers.size, 0);
 });
 
+test('a deferred Google result stops polling and returns control to recovery', async () => {
+    const { context } = makeContext();
+    const urls = [];
+    const job = { state: 'deferred', google: { status: 'in_progress', canCheck: true } };
+    context.getRequestHeaders = () => ({});
+    context.generationRetryDelay = () => assert.fail('Deferred jobs must not wait for another poll');
+    context.fetch = async url => {
+        urls.push(url);
+        return url.endsWith('/result')
+            ? Response.json(job, { status: 409 })
+            : Response.json({ id: 'job', ...job });
+    };
+    vm.runInContext(section(openai, 'async function waitForGenerationResult(', '/**\n * Extracts the reply'), context);
+    await assert.rejects(context.waitForGenerationResult('job', new AbortController().signal), {
+        message: 'Recovery paused. Google may still be generating and billing.',
+        generationRecoveryAvailable: true, generationId: 'job', retryable: false,
+    });
+    assert.deepEqual(urls, ['/api/backends/chat-completions/generations/job/result', '/api/backends/chat-completions/generations/job']);
+});
+
 test('a confirmed provider failure is returned without another result attempt or a new generation', async () => {
     const { context, retryTransport } = makeContext();
     context.retryGenerationTransport = retryTransport;

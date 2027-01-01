@@ -329,14 +329,22 @@ function getRecentFailureCount(store) {
     return recentJobs.filter(job => job?.state === 'failed').length;
 }
 
+function isCompletedJob(job) {
+    return job?.state === 'completed';
+}
+
+function isDismissibleNotification(job) {
+    return TERMINAL_JOB_STATES.has(job?.state) && !isCompletedJob(job);
+}
+
 function getDismissibleNotificationCount(store) {
     const recentJobs = Array.isArray(store?.recentHistory) ? store.recentHistory : [];
-    return recentJobs.filter(job => TERMINAL_JOB_STATES.has(job?.state) && job?.state !== 'completed').length;
+    return recentJobs.filter(isDismissibleNotification).length;
 }
 
 function getCompletedCount(store) {
     const recentJobs = Array.isArray(store?.recentHistory) ? store.recentHistory : [];
-    return recentJobs.filter(job => job?.state === 'completed').length;
+    return recentJobs.filter(isCompletedJob).length;
 }
 
 function getRecentHistoryCount(store) {
@@ -1062,7 +1070,7 @@ function renderJobRows(records = []) {
             const rangeLabel = getRangeLabel(job.range);
             const elapsedLabel = formatElapsed(job);
             const isAwaitingApproval = isJobAwaitingApproval(job);
-            const canDismissNotification = source === 'history' && TERMINAL_JOB_STATES.has(job.state) && job.state !== 'completed';
+            const canDismissNotification = source === 'history' && isDismissibleNotification(job);
             const approvalAttrs = isAwaitingApproval
                 ? ` data-action="open-approval" data-job-id="${esc(job.id)}" role="button" tabindex="0" title="Review approval request"`
                 : '';
@@ -1177,6 +1185,14 @@ function handlePanelClick(event) {
 
     const action = String(actionButton.dataset.action || '');
     const currentChatKey = getCurrentChatKey();
+    if (action === 'dismiss-job') {
+        dismissStmbJobNotification(actionButton.dataset.chatKey || currentChatKey, actionButton.dataset.jobId);
+        return;
+    }
+    if (action === 'clear-completed' || action === 'dismiss-notifications') {
+        removeStmbJobHistory(null, action === 'clear-completed' ? isCompletedJob : isDismissibleNotification);
+        return;
+    }
     const durable = durableJobs.find(job => job.id === actionButton.dataset.jobId);
     if (durable) {
         if (action === 'open-approval') dispatchOpenApprovalEvent(durable);
@@ -1207,25 +1223,6 @@ function handlePanelClick(event) {
         }
         for (const key of jobStores.keys()) {
             cancelAllStmbJobs(key);
-        }
-        return;
-    }
-    if (action === 'clear-completed') {
-        for (const key of jobStores.keys()) {
-            clearCompletedStmbJobs(key);
-        }
-        return;
-    }
-    if (action === 'dismiss-notifications') {
-        for (const key of jobStores.keys()) {
-            dismissStmbJobNotifications(key);
-        }
-        return;
-    }
-    if (action === 'dismiss-job') {
-        const dismissChatKey = actionButton.dataset.chatKey || currentChatKey;
-        if (dismissChatKey) {
-            dismissStmbJobNotification(dismissChatKey, actionButton.dataset.jobId);
         }
         return;
     }
@@ -1345,7 +1342,7 @@ export function getStmbJobStoreSnapshot(chatKey = null, includePayload = true) {
         snapshot[key] = cloneStore(store);
     }
     for (const job of durableJobs) {
-        if (chatKey && job.chatKey !== chatKey) continue;
+        if (job.historyDismissed || (chatKey && job.chatKey !== chatKey)) continue;
         const store = snapshot[job.chatKey] ||= cloneStore({});
         const list = TERMINAL_JOB_STATES.has(job.state) ? store.recentHistory : store.runningJobs;
         list.push(cloneJobForView(job, includePayload));
@@ -1363,8 +1360,17 @@ export async function refreshStmbJobs() {
     const changed = jobs.length !== durableJobs.length || jobs.some((job, i) => job.id !== durableJobs[i]?.id
         || job.version !== durableJobs[i].version || job.state !== durableJobs[i].state);
     if (!changed) return;
-    durableJobs = jobs.map(job => ({ ...job, chatKey: getStmbChatKey(job.sceneContext),
-        payload: { lorebookName: job.lorebookName, operationId: job.id, range: job.range } }));
+    // Carry tab-local dismissals only while the same terminal result is listed.
+    const dismissed = new Map(durableJobs.filter(job => job.historyDismissed).map(job => [job.id, job]));
+    durableJobs = jobs.map(job => {
+        const previous = dismissed.get(job.id);
+        return {
+            ...job,
+            historyDismissed: Boolean(previous && previous.version === job.version && previous.state === job.state),
+            chatKey: getStmbChatKey(job.sceneContext),
+            payload: { lorebookName: job.lorebookName, operationId: job.id, range: job.range },
+        };
+    });
     notifyJobListeners();
 }
 
@@ -1579,16 +1585,30 @@ export function updateStmbJobsForLorebookReference({ operation, oldName, newName
     return { updated, canceled };
 }
 
+/** Remove matching history from one chat, or all chats for the drawer's bulk controls. */
+function removeStmbJobHistory(chatKey, matches) {
+    let removed = 0;
+    for (const [key, store] of jobStores) {
+        if (chatKey !== null && key !== chatKey) continue;
+        const remaining = store.recentHistory.filter(job => !matches(job));
+        if (remaining.length === store.recentHistory.length) continue;
+        removed += store.recentHistory.length - remaining.length;
+        store.recentHistory = remaining;
+        store.lastUpdated = Date.now();
+    }
+    for (const job of durableJobs) {
+        if (chatKey !== null && job.chatKey !== chatKey) continue;
+        if (job.historyDismissed || !matches(job)) continue;
+        job.historyDismissed = true;
+        removed++;
+    }
+    if (removed) notifyJobListeners();
+    return removed;
+}
+
 export function clearCompletedStmbJobs(chatKey = null) {
     const targetChatKey = String(chatKey || getCurrentChatKey() || '').trim();
-    if (!targetChatKey) {
-        return 0;
-    }
-    const store = ensureChatStore(targetChatKey);
-    const before = store.recentHistory.length;
-    store.recentHistory = store.recentHistory.filter(job => job.state !== 'completed');
-    touchStore(store);
-    return before - store.recentHistory.length;
+    return removeStmbJobHistory(targetChatKey, isCompletedJob);
 }
 
 export function dismissFailedStmbJobNotifications(chatKey = null) {
@@ -1597,15 +1617,7 @@ export function dismissFailedStmbJobNotifications(chatKey = null) {
 
 export function dismissStmbJobNotifications(chatKey = null) {
     const targetChatKey = String(chatKey || getCurrentChatKey() || '').trim();
-    if (!targetChatKey) {
-        return 0;
-    }
-
-    const store = ensureChatStore(targetChatKey);
-    const before = store.recentHistory.length;
-    store.recentHistory = store.recentHistory.filter(job => !TERMINAL_JOB_STATES.has(job.state) || job.state === 'completed');
-    touchStore(store);
-    return before - store.recentHistory.length;
+    return removeStmbJobHistory(targetChatKey, isDismissibleNotification);
 }
 
 export function dismissStmbJobNotification(chatKey = null, jobId = null) {
@@ -1615,20 +1627,7 @@ export function dismissStmbJobNotification(chatKey = null, jobId = null) {
         return false;
     }
 
-    const store = ensureChatStore(targetChatKey);
-    const before = store.recentHistory.length;
-    store.recentHistory = store.recentHistory.filter(job => {
-        if (String(job?.id || '') !== targetJobId) {
-            return true;
-        }
-        return !TERMINAL_JOB_STATES.has(job.state) || job.state === 'completed';
-    });
-    if (store.recentHistory.length === before) {
-        return false;
-    }
-
-    touchStore(store);
-    return true;
+    return removeStmbJobHistory(targetChatKey, job => String(job.id) === targetJobId && isDismissibleNotification(job)) > 0;
 }
 
 export function retryFailedStmbJob(chatKey = null, jobId = null, options = {}) {
