@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
+import { convertLegacyChat } from './src/chat-migration.js';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { CommandLineParser } from './src/command-line.js';
 import { serverDirectory } from './src/server-directory.js';
 
 const INITIAL_LONG_CHAT_DISPLAY_COUNT = 100;
-const CHAT_STORAGE_KEY = 'chat_storage';
-const CHAT_STORAGE_MODE_SPLIT_TAIL = 'split-tail';
-const CHAT_HEAD_FILE_SUFFIX = '.head.jsonl';
-
 // config.yaml will be set when parsing command line arguments
 const cliArgs = new CommandLineParser().parse(process.argv);
 globalThis.DATA_ROOT = cliArgs.dataRoot;
@@ -20,220 +16,13 @@ globalThis.COMMAND_LINE_ARGS = cliArgs;
 process.chdir(serverDirectory);
 
 /**
- * Reads the first non-empty JSONL record without loading long chats into memory.
- * @param {string} filePath JSONL file path.
- * @returns {Promise<object|null>} Parsed first record, or null for an empty file.
- */
-async function readJsonlHeader(filePath) {
-    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    try {
-        for await (const line of lines) {
-            if (line.trim()) {
-                return JSON.parse(line);
-            }
-        }
-    } finally {
-        lines.close();
-        stream.destroy();
-    }
-
-    return null;
-}
-
-function isLegacySplitTailHeader(header) {
-    return header?.[CHAT_STORAGE_KEY]?.mode === CHAT_STORAGE_MODE_SPLIT_TAIL;
-}
-
-function isUnsafeLegacyHeadFileName(fileName) {
-    const normalized = String(fileName || '').trim();
-    return !normalized
-        || normalized === '.'
-        || normalized === '..'
-        || normalized.includes('\0')
-        || normalized.includes('/')
-        || normalized.includes('\\')
-        || path.posix.isAbsolute(normalized)
-        || path.win32.isAbsolute(normalized)
-        || /^[a-zA-Z]:/.test(normalized)
-        || !normalized.toLowerCase().endsWith(CHAT_HEAD_FILE_SUFFIX);
-}
-
-function resolveLegacySplitHeadPath(filePath, storage) {
-    const defaultHeadFileName = `${path.parse(filePath).name}${CHAT_HEAD_FILE_SUFFIX}`;
-    const headFileName = String(storage?.head_file || defaultHeadFileName).trim();
-
-    if (isUnsafeLegacyHeadFileName(headFileName)) {
-        throw new Error(`Invalid legacy split chat head file reference: ${headFileName || '(empty)'}`);
-    }
-
-    return path.join(path.dirname(path.resolve(filePath)), headFileName);
-}
-
-function stripLegacySplitMetadata(header) {
-    if (!header || typeof header !== 'object' || Array.isArray(header)) {
-        return header;
-    }
-
-    const result = { ...header };
-    delete result[CHAT_STORAGE_KEY];
-    delete result.split_part;
-    return result;
-}
-
-/**
- * Builds a migration plan for a JSONL chat, including legacy split-tail companions.
- * @param {string} filePath Tail or complete JSONL chat path.
- * @returns {Promise<{type: 'full-jsonl', header: object|null}|{type: 'legacy-split-tail', tailPath: string, header: object, storage: object, headPath: string}>}
- */
-async function createJsonlMigrationPlan(filePath) {
-    const header = await readJsonlHeader(filePath);
-    if (!header) {
-        return { type: 'full-jsonl', header };
-    }
-
-    if (!isLegacySplitTailHeader(header)) {
-        if (header.split_part) {
-            throw new Error(`Legacy split chat storage is no longer supported; refusing to migrate partial JSONL: ${filePath}`);
-        }
-        return { type: 'full-jsonl', header };
-    }
-
-    const storage = header[CHAT_STORAGE_KEY];
-    const headPath = resolveLegacySplitHeadPath(filePath, storage);
-    if (!fs.existsSync(headPath)) {
-        throw new Error(`Legacy split chat head file is missing: ${headPath}`);
-    }
-
-    const headHeader = await readJsonlHeader(headPath);
-    if (!headHeader) {
-        throw new Error(`Legacy split chat head file is empty: ${headPath}`);
-    }
-
-    if (headHeader[CHAT_STORAGE_KEY]?.mode === CHAT_STORAGE_MODE_SPLIT_TAIL || (headHeader.split_part && headHeader.split_part !== 'head')) {
-        throw new Error(`Legacy split chat head file has invalid split metadata: ${headPath}`);
-    }
-
-    return {
-        type: 'legacy-split-tail',
-        tailPath: filePath,
-        header,
-        storage,
-        headPath,
-    };
-}
-
-/**
- * Streams non-header JSONL records from a chat segment and counts yielded messages.
- * @param {string} filePath JSONL segment path.
- * @param {{count: number}} counter Mutable yielded-message counter.
- */
-async function* readJsonlRecordsAfterHeader(filePath, counter) {
-    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    let foundHeader = false;
-    let lineNumber = 0;
-
-    try {
-        for await (const line of lines) {
-            lineNumber++;
-            if (!line.trim()) {
-                continue;
-            }
-
-            if (!foundHeader) {
-                foundHeader = true;
-                continue;
-            }
-
-            counter.count++;
-            yield {
-                content: line,
-                label: `${filePath}:${lineNumber}`,
-            };
-        }
-    } finally {
-        lines.close();
-        stream.destroy();
-    }
-}
-
-/**
- * Counts valid non-header JSONL records without retaining chat message contents.
- * @param {string} filePath JSONL segment path.
- * @returns {Promise<number>}
- */
-
-/**
- * Rejects split chats whose declared head or tail message counts cannot be satisfied.
- * @param {{storage: object, headPath: string, tailPath: string}} plan Split migration plan.
- * @param {{head: number, tail: number}} counts Actual message counts.
- */
-function assertLegacySplitCounts(plan, counts) {
-    const declaredHeadCount = Number.isInteger(plan.storage?.head_count) ? Math.max(0, plan.storage.head_count) : null;
-    const declaredTailCount = Number.isInteger(plan.storage?.tail_count) ? Math.max(0, plan.storage.tail_count) : null;
-
-    if (declaredHeadCount !== null && counts.head < declaredHeadCount) {
-        throw new Error(`Legacy split chat head is incomplete: expected at least ${declaredHeadCount} message(s), found ${counts.head}: ${plan.headPath}`);
-    }
-
-    if (declaredTailCount !== null && counts.tail < declaredTailCount) {
-        throw new Error(`Legacy split chat tail is incomplete: expected at least ${declaredTailCount} message(s), found ${counts.tail}: ${plan.tailPath}`);
-    }
-}
-
-/**
- * Streams a complete logical chat from a legacy head segment plus tail segment.
- * @param {{tailPath: string, headPath: string, header: object, storage: object}} plan Split migration plan.
- */
-async function* readLegacySplitChatRecords(plan) {
-    const headCounter = { count: 0 };
-    const tailCounter = { count: 0 };
-
-    yield {
-        content: JSON.stringify(stripLegacySplitMetadata(plan.header)),
-        label: `${plan.tailPath}:header`,
-    };
-
-    yield* readJsonlRecordsAfterHeader(plan.headPath, headCounter);
-    yield* readJsonlRecordsAfterHeader(plan.tailPath, tailCounter);
-
-    assertLegacySplitCounts(plan, {
-        head: headCounter.count,
-        tail: tailCounter.count,
-    });
-}
-
-async function* readCompleteJsonlRecords(filePath) {
-    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    try {
-        for await (const line of lines) {
-            if (line.trim()) {
-                yield { content: line };
-            }
-        }
-    } finally {
-        lines.close();
-        stream.destroy();
-    }
-}
-
-function getMigrationPlanRecords(plan, entryPath) {
-    return plan.type === 'legacy-split-tail'
-        ? readLegacySplitChatRecords(plan)
-        : readCompleteJsonlRecords(entryPath);
-}
-
-/**
  * Converts all users' legacy JSONL chats to SQLite files.
  * @returns {Promise<void>}
  */
 async function migrateAllUsersChatsToSqlite() {
     const { getAllUserHandles, getUserDirectories } = await import('./src/users.js');
     const { isHeadChatFile } = await import('./src/chat-paths.js');
-    const { loadDb, migrateFromJsonl, migrateFromJsonlRecords, verifyJsonlRecordsMatchSqlite } = await import('./src/sqlite-manager.js');
+    const { buildGroupChatHeader, resolveLegacyGroupChatMetadata, validateMigrationRecord } = await import('./src/endpoints/chats.js');
     const handles = await getAllUserHandles();
     let totalMigrated = 0;
     let totalRemovedExisting = 0;
@@ -253,7 +42,7 @@ async function migrateAllUsersChatsToSqlite() {
                     const sqlitePath = entryPath.replace(/\.jsonl$/, '.sqlite');
                     const stat = await fs.promises.stat(entryPath);
                     allEntries.push({
-                        entryPath,
+                        entryPath, directories,
                         sqlitePath,
                         time: stat.birthtimeMs || stat.mtimeMs,
                     });
@@ -267,69 +56,21 @@ async function migrateAllUsersChatsToSqlite() {
 
     allEntries.sort((a, b) => a.time - b.time);
 
-    const verifySqliteIntegrity = async (sqlitePath) => {
-        const db = await loadDb(sqlitePath);
+    for (const { entryPath, sqlitePath, directories } of allEntries) {
         try {
-            const check = db.exec('PRAGMA integrity_check');
-            const result = check?.[0]?.values?.[0]?.[0];
-            if (result !== 'ok') {
-                throw new Error(`SQLite integrity check failed: ${result || 'no result'}`);
-            }
-        } finally {
-            db.close();
-        }
-    };
-
-    const verifySqliteMatchesMigrationPlan = async (sqlitePath, migrationPlan, entryPath) => {
-        await verifyJsonlRecordsMatchSqlite(getMigrationPlanRecords(migrationPlan, entryPath), sqlitePath);
-    };
-
-    for (const { entryPath, sqlitePath } of allEntries) {
-        if (!fs.existsSync(sqlitePath)) {
-            try {
-                const migrationPlan = await createJsonlMigrationPlan(entryPath);
-                if (migrationPlan.type === 'legacy-split-tail') {
-                    console.info(`[Data Maid] Recombining legacy split chat ${migrationPlan.headPath} + ${entryPath} to SQLite...`);
-                    await migrateFromJsonlRecords(readLegacySplitChatRecords(migrationPlan), sqlitePath);
-                } else {
-                    console.info(`[Data Maid] Migrating ${entryPath} to SQLite...`);
-                    await migrateFromJsonl(entryPath, sqlitePath);
-                }
-                await verifySqliteIntegrity(sqlitePath);
-                await verifySqliteMatchesMigrationPlan(sqlitePath, migrationPlan, entryPath);
-                // Remove the verified legacy JSONL source after successful migration.
-                await fs.promises.unlink(entryPath);
-                if (migrationPlan.type === 'legacy-split-tail' && fs.existsSync(migrationPlan.headPath)) {
-                    await fs.promises.unlink(migrationPlan.headPath);
-                }
-                totalMigrated++;
-            } catch (error) {
-                totalFailed++;
-                console.error(`[Data Maid] Failed to migrate ${entryPath} to SQLite:`, error);
-            }
-        } else {
-            // SQLite already exists (e.g. from recombination or previous run)
-            // If the original JSONL is still here, remove the legacy storage duplicate.
-            if (fs.existsSync(entryPath)) {
-                try {
-                    const migrationPlan = await createJsonlMigrationPlan(entryPath);
-                    await verifySqliteIntegrity(sqlitePath);
-                    await verifySqliteMatchesMigrationPlan(sqlitePath, migrationPlan, entryPath);
-                    const legacyHeadPath = migrationPlan.type === 'legacy-split-tail' && fs.existsSync(migrationPlan.headPath)
-                        ? migrationPlan.headPath
-                        : null;
-                    console.info(`[Data Maid] ${sqlitePath} already exists and passed integrity/content checks, removing legacy JSONL ${entryPath}...`);
-                    await fs.promises.unlink(entryPath);
-                    if (legacyHeadPath) {
-                        console.info(`[Data Maid] Removing legacy split head JSONL ${legacyHeadPath}...`);
-                        await fs.promises.unlink(legacyHeadPath);
-                    }
-                    totalRemovedExisting++;
-                } catch (error) {
-                    totalFailed++;
-                    console.error(`[Data Maid] Refusing to remove legacy JSONL ${entryPath}; existing SQLite failed cleanup verification:`, error);
-                }
-            }
+            const existing = fs.existsSync(sqlitePath);
+            const group = path.dirname(entryPath) === directories.groupChats;
+            const metadata = group ? resolveLegacyGroupChatMetadata({ directories }, path.parse(entryPath).name) : null;
+            await convertLegacyChat(entryPath, {
+                groupHeader: group ? buildGroupChatHeader(metadata) : undefined,
+                reconcile: true,
+                validate: validateMigrationRecord,
+            });
+            if (existing) totalRemovedExisting++;
+            else totalMigrated++;
+        } catch {
+            totalFailed++;
+            console.error('Chat migration failed. The legacy source requires review.');
         }
     }
 

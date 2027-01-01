@@ -15,7 +15,7 @@ import {
 import { getUserDirectories } from './users.js';
 import { assertPathUnderParent, hasUnsafePathSegment } from './path-security.js';
 import { withDirectoryLock } from './file-system-lock.js';
-import { getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
+import { assertResolvedChatDirectory, assertResolvedChatInventory, getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
 import { replaceChatStorageExtension, withChatSaveLock } from './chat-storage.js';
 import { getChatHeader, loadDb } from './sqlite-manager.js';
 import { isReservedRecommendedTemplateSource, readRecommendedTemplateIndex } from './recommended-chat-template-store.js';
@@ -1068,25 +1068,6 @@ function doesLorebookReferenceMatch(reference, canonicalName) {
     return getCanonicalLorebookName(reference) === canonicalName;
 }
 
-function readFirstJsonlLine(filePath) {
-    const descriptor = fs.openSync(filePath, 'r');
-    const chunks = [];
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    try {
-        while (true) {
-            const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-            if (bytesRead === 0) break;
-            const chunk = buffer.subarray(0, bytesRead);
-            const newlineIndex = chunk.indexOf(0x0A);
-            chunks.push(newlineIndex === -1 ? Buffer.from(chunk) : Buffer.from(chunk.subarray(0, newlineIndex)));
-            if (newlineIndex !== -1) break;
-        }
-    } finally {
-        fs.closeSync(descriptor);
-    }
-    return Buffer.concat(chunks).toString('utf8').replace(/\r$/, '');
-}
-
 async function inspectLorebookReferenceState(name, userHandles = []) {
     const canonicalName = assertCanonicalName(name);
     const normalizedUserHandles = [...new Set((Array.isArray(userHandles) ? userHandles : []).map(handle => String(handle || '').trim()).filter(Boolean))];
@@ -1194,20 +1175,14 @@ async function inspectLorebookReferenceState(name, userHandles = []) {
         ];
         for (const filePath of chatFiles) {
             try {
-                let header;
-                if (path.extname(filePath).toLowerCase() === '.sqlite') {
-                    header = await withChatSaveLock(filePath, async () => {
-                        const db = await loadDb(filePath);
-                        try {
-                            return getChatHeader(db);
-                        } finally {
-                            db.close();
-                        }
-                    });
-                } else {
-                    const firstLine = readFirstJsonlLine(filePath);
-                    header = firstLine ? JSON.parse(firstLine) : null;
-                }
+                const header = await withChatSaveLock(filePath, async () => {
+                    const db = await loadDb(filePath, { readonly: true });
+                    try {
+                        return getChatHeader(db);
+                    } finally {
+                        db.close();
+                    }
+                });
                 const metadata = header?.chat_metadata ? JSON.parse(JSON.stringify(header.chat_metadata)) : null;
                 if (migrateChatMetadataReferences(metadata, canonicalName, '')) {
                     chatReferences.push({ handle, path: filePath, field: 'chat_metadata', matches: [canonicalName] });
@@ -1763,36 +1738,16 @@ function listChatFiles(directory, { recursive = false } = {}) {
     return files;
 }
 
-function migrateChatJsonlHeaderReferences(filePath, handle, oldCanonicalName, newCanonicalName = '') {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const lines = raw.split(/\r?\n/);
-    if (!lines[0]) {
-        return { changed: false };
-    }
-
-    const header = JSON.parse(lines[0]);
-    if (!header || typeof header !== 'object' || Array.isArray(header)) {
-        return { changed: false };
-    }
-
-    if (!migrateChatMetadataReferences(header.chat_metadata, oldCanonicalName, newCanonicalName)) {
-        return { changed: false };
-    }
-
-    lines[0] = JSON.stringify(header);
-    writeFileAtomicSync(filePath, lines.join('\n'), 'utf8');
-    return { changed: true, handle, path: filePath };
-}
-
 /** Migrates lorebook references in one locked chat header without reading message rows. */
 export async function migrateChatHeaderReferences(filePath, handle, oldCanonicalName, newCanonicalName = '') {
     if (path.extname(filePath).toLowerCase() !== '.sqlite') {
-        return migrateChatJsonlHeaderReferences(filePath, handle, oldCanonicalName, newCanonicalName);
+        throw new LorebookRepositoryError('chat_migration_required', 'Legacy chat storage needs reconciliation.', 409);
     }
 
     return await withChatSaveLock(filePath, async () => {
         const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
-        const db = await loadDb(sqlitePath);
+        assertResolvedChatDirectory(path.dirname(sqlitePath));
+        const db = await loadDb(sqlitePath, { mustExist: true });
         try {
             const header = getChatHeader(db);
             if (!header || typeof header !== 'object' || Array.isArray(header)) {
@@ -1820,6 +1775,17 @@ export async function migrateChatHeaderReferences(filePath, handle, oldCanonical
             db.close();
         }
     });
+}
+
+/** Check every affected account before changing lorebook references. */
+function checkReferenceHistories(handles) {
+    for (const handle of normalizeReferenceUserHandles(handles)) {
+        try {
+            assertResolvedChatInventory(getUserDirectories(handle));
+        } catch (error) {
+            throw new LorebookRepositoryError(error.code === 'chat_migration_required' ? error.code : 'chat_storage_conflict', 'Chat storage requires reconciliation.', 409);
+        }
+    }
 }
 
 async function migrateLorebookChatReferences(name, newName, userHandles = []) {
@@ -1977,6 +1943,7 @@ export async function migrateLorebookGenerationReferences({ operation, oldName, 
         throw new LorebookRepositoryError('LorebookInvalidReferenceMigration', 'Lorebook reference migration operation must be "rename" or "delete".', 400);
     }
 
+    checkReferenceHistories(userHandles);
     const oldCanonicalName = assertCanonicalName(oldName);
     const newCanonicalName = operation === 'rename' ? assertCanonicalName(newName) : '';
 
@@ -2576,6 +2543,7 @@ async function deleteAllSecureLorebookCopies(user, record, userHandles = [], opt
     const isShared = record?.sharingMode === 'shared';
     const referenceUserHandles = Array.isArray(options?.referenceUserHandles) ? options.referenceUserHandles : userHandles;
     const beforeState = inspectLorebookCopyState(canonicalName, userHandles);
+    checkReferenceHistories(referenceUserHandles);
     const beforeReferenceState = await inspectLorebookReferenceState(canonicalName, referenceUserHandles);
 
     if (!canManageSecureLorebook(user, record)) {
@@ -2916,6 +2884,7 @@ export async function renameLorebookForManagement(user, oldName, newName, option
             throw new LorebookRepositoryError('LorebookAlreadyExists', `Lorebook "${newCanonicalName}" already exists.`, 409);
         }
 
+        checkReferenceHistories(options?.referenceUserHandles || [user.profile.handle]);
         const data = readLorebookFromRecord(userRecord, false);
         assertLorebookData(data, oldCanonicalName);
         const targetPath = getUserLorebookPath(user.profile.handle, newCanonicalName);
@@ -2982,6 +2951,8 @@ export async function deleteLorebookForManagement(user, name, options = {}) {
         const allUserHandles = Array.isArray(options?.allUserHandles) ? options.allUserHandles : [];
         const referenceUserHandles = Array.isArray(options?.referenceUserHandles) ? options.referenceUserHandles : [user.profile.handle];
         const secureReferenceUserHandles = allUserHandles.length > 0 ? allUserHandles : referenceUserHandles;
+        checkReferenceHistories(preferredStorage !== 'user' && (secureRecord || sharedSecureRecord || preferredStorage === 'secure')
+            ? secureReferenceUserHandles : referenceUserHandles);
         const isSecureBackingLorebook = Boolean(userRecord && secureRecord && secureRecord.ownerHandle === user.profile.handle);
         if (userRecord && !isSecureBackingLorebook) {
             assertLorebookNotReservedAsTemplate(user, canonicalName);

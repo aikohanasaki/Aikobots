@@ -1751,7 +1751,9 @@ test('portrait switches park without patron access and restore the source if the
             },
             discardTemporaryCharacterChat() {}, cancelTtsPlay() {}, resetSelectedGroup() {}, setCharacterId() {},
             select_group_chats() {}, clearManualSpeakerQueue() {}, setCharacterName() {}, setEditedMessageId() {}, updateChatMetadata() {},
-            getChat: () => calls.push('character'), getGroupChat: () => calls.push('group'),
+            unshallowCharacter: async () => {},
+            stageRecoveryChatDestination: async () => ({ storageMode: 'sqlite', header: { chat_revision: 1 }, messages: [] }),
+            loadCharacterChat: () => calls.push('character'), getGroupChat: () => calls.push('group'),
         });
         const stopped = new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
         processor.generator = async function* () {
@@ -2201,7 +2203,7 @@ test('provider selection cannot cross an awaited Z.AI discovery', async () => {
 });
 
 
-test('legacy hydration preserves overlapping local identities while SQLite rejects mismatches', () => {
+test('hydration rejects legacy payloads and mismatched SQLite identities', () => {
     for (const storageMode of ['jsonl', 'sqlite']) {
         const local = { aikobots_message_uuid: 'local-identity', mes: 'local edit' };
         const context = vm.createContext({
@@ -2219,7 +2221,7 @@ test('legacy hydration preserves overlapping local identities while SQLite rejec
             storageMode, header, messages: [{ mes: 'stored text' }], totalMessages: 1,
             loadedRangeStart: 0, loadedRangeEnd: 0, partialRead: true,
         }, { replace: true });
-        assert.equal(result, storageMode === 'jsonl' ? header : false);
+        assert.equal(result, false);
         assert.equal(context.chat[0], local);
     }
 });
@@ -2228,7 +2230,7 @@ test('legacy hydration preserves overlapping local identities while SQLite rejec
 test('a staged group destination must still belong to the group on the server', async () => {
     const group = { id: 'group', chats: ['target'] };
     const owner = { ownerContext: { type: 'group', id: 'group' }, group, groupId: 'group', isGroup: true, avatarUrl: '' };
-    const payload = { header: { chat_revision: 1 }, messages: [] };
+    const payload = { storageMode: 'sqlite', header: { chat_revision: 1 }, messages: [] };
     for (const available of [false, true]) {
         const context = vm.createContext({
             getManageChatsOwnerDetails: () => owner, getActiveChatRevisionKey: () => 'source',
@@ -2305,7 +2307,7 @@ test('direct owner selection retains the staged chat before discarding recovery'
                 available: ['stage', 'clear', 'switch', 'render'],
                 missing: ['stage'],
                 changed: ['stage'],
-                synchronized: ['clear', 'switch', 'fetch'],
+                synchronized: ['stage', 'clear', 'switch', 'render'],
                 managed: ['managed stage', 'clear', 'switch'],
             }[outcome]);
             assert.equal(context.chat.length, ['missing', 'changed'].includes(outcome) ? 1 : 0);

@@ -3,6 +3,7 @@ import { getGenerationJob, resolveGenerationRecovery } from '../generation-job-s
 import { recordStmbDeletion } from '../stmb-operations.js';
 import { recoverStmbRollback } from '../stmb-operation-service.js';
 import crypto from 'node:crypto';
+import { convertLegacyChat } from '../chat-migration.js';
 import { readChatMessageSearch } from '../chat-message-search.js';
 import path from 'node:path';
 import process from 'node:process';
@@ -19,7 +20,7 @@ import { isActiveSessionError, sendActiveSessionRequired } from '../active-sessi
 import { withDirectoryLock } from '../file-system-lock.js';
 import {
     backupSqliteDatabaseFile,
-    copyLegacyJsonlFile,
+    chatStorageIssue,
     deleteChatStorageCompanions,
     getChatStorageCompanionPaths,
     hasPrimaryChatStorageFile,
@@ -32,6 +33,8 @@ import {
     assertPathInside,
     getDeduplicatedChatHistoryFileNames,
     isChatPathValidationError,
+    isHeadChatFile,
+    legacyChatNames,
     normalizeCharacterChatDirectoryName,
     resolveCharacterChatDirectory,
     resolveCharacterChatFilePath,
@@ -292,7 +295,7 @@ function isGroupChatHeader(record) {
     return Boolean(record?.is_group_chat_header === true);
 }
 
-function buildGroupChatHeader(chatMetadata = {}, existingHeader = null) {
+export function buildGroupChatHeader(chatMetadata = {}, existingHeader = null) {
     return {
         ...(isGroupChatHeader(existingHeader) ? stripChatStorage(existingHeader) : {}),
         is_group_chat_header: true,
@@ -639,14 +642,8 @@ function getChatFileStats(filePath) {
         };
     }
 
-    const tailStats = fs.statSync(filePath);
-
-    return {
-        tailStats,
-        totalSize: tailStats.size,
-        latestMtimeMs: tailStats.mtimeMs,
-        isSqlite: false,
-    };
+    requireChatStorage(filePath);
+    throw new ChatMutationError(404, 'chat_not_found');
 }
 
 function getImportedChatBaseName(originalName, characterName) {
@@ -752,15 +749,29 @@ function normalizeImportedMessage(message, { chatScope, mesId }) {
 }
 
 function normalizeImportedChatRecords(records, fileName) {
-    const chatRecords = Array.isArray(records)
-        ? records.filter(record => _.isPlainObject(record))
-        : [];
-
+    if (!Array.isArray(records) || records.some(record => !_.isPlainObject(record))) return null;
+    const chatRecords = records;
     if (!chatRecords.length) {
         return null;
     }
 
     const [header, ...messages] = chatRecords;
+    if (header.split_part || header.chat_storage || messages.some(row => row.split_part || row.chat_storage || row.is_group_chat_header)) return null;
+    const messageIds = new Set();
+    const swipeIds = new Set();
+    for (const message of messages) {
+        const id = message.aikobots_message_uuid;
+        if (id !== undefined && (!isValidAikobotsUuid(id) || messageIds.has(id.toLowerCase()))) return null;
+        if (id) messageIds.add(id.toLowerCase());
+        if (message.swipe_info !== undefined && (!Array.isArray(message.swipe_info) || message.swipe_info.length > (message.swipes?.length ?? 0))) return null;
+        for (const info of message.swipe_info ?? []) {
+            if (!_.isPlainObject(info)) return null;
+            const swipe = info.aikobots_swipe_uuid;
+            if (swipe !== undefined && (!isValidAikobotsUuid(swipe) || swipeIds.has(swipe.toLowerCase()))) return null;
+            if (swipe) swipeIds.add(swipe.toLowerCase());
+        }
+    }
+    if (Object.hasOwn(header, 'mes') || messages.some(message => typeof message.mes !== 'string')) return null;
     const chatScope = `chat:${path.parse(String(fileName || '')).name}`;
 
     return {
@@ -773,8 +784,12 @@ function normalizeImportedChatRecords(records, fileName) {
 function normalizeImportedSerializedChat(serializedChat, fileName) {
     const records = String(serializedChat || '')
         .split('\n')
+        .filter(line => line.trim())
         .map(line => tryParse(line));
 
+    if (records.length && typeof records[0]?.mes === 'string') {
+        records.unshift({});
+    }
     return normalizeImportedChatRecords(records, fileName);
 }
 
@@ -785,7 +800,7 @@ function normalizeImportedSerializedChat(serializedChat, fileName) {
  * @returns {Promise<{sourceHeader: object, header: object, messages: object[]}|null>}
  */
 async function normalizeImportedSqliteChat(sqlitePath, fileName) {
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         return normalizeImportedChatRecords(getMessages(db), fileName);
     } finally {
@@ -964,7 +979,7 @@ export async function updateSqliteUserPersonaMessages({ filePath, requestBody, u
         throw new ChatMutationError(404, 'chat_not_found');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const operationId = requireRequestOperationId(requestBody);
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
@@ -1236,7 +1251,7 @@ async function throwIfSqliteChatFileIdentityRepairNeeded(sqlitePath) {
         return;
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const header = getChatHeader(db);
         if (header) {
@@ -1441,28 +1456,6 @@ export function applyForcePushLoadedMessageRange(logicalChatData, rangeStart, ra
     };
 }
 
-function normalizeLogicalChatDataForNoopCompare(chatData) {
-    if (!Array.isArray(chatData) || !_.isPlainObject(chatData[0])) {
-        return [];
-    }
-
-    const header = sanitizeChatHeaderForPersistence(chatData[0]);
-    delete header[CHAT_REVISION_KEY];
-    delete header[CHAT_LAST_SAVE_SESSION_KEY];
-
-    return [
-        header,
-        ...chatData.slice(1).map(message => sanitizeChatMessageForPersistence(message)),
-    ];
-}
-
-function isLogicalChatSaveNoop(existingChatData, nextChatData) {
-    return _.isEqual(
-        normalizeLogicalChatDataForNoopCompare(existingChatData),
-        normalizeLogicalChatDataForNoopCompare(nextChatData),
-    );
-}
-
 function isLoadedRangeSaveNoop(existingHeader, nextHeader, existingRangeMessages, nextRangeMessages) {
     const normalizedExistingHeader = sanitizeChatHeaderForPersistence(existingHeader);
     delete normalizedExistingHeader?.[CHAT_REVISION_KEY];
@@ -1578,6 +1571,7 @@ function validateUniqueLogicalMessageIdentities(messages) {
  */
 async function updateSqliteForcePushLoadedMessageRange({ filePath, requestBody, incomingHeader, rangeMessages, saveSessionId, regenerateIdentities = false }) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
+    requireChatStorage(filePath, isForcePushAuthorityRequest(requestBody));
     if (!fs.existsSync(sqlitePath)) {
         throw new ChatMutationError(409, 'loaded_range_requires_sqlite', 'Loaded-range update requires SQLite chat storage.');
     }
@@ -1593,7 +1587,7 @@ async function updateSqliteForcePushLoadedMessageRange({ filePath, requestBody, 
         throw new ChatMutationError(400, 'invalid_loaded_range');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     let header;
     let revisionCheck;
     let totalMessages;
@@ -1697,26 +1691,16 @@ export function serializeJsonl(data) {
     }).join('\n');
 }
 
-export function readJsonlObjects(filePath) {
-    if (!fs.existsSync(filePath)) {
-        return [];
-    }
-
-    const data = fs.readFileSync(filePath, 'utf8');
-    if (!data) {
-        return [];
-    }
-
-    return data
-        .split('\n')
-        .map(line => tryParse(line))
-        .filter(x => x);
+/** Require SQLite for normal chat access and protect unresolved sources. */
+function requireChatStorage(filePath, destructive = false) {
+    const issue = chatStorageIssue(filePath, destructive);
+    if (issue) throw new ChatMutationError(409, issue);
 }
 
 async function getChatSegments(filePath, { metadataOnly = false } = {}) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
     if (fs.existsSync(sqlitePath)) {
-        const db = await loadDb(sqlitePath);
+        const db = await loadDb(sqlitePath, { readonly: true });
         try {
             if (metadataOnly) {
                 const header = getChatHeader(db);
@@ -1760,28 +1744,8 @@ async function getChatSegments(filePath, { metadataOnly = false } = {}) {
         }
     }
 
-    const tailObjects = readJsonlObjects(replaceChatStorageExtension(filePath, '.jsonl'));
-
-    if (!tailObjects.length) {
-        return {
-            header: null,
-            storage: null,
-            tailMessages: [],
-            messages: [],
-        };
-    }
-
-    const header = tailObjects[0];
-    assertSupportedChatStorage(header);
-    const tailMessages = tailObjects.slice(1);
-
-    return {
-        header,
-        isSqlite: false,
-        storage: null,
-        tailMessages,
-        messages: tailMessages,
-    };
+    requireChatStorage(filePath);
+    return { header: null, storage: null, tailMessages: [], messages: [] };
 }
 
 function getSegmentLayout(segments) {
@@ -1819,7 +1783,7 @@ async function getLogicalChatMessages(filePath) {
     return messages;
 }
 
-function resolveLegacyGroupChatMetadata(user, chatId) {
+export function resolveLegacyGroupChatMetadata(user, chatId) {
     if (!chatId || !fs.existsSync(user.directories.groups)) {
         return {};
     }
@@ -1872,8 +1836,7 @@ async function getGroupChatPayload(filePath) {
 
 /** A JSONL-only history must be explicitly migrated before ordinary editing. */
 function requiresChatMigration(filePath) {
-    const { sqlitePath, jsonlPath } = getChatStorageCompanionPaths(filePath);
-    return !fs.existsSync(sqlitePath) && fs.existsSync(jsonlPath);
+    return chatStorageIssue(filePath) === 'chat_migration_required';
 }
 
 async function writeGroupChat(filePath, messages, chatMetadata = {}, existingHeader = null, { activityTimestamp = null } = {}) {
@@ -1896,6 +1859,7 @@ function normalizeGroupChatMetadataPayload(chatMetadata) {
 
 function assertNewGroupChatTarget(user, chatId, { allowExisting = false } = {}) {
     const targetPath = getGroupChatFilePath(user.directories.groupChats, chatId);
+    requireChatStorage(targetPath, true);
     const sqlitePath = replaceChatStorageExtension(targetPath, '.sqlite');
     const jsonlPath = replaceChatStorageExtension(targetPath, '.jsonl');
 
@@ -2034,7 +1998,7 @@ export async function updateGroupChatMessageRow({ filePath, requestBody, saveSes
         throw new ChatMutationError(400, 'save_session_id_required');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const operationId = requireRequestOperationId(requestBody);
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
@@ -2100,17 +2064,14 @@ export async function updateGroupChatMessageRow({ filePath, requestBody, saveSes
     }
 }
 
-async function ensureGroupChatHeader(user, chatId, filePath, { preserveLegacyJsonl = false } = {}) {
+async function ensureGroupChatHeader(user, chatId, filePath) {
+    requireChatStorage(filePath);
     const payload = await getGroupChatPayload(filePath);
     if (payload.hasHeader || payload.messages.length === 0) {
         return payload;
     }
 
     const chatMetadata = resolveLegacyGroupChatMetadata(user, chatId);
-    // Reading an unmigrated group history for export or recovery must not create a database.
-    if (preserveLegacyJsonl && requiresChatMigration(filePath)) {
-        return { header: buildGroupChatHeader(chatMetadata), messages: payload.messages, hasHeader: true };
-    }
     const writeResult = await writeGroupChat(filePath, payload.messages, chatMetadata);
     return {
         header: buildGroupChatHeader(chatMetadata),
@@ -2129,7 +2090,7 @@ async function buildChunkedGroupChatPayload(user, chatId, filePath, {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
 
     if (fs.existsSync(sqlitePath)) {
-        const db = await loadDb(sqlitePath);
+        const db = await loadDb(sqlitePath, { mustExist: true });
         let header;
         try {
             header = getChatHeader(db);
@@ -2153,25 +2114,12 @@ async function buildChunkedGroupChatPayload(user, chatId, filePath, {
         }
     }
 
-    const payload = await ensureGroupChatHeader(user, chatId, filePath, { preserveLegacyJsonl: true });
+    const payload = await ensureGroupChatHeader(user, chatId, filePath);
     if (payload.writeResult) {
         const chunk = await buildChunkedChatPayload(filePath, { rangeStart, count, hydrateFull, displayCount });
         return { ...chunk, chat_metadata: _.cloneDeep(chunk.header?.chat_metadata || {}), chat_revision: getChatRevision(chunk.header) };
     }
-    const chatData = payload.header ? [payload.header, ...payload.messages] : [];
-    const chunk = buildChunkedChatPayloadFromLogicalChatData(chatData, {
-        rangeStart,
-        count,
-        hydrateFull,
-        displayCount,
-    });
-    const chatMetadata = _.cloneDeep(chunk.header?.chat_metadata || payload.header?.chat_metadata || {});
-
-    return {
-        ...chunk,
-        chat_metadata: chatMetadata,
-        chat_revision: getChatRevision(chunk.header || payload.header),
-    };
+    throw new ChatMutationError(409, 'invalid_group_chat_header');
 }
 
 /**
@@ -2218,7 +2166,8 @@ export async function writeLogicalChat(filePath, header, messages, {
 
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
     const existingSqliteFile = fs.existsSync(sqlitePath);
-    const db = await loadDb(sqlitePath);
+    requireChatStorage(filePath, messageStartId === null);
+    const db = await loadDb(sqlitePath, { mustExist: existingSqliteFile || messageStartId !== null });
     let totalMessages = 0;
     let changedMessages = 0;
     let writeSucceeded = false;
@@ -2358,13 +2307,14 @@ export async function writeLogicalChat(filePath, header, messages, {
 /** Updates only participant message rows whose persisted avatar matches the renamed character. */
 export async function updateSqliteParticipantHistory({ filePath, oldAvatar, newAvatar, newName, saveSessionId = '' }) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
+    requireChatStorage(filePath, true);
     if (!fs.existsSync(sqlitePath)) {
         throw new ChatMutationError(404, 'chat_not_found');
     }
 
     const encodedOldAvatar = encodeURIComponent(oldAvatar);
     const encodedNewAvatar = encodeURIComponent(newAvatar);
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const header = getChatHeader(db);
         if (!header) {
@@ -2432,7 +2382,7 @@ export async function updateSqliteLoadedMessageRange({ filePath, requestBody, in
         });
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     let validation;
     let revisionCheck;
     let header;
@@ -2502,6 +2452,7 @@ export async function updateSqliteLoadedMessageRange({ filePath, requestBody, in
 /** Updates visibility for a bounded SQLite message range under revision and receipt checks. */
 export async function updateSqliteMessageVisibility({ filePath, requestBody, start, end, hide, nameFilter = '', saveSessionId, assertMutationAllowed = null, route = '/api/chats/message-visibility' }) {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
+    requireChatStorage(filePath);
     if (!fs.existsSync(sqlitePath)) {
         throw new ChatMutationError(409, 'visibility_requires_sqlite', 'Visibility update requires SQLite chat storage.');
     }
@@ -2512,7 +2463,7 @@ export async function updateSqliteMessageVisibility({ filePath, requestBody, sta
         throw new ChatMutationError(400, 'invalid_visibility_range');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const operationId = requireRequestOperationId(requestBody);
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
@@ -2626,7 +2577,7 @@ export async function buildChunkedChatPayload(filePath, {
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
 
     if (fs.existsSync(sqlitePath)) {
-        const db = await loadDb(sqlitePath);
+        const db = await loadDb(sqlitePath, { mustExist: true });
         try {
             const header = getChatHeader(db);
             const repair = repairSqliteChatMessageIdentities(db, sqlitePath, header);
@@ -2689,121 +2640,11 @@ export async function buildChunkedChatPayload(filePath, {
         }
     }
 
-    const segments = await getChatSegments(filePath, { metadataOnly: fs.existsSync(sqlitePath) });
-    const header = normalizeChatResponseHeader(segments.header);
-    const totalMessages = Array.isArray(segments.messages) ? segments.messages.length : 0;
-
-    if (!header) {
-        return {
-            mode: 'full',
-            header: null,
-            messages: [],
-            totalMessages: 0,
-            loadedRangeStart: 0,
-            loadedRangeEnd: -1,
-            tailStartId: 0,
-            tailEndId: -1,
-            headCount: 0,
-            tailCount: 0,
-        };
-    }
-
-    const normalizedCount = hydrateFull
-        ? totalMessages
-        : Math.max(1, Number(count) || config.displayCount);
-    const startId = Number.isInteger(rangeStart)
-        ? Math.max(0, Math.min(rangeStart, Math.max(0, totalMessages - 1)))
-        : Math.max(0, totalMessages - normalizedCount);
-    const endId = totalMessages > 0 ? Math.min(totalMessages - 1, startId + normalizedCount - 1) : -1;
-    const messages = totalMessages > 0 && endId >= startId
-        ? segments.messages.slice(startId, endId + 1)
-        : [];
-
+    requireChatStorage(filePath);
     return {
-        mode: 'full',
-        storageMode: 'jsonl',
-        header,
-        messages,
-        totalMessages,
-        loadedRangeStart: totalMessages > 0 ? startId : 0,
-        loadedRangeEnd: totalMessages > 0 ? endId : -1,
-        tailStartId: startId,
-        tailEndId: totalMessages > 0 ? totalMessages - 1 : -1,
-        headCount: startId,
-        tailCount: totalMessages - startId,
-        displayCount: config.displayCount,
-        isHydrated: hydrateFull || (startId === 0 && messages.length >= totalMessages),
-    };
-}
-
-function buildChunkedChatPayloadFromLogicalChatData(chatData, {
-    rangeStart = null,
-    count = null,
-    hydrateFull = false,
-    displayCount = LONG_CHAT_DISPLAY_DEFAULT,
-} = {}) {
-    const config = normalizeLongChatConfig({ displayCount });
-    const header = sanitizeChatHeaderForPersistence(Array.isArray(chatData) ? chatData[0] : null);
-    const logicalMessages = Array.isArray(chatData)
-        ? chatData.slice(1).map(message => sanitizeChatMessageForPersistence(message))
-        : [];
-    const totalMessages = logicalMessages.length;
-    const normalizedTailEndId = totalMessages > 0 ? totalMessages - 1 : -1;
-
-    if (!header) {
-        return {
-            mode: 'full',
-            storageMode: 'jsonl',
-            header: null,
-            messages: [],
-            totalMessages: 0,
-            loadedRangeStart: 0,
-            loadedRangeEnd: -1,
-            tailStartId: 0,
-            tailEndId: -1,
-            headCount: 0,
-            tailCount: 0,
-        };
-    }
-
-    let startId = 0;
-    let endId = totalMessages - 1;
-    let loadedRangeStart = totalMessages > 0 ? 0 : 0;
-    let loadedRangeEnd = totalMessages > 0 ? endId : -1;
-    let messages = totalMessages > 0
-        ? logicalMessages.slice(startId, endId + 1)
-        : [];
-    let isChunked = false;
-
-    if (!hydrateFull) {
-        const normalizedCount = Math.max(1, Number(count) || config.displayCount);
-        startId = Number.isInteger(rangeStart)
-            ? rangeStart
-            : Math.max(0, totalMessages - normalizedCount);
-        startId = Math.max(0, Math.min(startId, Math.max(0, totalMessages - 1)));
-        endId = Math.min(totalMessages - 1, startId + normalizedCount - 1);
-        loadedRangeStart = startId;
-        loadedRangeEnd = endId;
-        messages = totalMessages > 0
-            ? logicalMessages.slice(startId, endId + 1)
-            : [];
-        isChunked = (startId > 0 || endId < totalMessages - 1);
-    }
-
-    return {
-        mode: 'full',
-        storageMode: 'jsonl',
-        header,
-        messages,
-        totalMessages,
-        loadedRangeStart,
-        loadedRangeEnd,
-        tailStartId: startId,
-        tailEndId: normalizedTailEndId,
-        headCount: startId,
-        tailCount: totalMessages - startId,
-        displayCount: config.displayCount,
-        isHydrated: !isChunked,
+        mode: 'full', header: null, messages: [], totalMessages: 0,
+        loadedRangeStart: 0, loadedRangeEnd: -1, tailStartId: 0, tailEndId: -1,
+        headCount: 0, tailCount: 0,
     };
 }
 
@@ -2997,7 +2838,7 @@ async function getRepeatedSqliteOperationReceiptFromFile(sqlitePath, requestBody
     if (!fs.existsSync(sqlitePath) || !getRequestOperationId(requestBody)) {
         return null;
     }
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         return getRepeatedSqliteOperationReceipt(db, requestBody);
     } finally {
@@ -3034,7 +2875,7 @@ export async function updateSqliteChatMetadata({ filePath, requestBody, chatMeta
         throw new ChatMutationError(404, 'chat_not_found');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const operationId = requireRequestOperationId(requestBody);
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
@@ -3217,7 +3058,7 @@ export async function updateSqliteMessageByUuid({ filePath, requestBody, saveSes
     }
 
     const targetUuid = assertValidMessageUuid(requestBody?.message_uuid);
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3298,7 +3139,7 @@ export async function moveSqliteMessagesAdjacent({ filePath, requestBody, saveSe
         throw new ChatMutationError(400, 'message_move_same_target');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const operationId = requireRequestOperationId(requestBody);
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
@@ -3366,7 +3207,7 @@ export async function appendSqliteMessage({ filePath, requestBody, saveSessionId
         throw new ChatMutationError(400, 'invalid_message_payload');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3457,7 +3298,7 @@ export async function deleteSqliteMessageByUuid({ filePath, requestBody, saveSes
     }
 
     const targetUuid = assertValidMessageUuid(requestBody?.message_uuid);
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3523,7 +3364,7 @@ export async function truncateSqliteChatAfterUuid({ filePath, requestBody, saveS
 
     const truncateAll = requestBody?.truncate_all === true;
     const targetUuid = truncateAll ? null : assertValidMessageUuid(requestBody?.branch_point_uuid || requestBody?.message_uuid);
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3677,7 +3518,7 @@ export async function insertSqliteMessageAt({ filePath, requestBody, saveSession
     }
 
     const insertAt = requestBody?.insert_at;
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3723,7 +3564,7 @@ export async function cloneSqliteMessageAfter({ filePath, requestBody, saveSessi
         throw new ChatMutationError(400, 'invalid_message_id');
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         const repeatedReceipt = getRepeatedSqliteOperationReceipt(db, requestBody);
         if (repeatedReceipt) {
@@ -3798,7 +3639,7 @@ async function resolveDirectLogicalChat(filePath, options = {}) {
             totalMessages: segments.messageCount,
             lastMessage: segments.lastMessage,
             metadataOnly: true,
-            storageMode: segments.isSqlite ? 'sqlite' : 'jsonl',
+            storageMode: 'sqlite',
             storageHealthy: true,
             tailStartId: 0,
             tailEndId: segments.messageCount > 0 ? segments.messageCount - 1 : -1,
@@ -3816,7 +3657,7 @@ async function resolveDirectLogicalChat(filePath, options = {}) {
         totalMessages: layout.totalMessages,
         lastAvailableMessageId: findLastAvailableMessageId(messages),
         missingRanges: getMissingRangesForSegments(layout),
-        storageMode: segments.isSqlite ? 'sqlite' : 'jsonl',
+        storageMode: 'sqlite',
         storageHealthy: true,
         tailStartId: layout.tailStartId,
         tailEndId: layout.tailEndId,
@@ -3835,7 +3676,7 @@ async function resolveGroupLogicalChat(filePath, options = {}) {
             totalMessages: segments.messageCount,
             lastMessage: segments.lastMessage,
             metadataOnly: true,
-            storageMode: segments.isSqlite ? 'sqlite' : 'jsonl',
+            storageMode: 'sqlite',
             storageHealthy: true,
             tailStartId: 0,
             tailEndId: segments.messageCount > 0 ? segments.messageCount - 1 : -1,
@@ -3854,27 +3695,15 @@ async function resolveGroupLogicalChat(filePath, options = {}) {
             totalMessages: layout.totalMessages,
             lastAvailableMessageId: findLastAvailableMessageId(messages),
             missingRanges: getMissingRangesForSegments(layout),
-            storageMode: segments.isSqlite ? 'sqlite' : 'jsonl',
+            storageMode: 'sqlite',
             storageHealthy: true,
             tailStartId: layout.tailStartId,
             tailEndId: layout.tailEndId,
         };
     }
 
-    const messages = readJsonlObjects(replaceChatStorageExtension(filePath, '.jsonl'));
-    return {
-        chatType: 'group',
-        filePath,
-        header: null,
-        messages,
-        totalMessages: messages.length,
-        lastAvailableMessageId: findLastAvailableMessageId(messages),
-        missingRanges: [],
-        storageMode: 'jsonl',
-        storageHealthy: true,
-        tailStartId: 0,
-        tailEndId: messages.length > 0 ? messages.length - 1 : -1,
-    };
+    if (!segments.header) return { chatType: 'group', filePath, header: null, messages: [], totalMessages: 0, storageHealthy: false, storageMode: 'sqlite' };
+    throw new ChatMutationError(409, 'invalid_group_chat_header');
 }
 
 async function buildLogicalChatSummary(pathToFile, {
@@ -4004,6 +3833,7 @@ export async function resolveSqliteLogicalChatReference(directories, chatRef, op
     }
 
     const sqlitePath = filePath ? replaceChatStorageExtension(filePath, '.sqlite') : '';
+    requireChatStorage(filePath);
     if (!sqlitePath || !fs.existsSync(sqlitePath)) {
         return {
             chatType,
@@ -4020,7 +3850,7 @@ export async function resolveSqliteLogicalChatReference(directories, chatRef, op
         };
     }
 
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         db.run('BEGIN TRANSACTION');
         try {
@@ -4107,10 +3937,11 @@ export async function resolveCoreChatPayload(chatsDirectory, coreChatPayload) {
 
     if (avatarUrl && chatId) {
         const filePath = resolveCharacterChatFilePath(chatsDirectory, avatarUrl, chatId);
+        requireChatStorage(filePath);
         const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
 
         if (fs.existsSync(sqlitePath)) {
-            const db = await loadDb(sqlitePath);
+            const db = await loadDb(sqlitePath, { mustExist: true });
             try {
                 db.run('BEGIN TRANSACTION');
                 try {
@@ -4252,13 +4083,13 @@ function writeChatBackup(directory, name, chat, { skipThrottle = false, label = 
     }
 
     const sanitizedLabel = label ? `_${getSanitizedChatBackupName(label)}` : '';
-    const backupFile = path.join(directory, `${CHAT_BACKUPS_PREFIX}${name}${sanitizedLabel}_${generateTimestamp()}.jsonl`);
+    const backupFile = path.join(directory, `${CHAT_BACKUPS_PREFIX}${name}${sanitizedLabel}_${generateTimestamp()}_${crypto.randomUUID()}.jsonl`);
     writeFileAtomicSync(backupFile, chat, 'utf-8');
 
-    removeOldBackups(directory, backupPrefix);
+    removeOldBackups(directory, backupPrefix, null, { preserveMigration: true });
 
     if (!isNaN(maxTotalChatBackups) && maxTotalChatBackups >= 0) {
-        removeOldBackups(directory, CHAT_BACKUPS_PREFIX, maxTotalChatBackups);
+        removeOldBackups(directory, CHAT_BACKUPS_PREFIX, maxTotalChatBackups, { preserveMigration: true });
     }
 
     return backupFile;
@@ -4363,7 +4194,7 @@ export async function getChatSearchResult(chatFile, fragments = [], { isGroup = 
     const useMetadataOnly = fragments.length === 0;
     const sqlitePath = replaceChatStorageExtension(chatFile.path, '.sqlite');
     if (fs.existsSync(sqlitePath)) {
-        const db = await loadDb(sqlitePath);
+        const db = await loadDb(sqlitePath, { readonly: true });
         try {
             const fileNameText = path.parse(chatFile.path).name.toLowerCase();
             if (fragments.length > 0) {
@@ -4427,38 +4258,8 @@ export async function getChatSearchResult(chatFile, fragments = [], { isGroup = 
         }
     }
 
-    const logicalChat = isGroup
-        ? await resolveGroupLogicalChat(chatFile.path, { metadataOnly: useMetadataOnly })
-        : await resolveDirectLogicalChat(chatFile.path, { metadataOnly: useMetadataOnly });
-
-    const messages = useMetadataOnly ? [] : (logicalChat.messages || [])
-        .filter(message => message && typeof message.mes === 'string');
-
-    if (fragments.length && messages.length === 0) {
-        return null;
-    }
-
-    const lastMessage = useMetadataOnly ? logicalChat.lastMessage : messages[messages.length - 1];
-    const fileStats = getChatFileStats(chatFile.path);
-    const fallbackTimestamp = Math.round(fileStats.latestMtimeMs);
-    const lastMesDate = normalizeChatTimestamp(lastMessage?.send_date, fallbackTimestamp);
-    const result = {
-        file_name: chatFile.file_name,
-        file_size: chatFile.file_size,
-        file_size_bytes: fileStats.totalSize,
-        message_count: logicalChat.totalMessages,
-        last_mes: lastMesDate,
-        preview_message: getPreviewMessage(useMetadataOnly ? (lastMessage ? [lastMessage] : []) : messages),
-    };
-
-    if (!fragments.length) {
-        return result;
-    }
-
-    const text = [path.parse(chatFile.path).name, ...messages.map(message => message?.mes)].join('\n').toLowerCase();
-    const hasMatch = fragments.every(fragment => text.includes(fragment));
-
-    return hasMatch ? result : null;
+    requireChatStorage(chatFile.path);
+    return null;
 }
 
 process.on('exit', () => {
@@ -4683,7 +4484,7 @@ async function checkChatIntegrity(filePath, integritySlug) {
         return true;
     }
 
-    const segments = await getChatSegments(filePath);
+    const segments = await getChatSegments(filePath, { metadataOnly: true });
     const jsonData = segments.header;
     const chatIntegrity = jsonData?.chat_metadata?.integrity;
 
@@ -4720,10 +4521,97 @@ export async function getChatInfo(pathToFile, additionalData = {}, isGroup = fal
 
 export const router = express.Router();
 
+/** Resolve a migration request within the signed-in account's chat directories. */
+function migrationOwner(user, body) {
+    const { directories } = user;
+    if (body.type === 'group') {
+        const groupPath = getGroupFilePath(directories.groups, body.groupId);
+        const group = JSON.parse(fs.readFileSync(groupPath, 'utf8'));
+        if (String(group.id) !== String(body.groupId) || !Array.isArray(group.chats)) throw new ChatMutationError(404, 'group_not_found');
+        const ids = new Set([...group.chats, group.chat_id].filter(Boolean).map(id => validateStmbChatRef({ type: 'group', chatId: id }).chatId));
+        return { groupPath, group, ids, directory: directories.groupChats, key: String(group.id) };
+    }
+    if (body.type !== 'character' || !body.avatarUrl) throw new ChatMutationError(400, 'invalid_chat_reference');
+    const directory = resolveCharacterChatDirectory(directories.chats, body.avatarUrl);
+    if (fs.existsSync(directory) && !fs.lstatSync(directory).isDirectory()) throw new ChatMutationError(400, 'invalid_chat_reference');
+    const key = normalizeCharacterChatDirectoryName(body.avatarUrl);
+    return { directory, key };
+}
+
+/** Return filenames and file metadata only, including conflicts for administrator review. */
+router.post('/migration/list', async (request, response) => {
+    try {
+        const { directory, ids } = migrationOwner(request.user, request.body);
+        if (!fs.existsSync(directory)) return response.send([]);
+        const entries = fs.readdirSync(directory, { withFileTypes: true });
+        const result = [];
+        for (const file of legacyChatNames(entries)) {
+            if (isHeadChatFile(file)) continue;
+            const name = file.slice(0, -6);
+            if (ids && !ids.has(name)) continue;
+            const source = path.join(directory, file);
+            const stat = fs.lstatSync(source);
+            result.push({ name, size: stat.size, modified: stat.mtimeMs, conflict: fs.existsSync(replaceChatStorageExtension(source, '.sqlite')) });
+        }
+        return response.send(result.sort((a, b) => b.modified - a.modified));
+    } catch (error) {
+        return response.status(error.status || 400).send({ error: 'migration_list_unavailable' });
+    }
+});
+
+/** Reject records that would expose or lose transient lorebook data. */
+export function validateMigrationRecord(record, index) {
+    const sanitized = index < 0 ? sanitizeChatHeaderForPersistence(record) : sanitizeChatMessageForPersistence(record);
+    if (!_.isEqual(record, sanitized)) throw new ChatMutationError(409, 'unsafe_chat_metadata');
+}
+
+/** Convert one selected history, including a verified recovery copy. */
+router.post('/migration/convert', async (request, response) => {
+    try {
+        const body = request.body;
+        const owner = migrationOwner(request.user, body);
+        const group = body.type === 'group';
+        const reference = validateStmbChatRef(body);
+        if (group ? !reference.chatId : !reference.fileName) throw new ChatMutationError(400, 'invalid_chat_reference');
+        const file = group
+            ? resolveGroupChatFilePath(owner.directory, reference.chatId)
+            : resolveCharacterChatFilePath(request.user.directories.chats, reference.avatarUrl, reference.fileName);
+        const sqlite = replaceChatStorageExtension(file, '.sqlite');
+        const name = path.basename(sqlite, '.sqlite');
+        if (!name || name === '.' || name === '..') throw new ChatMutationError(400, 'invalid_chat_reference');
+        const convert = async () => {
+            const current = migrationOwner(request.user, body);
+            if (group && !current.ids.has(name)) throw new ChatMutationError(404, 'chat_not_found');
+            const metadata = group && (String(current.group.chat_id) === name ? current.group.chat_metadata : current.group.past_metadata?.[name]);
+            const backupPath = path.join(request.user.directories.backups, getChatBackupPrefix(owner.key) + 'migration_' + crypto.randomUUID() + '.jsonl');
+            const authorize = async () => {
+                await request.activeSessionOperation?.assertAllowed();
+                if (!isBackupEnabled || !fs.existsSync(request.user.directories.backups)) throw new ChatMutationError(409, 'backup_unavailable');
+                if (group && !migrationOwner(request.user, body).ids.has(name)) throw new ChatMutationError(409, 'chat_storage_conflict');
+            };
+            await withChatSaveLock(backupPath, () => convertLegacyChat(sqlite, {
+                groupHeader: group ? buildGroupChatHeader(metadata) : undefined,
+                backupPath, authorize,
+                validate: validateMigrationRecord,
+            }));
+        };
+        if (group) await withGroupMetadataLock(owner.groupPath, convert);
+        else await convert();
+        return response.send({ storageMode: 'sqlite', name: group ? name : path.basename(sqlite) });
+    } catch (error) {
+        if (isActiveSessionError(error)) return sendActiveSessionRequired(response);
+        if (isChatPathValidationError(error)) return sendChatPathValidationError(response, error);
+        const code = error instanceof ChatMutationError ? error.error : ['chat_storage_conflict', 'chat_not_found'].includes(error.message) ? error.message : 'chat_conversion_failed';
+        return response.status(error.status || 409).send({ error: code });
+    }
+});
+
+
 
 router.post('/message/clone', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
+        requireChatStorage(filePath);
         if (!fs.existsSync(filePath) && !fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
             return response.status(404).send({ error: 'chat_not_found' });
         }
@@ -4811,7 +4699,7 @@ async function decideGenerationRecovery(request, filePath, handle) {
     const { generation_id: id, action, texts, name } = request.body;
     const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
     if (!fs.existsSync(sqlitePath)) throw new ChatMutationError(404, 'chat_not_found');
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { mustExist: true });
     try {
         await request.activeSessionOperation?.assertAllowed();
         const job = getGenerationJob(id, handle);
@@ -4897,13 +4785,14 @@ router.post('/generation-recovery', async (request, response) => {
         const filePath = identity.groupId
             ? getGroupChatFilePath(dirs.groupChats, identity.chatId)
             : resolveCharacterChatFilePath(dirs.chats, identity.characterAvatar, identity.chatId);
+        requireChatStorage(filePath);
         const result = await withChatSaveLock(filePath, () => decideGenerationRecovery(request, filePath, handle));
         response.setHeader('Cache-Control', 'no-store');
         return response.send(result);
     } catch (error) {
         if (isActiveSessionError(error)) return sendActiveSessionRequired(response);
         if (isChatPathValidationError(error)) return response.sendStatus(400);
-        return response.status(error instanceof ChatMutationError ? error.status : 500).send({ error: 'recovery_failed' });
+        return response.status(error instanceof ChatMutationError ? error.status : 500).send({ error: error.error === 'chat_migration_required' ? error.error : 'recovery_failed' });
     }
 });
 
@@ -4911,6 +4800,7 @@ router.post('/message/insert', validateAvatarUrlMiddleware, async function (requ
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -4944,6 +4834,7 @@ router.post('/message/append', validateAvatarUrlMiddleware, async function (requ
         const directoryName = normalizeCharacterChatDirectoryName(request.body.avatar_url);
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -4977,6 +4868,7 @@ router.post('/message/update', validateAvatarUrlMiddleware, async function (requ
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5009,6 +4901,7 @@ router.post('/message/move', validateAvatarUrlMiddleware, async function (reques
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5040,6 +4933,7 @@ router.post('/message/delete', validateAvatarUrlMiddleware, async function (requ
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5073,6 +4967,7 @@ router.post('/truncate-after', validateAvatarUrlMiddleware, async function (requ
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5106,6 +5001,7 @@ router.post('/regenerate-prepare', validateAvatarUrlMiddleware, async function (
     try {
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5149,6 +5045,7 @@ router.post('/metadata', validateAvatarUrlMiddleware, async function (request, r
 
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, fileName);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5189,6 +5086,7 @@ router.post('/group/metadata', async function (request, response) {
 
         const filePath = getGroupChatFilePath(request.user.directories.groupChats, chatId);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5223,7 +5121,6 @@ router.post('/group/metadata', async function (request, response) {
 
 router.post('/message-visibility', validateAvatarUrlMiddleware, async function (request, response) {
     try {
-        const directoryName = normalizeCharacterChatDirectoryName(request.body.avatar_url);
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         const start = Number(request.body.start);
         const end = request.body.end === undefined ? start : Number(request.body.end);
@@ -5234,6 +5131,7 @@ router.post('/message-visibility', validateAvatarUrlMiddleware, async function (
             return response.status(400).send({ error: 'invalid_visibility_range' });
         }
 
+        requireChatStorage(filePath);
         if (!fs.existsSync(filePath) && !fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
             return response.status(404).send({ error: 'chat_not_found' });
         }
@@ -5253,68 +5151,8 @@ router.post('/message-visibility', validateAvatarUrlMiddleware, async function (
                 return response.send(payload);
             }
 
-            const segments = await getChatSegments(filePath);
-            const layout = getSegmentLayout(segments);
-
-            if (!segments.header) {
-                return response.status(404).send({ error: 'chat_not_found' });
-            }
-
-            const revisionCheck = requireChatMutationRequest(request.body, segments.header);
-
-            if (end >= layout.totalMessages) {
-                return response.status(400).send({ error: 'invalid_visibility_range' });
-            }
-
-            const messages = segments.messages.slice();
-            let changed = 0;
-            for (let messageId = start; messageId <= end; messageId++) {
-                const message = messages[messageId];
-                if (!message || (nameFilter && message.name !== nameFilter)) {
-                    continue;
-                }
-
-                if (message.is_system !== hide) {
-                    changed++;
-                }
-                message.is_system = hide;
-            }
-
-            if (changed === 0) {
-                return response.send({
-                    result: 'ok',
-                    changed: 0,
-                    chat_revision: getChatRevision(segments.header),
-                    storage_mode: 'full',
-                    tailStartId: layout.tailStartId,
-                    tailEndId: layout.tailEndId,
-                    headCount: layout.headCount,
-                    tailCount: layout.tailCount,
-                });
-            }
-
-            const nextRevision = revisionCheck.nextRevision;
-            const header = setChatRevision(stripChatStorage(segments.header), nextRevision, getRequestSaveSessionId(request.body));
-            const writeResult = await writeLogicalChat(filePath, header, messages, {
-                allowExistingSqliteFullReplacement: true,
-                routeName: '/api/chats/message-visibility',
-                operationType: 'visibility_rewrite',
-                requestBody: request.body,
-                isPrivilegedOperation: true,
-                activityTimestamp: Date.now(),
-            });
-            getBackupFunction(request.user.profile.handle)(request.user.directories.backups, directoryName, writeResult.fullJsonl);
-
-            return response.send({
-                result: 'ok',
-                changed,
-                chat_revision: nextRevision,
-                storage_mode: writeResult.storageMode,
-                tailStartId: writeResult.tailStartId,
-                tailEndId: writeResult.tailEndId,
-                headCount: writeResult.headCount,
-                tailCount: writeResult.tailCount,
-            });
+            requireChatStorage(filePath);
+            return response.status(404).send({ error: 'chat_not_found' });
         });
     } catch (error) {
         if (isActiveSessionError(error)) {
@@ -5348,6 +5186,7 @@ router.post('/group/message-visibility', async function (request, response) {
 
         const filePath = getGroupChatFilePath(request.user.directories.groupChats, chatId);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -5396,6 +5235,7 @@ router.post('/sync-user-persona', validateAvatarUrlMiddleware, async function (r
         if (!personaValidation.ok) {
             return response.status(personaValidation.status).send({ error: personaValidation.error });
         }
+        requireChatStorage(sqlitePath);
         if (!fs.existsSync(sqlitePath)) {
             return response.status(404).send({ error: 'chat_not_found' });
         }
@@ -5445,10 +5285,12 @@ router.post('/member/rename-history', validateAvatarUrlMiddleware, async functio
 
         const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
         if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) {
+            requireChatStorage(filePath);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
         return await withChatSaveLock(filePath, async () => {
+            requireChatStorage(filePath, true);
             await request.activeSessionOperation?.assertAllowed();
             const result = await updateSqliteParticipantHistory({
                 filePath,
@@ -5504,10 +5346,10 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 }
             }
 
-            let logicalChatData = chatData;
+            const logicalChatData = chatData;
             const sqlitePath = replaceChatStorageExtension(filePath, '.sqlite');
             const existingSqliteChat = fs.existsSync(sqlitePath);
-            const existingSegments = fs.existsSync(filePath) || existingSqliteChat
+            const existingSegments = existingSqliteChat
                 ? await getChatSegments(filePath, { metadataOnly: existingSqliteChat })
                 : null;
             if (existingSqliteChat) {
@@ -5521,6 +5363,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 : { currentRevision: 0, nextRevision: 1 };
 
             if (existingSqliteChat && existingSegments?.header) {
+                if (isForcePushAuthorityRequest(request.body) || request.body.full_chat === true) requireChatStorage(filePath, true);
                 await throwIfSqliteChatFileIdentityRepairNeeded(sqlitePath);
             }
 
@@ -5530,6 +5373,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 if (existingSqliteChat) {
                     await assertChatSaveMutationAllowed(request);
                     if (isForcePushAuthorityRequest(request.body)) {
+                        requireChatStorage(filePath, true);
                         await backupPreForcePushServerChat(request.user, filePath, directoryName);
                     }
                     const payload = await updateSqliteLoadedMessageRange({
@@ -5549,32 +5393,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                     return response.send(responsePayload);
                 }
 
-                const existingChat = await getLogicalChatData(filePath);
-                if (existingChat.length === 0) {
-                    return response.status(400).send({ error: 'invalid_loaded_range' });
-                }
-
-                const isForcePush = isForcePushAuthorityRequest(request.body);
-                const loadedRangeResult = isForcePush
-                    ? applyForcePushLoadedMessageRange(existingChat, request.body.loaded_range_start, chatData.slice(1), request.body.loaded_range_end, request.body)
-                    : applyLoadedMessageRange(existingChat, request.body.loaded_range_start, chatData.slice(1), request.body.loaded_range_end);
-                if (!isForcePush) {
-                    const messageCountValidation = validateSubmittedMessageCount(request.body, existingChat.length - 1);
-                    if (!messageCountValidation.ok) {
-                        return response.status(400).send({ error: messageCountValidation.error });
-                    }
-                }
-                if (!loadedRangeResult.ok) {
-                    return response.status(400).send({ error: loadedRangeResult.error });
-                }
-                if (isForcePush) {
-                    await backupPreForcePushServerChat(request.user, filePath, directoryName);
-                }
-
-                logicalChatData = [
-                    chatData[0] ?? existingChat[0],
-                    ...loadedRangeResult.chatData.slice(1),
-                ];
+                return response.status(400).send({ error: 'invalid_loaded_range' });
             } else if (request.body.save_mode !== undefined) {
                 return response.status(400).send({ error: 'invalid_save_mode' });
             } else if (request.body.full_chat !== true) {
@@ -5598,24 +5417,6 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 });
 
                 return response.status(validation.status).send({ error: validation.error });
-            }
-
-            const existingChatData = existingSegments?.header ? await getLogicalChatData(filePath) : [];
-            const saveIsNoop = existingChatData.length > 0 && isLogicalChatSaveNoop(existingChatData, logicalChatData);
-
-            if (saveIsNoop) {
-                const layout = getSegmentLayout(existingSegments);
-
-                return response.send({
-                    result: 'ok',
-                    chat_revision: revisionCheck.currentRevision,
-                    storage_mode: existingSegments?.isSqlite ? 'sqlite' : 'jsonl',
-                    tailStartId: layout.tailStartId,
-                    tailEndId: layout.tailEndId,
-                    headCount: layout.headCount,
-                    tailCount: layout.tailCount,
-                    payload: null,
-                });
             }
 
             const header = setChatRevision(logicalChatData[0], revisionCheck.nextRevision, getRequestSaveSessionId(request.body));
@@ -5675,16 +5476,9 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
             return response.send({});
         }
 
-        const requestedFilePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
-        const chatPaths = getChatStorageCompanionPaths(requestedFilePath);
-        const sqliteExists = fs.existsSync(chatPaths.sqlitePath);
-        const jsonlExists = fs.existsSync(chatPaths.jsonlPath);
-        const filePath = sqliteExists ? chatPaths.sqlitePath : chatPaths.jsonlPath;
-        const chatFileExists = sqliteExists || jsonlExists;
-
-        if (!chatFileExists) {
-            return response.send({});
-        }
+        const filePath = resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file_name);
+        requireChatStorage(filePath);
+        if (!fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite'))) return response.send({});
 
         if (request.body.chunked) {
             const config = normalizeLongChatConfig({
@@ -5699,7 +5493,7 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
                 console.error('Failed to update user last activity for direct chat read:', error);
             }
             return await withChatSaveLock(filePath, async () => {
-                if (request.body.for_editing === true && requiresChatMigration(filePath)) {
+                if (requiresChatMigration(filePath)) {
                     return response.status(409).send({ error: 'chat_migration_required' });
                 }
                 return response.send(await buildChunkedChatPayload(filePath, {
@@ -5716,8 +5510,9 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
         } catch (error) {
             console.error('Failed to update user last activity for direct chat read:', error);
         }
-        return response.send(await getLogicalChatData(filePath));
+        return await withChatSaveLock(filePath, async () => response.send(await getLogicalChatData(filePath)));
     } catch (error) {
+        if (error instanceof ChatMutationError) return response.status(error.status).send({ error: error.error });
         if (isUnsupportedSplitTailChatError(error)) {
             return sendUnsupportedSplitTailChatError(response, error);
         }
@@ -5764,7 +5559,7 @@ async function getStmbCopyReplay(targetPath, operationId, requestBody) {
     let marker;
     let header;
     if (fs.existsSync(sqlitePath)) {
-        const db = await loadDb(sqlitePath);
+        const db = await loadDb(sqlitePath, { mustExist: true });
         try {
             if (!getOperationReceipt(db, operationId, requestBody)) return null;
             header = getChatHeader(db);
@@ -5778,9 +5573,8 @@ async function getStmbCopyReplay(targetPath, operationId, requestBody) {
             db.close();
         }
     } else {
-        const segments = await getChatSegments(targetPath);
-        header = segments?.header;
-        marker = getStmbCopyMarker(header);
+        requireChatStorage(targetPath);
+        return null;
     }
     if (marker?.operation_id !== operationId) return null;
     return {
@@ -5830,7 +5624,7 @@ function applyRequestedSwipeToPrefix(messages, prefixEndId, requestBody) {
 async function readChatPrefixForCopy(sourcePath, prefixEndId) {
     const sourceSqlitePath = replaceChatStorageExtension(sourcePath, '.sqlite');
     if (fs.existsSync(sourceSqlitePath)) {
-        const db = await loadDb(sourceSqlitePath);
+        const db = await loadDb(sourceSqlitePath, { mustExist: true });
         try {
             const sourceHeader = getChatHeader(db);
             if (prefixEndId >= getMessageCount(db)) {
@@ -5843,13 +5637,8 @@ async function readChatPrefixForCopy(sourcePath, prefixEndId) {
         }
     }
 
-    const logicalChat = await getLogicalChatData(sourcePath);
-    const sourceHeader = logicalChat[0];
-    const allMessages = logicalChat.slice(1);
-    if (prefixEndId >= allMessages.length) {
-        throw new ChatMutationError(400, 'invalid_message_id');
-    }
-    return { sourceHeader, messages: allMessages.slice(0, prefixEndId + 1) };
+    requireChatStorage(sourcePath);
+    throw new ChatMutationError(404, 'source_chat_not_found');
 }
 
 function getChatMetadataMainOverride(requestBody, isGroup) {
@@ -5891,6 +5680,8 @@ async function copyPrefixWithMemoryBooks({
 }) {
     const kind = normalizeStmbCopyKind(request.body);
     const operationId = requireRequestOperationId(request.body);
+    requireChatStorage(sourcePath);
+    requireChatStorage(targetPath, allowExistingTarget);
     const replay = await getStmbCopyReplay(targetPath, operationId, request.body);
     if (replay) return replay;
     if (hasPrimaryChatStorageFile(targetPath) && !allowExistingTarget) {
@@ -5903,6 +5694,8 @@ async function copyPrefixWithMemoryBooks({
         const existingNames = new Set(listLorebookNamesForAllocation(request.user));
 
         return await withChatSaveLocks([sourcePath, targetPath], async () => {
+            requireChatStorage(sourcePath);
+            requireChatStorage(targetPath, allowExistingTarget);
             const replayInsideLock = await getStmbCopyReplay(targetPath, operationId, request.body);
             if (replayInsideLock) return replayInsideLock;
             if (hasPrimaryChatStorageFile(targetPath) && !allowExistingTarget) {
@@ -5986,7 +5779,7 @@ async function copyPrefixWithMemoryBooks({
             if (rollbackCopy) {
                 const sourceSqlitePath = replaceChatStorageExtension(sourcePath, '.sqlite');
                 if (!fs.existsSync(sourceSqlitePath)) throw new StmbChatCopyError('stmb_copy_rollback_unsafe', 'Memory Book rollback requires verified message identities. Nothing was created.');
-                const db = await loadDb(sourceSqlitePath);
+                const db = await loadDb(sourceSqlitePath, { mustExist: true });
                 try {
                     const uuidMap = new Map(messages.map((message, index) => [message[AIKOBOTS_MESSAGE_UUID_KEY], targetMessages[index][AIKOBOTS_MESSAGE_UUID_KEY]]));
                     const resolved = new Map();
@@ -6101,6 +5894,7 @@ router.post('/save-prefix', validateAvatarUrlMiddleware, async function (request
         const prefixEndId = Number(request.body.prefix_end_id);
         const headerOverrides = _.isObject(request.body.header_overrides) ? request.body.header_overrides : {};
 
+        requireChatStorage(sourcePath);
         if ((!fs.existsSync(sourcePath) && !fs.existsSync(replaceChatStorageExtension(sourcePath, '.sqlite'))) || !Number.isInteger(prefixEndId) || prefixEndId < 0) {
             return response.sendStatus(400);
         }
@@ -6134,6 +5928,7 @@ router.post('/save-prefix', validateAvatarUrlMiddleware, async function (request
         }
 
         return await withChatSaveLocks([sourcePath, targetPath], async () => {
+            requireChatStorage(targetPath, true);
             const targetConflict = getNewChatTargetConflict(sourcePath, targetPath);
             if (targetConflict) {
                 const status = targetConflict === 'target_chat_exists' ? 409 : 400;
@@ -6144,7 +5939,7 @@ router.post('/save-prefix', validateAvatarUrlMiddleware, async function (request
             let messages;
             const sourceSqlitePath = replaceChatStorageExtension(sourcePath, '.sqlite');
             if (fs.existsSync(sourceSqlitePath)) {
-                const db = await loadDb(sourceSqlitePath);
+                const db = await loadDb(sourceSqlitePath, { mustExist: true });
                 try {
                     sourceHeader = getChatHeader(db);
                     const messageCount = getMessageCount(db);
@@ -6156,9 +5951,8 @@ router.post('/save-prefix', validateAvatarUrlMiddleware, async function (request
                     db.close();
                 }
             } else {
-                const logicalChat = await getLogicalChatData(sourcePath);
-                sourceHeader = logicalChat[0];
-                messages = logicalChat.slice(1, prefixEndId + 2);
+                requireChatStorage(sourcePath);
+                return response.status(404).send({ error: 'source_chat_not_found' });
             }
 
             if (!sourceHeader || messages.length !== prefixEndId + 1) {
@@ -6218,15 +6012,15 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         const renamedCompanions = getChatStorageCompanionPaths(pathToRenamedFile);
 
         return await withChatSaveLocks([pathToOriginalFile, pathToRenamedFile], async () => {
+            requireChatStorage(pathToRenamedFile, true);
             if (!hasPrimaryChatStorageFile(pathToOriginalFile) || hasPrimaryChatStorageFile(pathToRenamedFile)) {
                 console.error('Either Source or Destination files are not available');
                 return response.status(400).send({ error: true });
             }
 
+            requireChatStorage(pathToOriginalFile, true);
             if (fs.existsSync(originalCompanions.sqlitePath)) {
                 await backupSqliteDatabaseFile(originalCompanions.sqlitePath, renamedCompanions.sqlitePath);
-            } else if (fs.existsSync(originalCompanions.jsonlPath)) {
-                copyLegacyJsonlFile(originalCompanions.jsonlPath, renamedCompanions.jsonlPath);
             } else {
                 return response.status(404).send({ error: 'chat_not_found' });
             }
@@ -6243,6 +6037,7 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         if (isChatPathValidationError(error)) {
             return sendChatPathValidationError(response, error);
         }
+        if (error instanceof ChatMutationError) return response.status(error.status).send({ error: error.error });
         console.error('Error renaming chat file:', error);
         return response.status(500).send({ error: true });
     }
@@ -6259,7 +6054,8 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
                 return response.sendStatus(400);
             }
 
-            const segments = await getChatSegments(filePath, { metadataOnly: fs.existsSync(replaceChatStorageExtension(filePath, '.sqlite')) });
+            requireChatStorage(filePath, true);
+            const segments = await getChatSegments(filePath, { metadataOnly: true });
             requireChatMutationRequest(request.body, segments.header);
             await request.activeSessionOperation?.assertAllowed();
             if (request.body.backup_before_delete === true) {
@@ -6298,6 +6094,8 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
             : resolveCharacterChatFilePath(request.user.directories.chats, request.body.avatar_url, request.body.file);
         const sqlitePath = replaceChatStorageExtension(filename, '.sqlite');
         const exportfilename = request.body.exportfilename;
+        const issue = chatStorageIssue(filename);
+        if (issue) return response.status(409).send({ error: issue });
 
         if (!fs.existsSync(filename) && !fs.existsSync(sqlitePath)) {
             const errorMessage = {
@@ -6325,7 +6123,7 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
         // Explicit JSONL export path; normal chat persistence remains SQLite-only.
         if (request.body.format === 'jsonl') {
             try {
-                const logicalChatData = await getLogicalChatData(filename);
+                const logicalChatData = await withChatSaveLock(sqlitePath, () => getLogicalChatData(filename));
                 const exportChatData = request.body.preserve_aikobots_metadata === false
                     ? stripAikobotsIdentityMetadata(logicalChatData)
                     : logicalChatData;
@@ -6348,7 +6146,7 @@ router.post('/export', validateAvatarUrlMiddleware, async function (request, res
         }
 
         let buffer = '';
-        const messages = await getLogicalChatMessages(filename);
+        const messages = await withChatSaveLock(sqlitePath, () => getLogicalChatMessages(filename));
         for (const data of messages) {
             if (data.is_system) {
                 continue;
@@ -6553,9 +6351,9 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
             let lines = data.split('\n');
             const header = lines.find(line => line.trim()) || '';
 
-            const jsonData = JSON.parse(header);
+            const jsonData = tryParse(header);
 
-            if (!(jsonData.user_name !== undefined || jsonData.name !== undefined)) {
+            if (!_.isPlainObject(jsonData) || !(jsonData.user_name !== undefined || jsonData.name !== undefined || jsonData.chat_metadata !== undefined)) {
                 console.error('Incorrect chat format .jsonl');
                 return response.status(400).send({ error: true, message: 'Incorrect chat format .jsonl' });
             }
@@ -6574,7 +6372,7 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
                 // import normal chats in an attempt to import a Chub chat
                 flattenedChat = flattenChubChat(userName, characterName, lines);
             } catch (error) {
-                console.warn('Failed to flatten Chub Chat data: ', error);
+                console.warn('Failed to flatten Chub Chat data.');
             }
 
             const fileName = getImportedChatFileName(fileNames);
@@ -6582,7 +6380,7 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
             const normalizedImportedChat = normalizeImportedSerializedChat(flattenedChat, fileName);
 
             if (!normalizedImportedChat?.header) {
-                throw new Error('Imported chat could not be normalized.');
+                return response.status(400).send({ error: 'invalid_chat_import' });
             }
 
             fileNames.push(fileName);
@@ -6651,12 +6449,7 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
         if (error instanceof ChatMutationError) {
             return response.status(error.status || 400).send({ error: error.error, message: error.message, ...error.details });
         }
-        console.error('Failed to import chat:', {
-            format,
-            avatarUrl,
-            originalName: request.file?.originalname,
-            error,
-        });
+        console.error('Chat import failed.');
         return response.status(500).send({ error: true, message: 'Chat import failed. Check the server log for details.' });
     }
 });
@@ -6673,7 +6466,7 @@ router.post('/group/get', async (request, response) => {
 
         if (hasPrimaryChatStorageFile(pathToFile)) {
             return await withChatSaveLock(pathToFile, async () => {
-                if (request.body.for_editing === true && requiresChatMigration(pathToFile)) {
+                if (requiresChatMigration(pathToFile)) {
                     return response.status(409).send({ error: 'chat_migration_required' });
                 }
                 if (request.body.chunked) {
@@ -6716,7 +6509,7 @@ router.post('/group/get', async (request, response) => {
                     });
                 }
 
-                const payload = await ensureGroupChatHeader(request.user, id, pathToFile, { preserveLegacyJsonl: true });
+                const payload = await ensureGroupChatHeader(request.user, id, pathToFile);
                 const jsonData = payload.messages;
                 const chatMetadata = _.cloneDeep(payload.header?.chat_metadata || {});
                 try {
@@ -6762,7 +6555,8 @@ router.post('/group/delete', async (request, response) => {
 
         return await withChatSaveLock(pathToFile, async () => {
             if (hasPrimaryChatStorageFile(pathToFile)) {
-                const segments = await getChatSegments(pathToFile, { metadataOnly: fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite')) });
+                requireChatStorage(pathToFile, true);
+                const segments = await getChatSegments(pathToFile, { metadataOnly: true });
                 requireChatMutationRequest(request.body, segments.header);
                 await request.activeSessionOperation?.assertAllowed();
                 if (request.body.backup_before_delete === true) {
@@ -6808,6 +6602,7 @@ router.post('/group/create-from-direct', validateAvatarUrlMiddleware, async (req
         }
 
         const sourcePath = resolveCharacterChatFilePath(request.user.directories.chats, avatarUrl, request.body.file_name);
+        requireChatStorage(sourcePath);
         const sourceSqlitePath = replaceChatStorageExtension(sourcePath, '.sqlite');
         if (!fs.existsSync(sourcePath) && !fs.existsSync(sourceSqlitePath)) {
             return response.status(404).send({ error: 'source_chat_not_found' });
@@ -6819,6 +6614,7 @@ router.post('/group/create-from-direct', validateAvatarUrlMiddleware, async (req
         }
 
         return await withChatSaveLock(sourcePath, async () => {
+            requireChatStorage(sourcePath);
             const sourceRecords = await getLogicalChatData(sourcePath);
             if (!sourceRecords.length) {
                 return response.status(404).send({ error: 'source_chat_not_found' });
@@ -6877,6 +6673,7 @@ router.post('/group/copy-prefix', async (request, response) => {
         }
 
         const sourcePath = getGroupChatFilePath(request.user.directories.groupChats, sourceId);
+        requireChatStorage(sourcePath);
         if (!fs.existsSync(sourcePath) && !fs.existsSync(replaceChatStorageExtension(sourcePath, '.sqlite'))) {
             return response.status(404).send({ error: 'source_chat_not_found' });
         }
@@ -6921,7 +6718,7 @@ router.post('/group/copy-prefix', async (request, response) => {
             let messages;
             const sourceSqlitePath = replaceChatStorageExtension(sourcePath, '.sqlite');
             if (fs.existsSync(sourceSqlitePath)) {
-                const db = await loadDb(sourceSqlitePath);
+                const db = await loadDb(sourceSqlitePath, { mustExist: true });
                 try {
                     sourceHeader = getChatHeader(db);
                     if (prefixEndId >= getMessageCount(db)) {
@@ -6932,9 +6729,8 @@ router.post('/group/copy-prefix', async (request, response) => {
                     db.close();
                 }
             } else {
-                const sourcePayload = await ensureGroupChatHeader(request.user, sourceId, sourcePath);
-                sourceHeader = sourcePayload.header;
-                messages = sourcePayload.messages.slice(0, prefixEndId + 1);
+                requireChatStorage(sourcePath);
+                return response.status(404).send({ error: 'source_chat_not_found' });
             }
             if (!sourceHeader || messages.length !== prefixEndId + 1) {
                 return response.status(400).send({ error: 'invalid_message_id' });
@@ -7019,17 +6815,19 @@ router.post('/group/member/rename-history', async (request, response) => {
                 groupChanged = true;
             }
 
+            for (const id of group.chats) requireChatStorage(getGroupChatFilePath(request.user.directories.groupChats, id), true);
             let changedChats = 0;
             let changedMessages = 0;
             for (const chatId of group.chats) {
                 const chatPath = getGroupChatFilePath(request.user.directories.groupChats, chatId);
+                requireChatStorage(chatPath, true);
                 if (!fs.existsSync(chatPath) && !fs.existsSync(replaceChatStorageExtension(chatPath, '.sqlite'))) {
                     continue;
                 }
 
                 await withChatSaveLock(chatPath, async () => {
                     if (!fs.existsSync(replaceChatStorageExtension(chatPath, '.sqlite'))) {
-                        await ensureGroupChatHeader(request.user, chatId, chatPath);
+                        requireChatStorage(chatPath);
                     }
                     const updateResult = await updateSqliteParticipantHistory({
                         filePath: chatPath,
@@ -7084,6 +6882,7 @@ router.patch('/group/message/update', async (request, response) => {
 
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
+        requireChatStorage(pathToFile);
         if (!fs.existsSync(pathToFile) && !fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
             return response.status(404).send({ error: 'chat_not_found' });
         }
@@ -7124,6 +6923,7 @@ router.post('/group/message/update', async (request, response) => {
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7164,6 +6964,7 @@ router.post('/group/message/move', async (request, response) => {
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7204,6 +7005,7 @@ router.post('/group/message/append', async (request, response) => {
         const backupOwnerKey = getVerifiedGroupBackupOwnerKey(request.user, id, request.body.group_id);
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7245,6 +7047,7 @@ router.post('/group/message/delete', async (request, response) => {
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7286,6 +7089,7 @@ router.post('/group/truncate-after', async (request, response) => {
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7326,6 +7130,7 @@ router.post('/group/message/clone', async (request, response) => {
 
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
+        requireChatStorage(pathToFile);
         if (!fs.existsSync(pathToFile) && !fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
             return response.status(404).send({ error: 'chat_not_found' });
         }
@@ -7368,6 +7173,7 @@ router.post('/group/message/insert', async (request, response) => {
         const id = request.body.id;
         const pathToFile = getGroupChatFilePath(request.user.directories.groupChats, id);
         if (!fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'))) {
+            requireChatStorage(pathToFile);
             return response.status(404).send({ error: 'chat_not_found' });
         }
 
@@ -7421,13 +7227,10 @@ router.post('/group/save', async (request, response) => {
             const chat_data = request.body.chat;
             if (requiresChatMigration(pathToFile)) return response.status(409).send({ error: 'chat_migration_required' });
             const groupSqliteExists = fs.existsSync(replaceChatStorageExtension(pathToFile, '.sqlite'));
-            const existingPayload = groupSqliteExists
-                ? null
-                : await getGroupChatPayload(pathToFile);
             const loadedRangeSqliteSegments = groupSqliteExists
                 ? await getChatSegments(pathToFile, { metadataOnly: true })
                 : null;
-            const effectiveExistingPayload = existingPayload ?? {
+            const effectiveExistingPayload = {
                 header: loadedRangeSqliteSegments?.header || null,
                 messages: [],
                 hasHeader: isGroupChatHeader(loadedRangeSqliteSegments?.header),
@@ -7440,6 +7243,7 @@ router.post('/group/save', async (request, response) => {
             }
 
             if (groupSqliteExists && effectiveExistingPayload.header) {
+                if (isForcePushAuthorityRequest(request.body) || request.body.full_chat === true) requireChatStorage(pathToFile, true);
                 await throwIfSqliteChatFileIdentityRepairNeeded(replaceChatStorageExtension(pathToFile, '.sqlite'));
             }
             const revisionCheck = effectiveExistingPayload.header || Object.prototype.hasOwnProperty.call(request.body || {}, 'base_revision')
@@ -7456,7 +7260,7 @@ router.post('/group/save', async (request, response) => {
                 revisionCheck.nextRevision,
                 getRequestSaveSessionId(request.body),
             );
-            let messages = chat_data;
+            const messages = chat_data;
             const writeOptions = {
                 regenerateIdentities: request.body.regenerate_identities === true,
                 requestBody: request.body,
@@ -7469,6 +7273,7 @@ router.post('/group/save', async (request, response) => {
                 if (groupSqliteExists) {
                     await assertChatSaveMutationAllowed(request);
                     if (isForcePushAuthorityRequest(request.body)) {
+                        requireChatStorage(pathToFile, true);
                         await backupPreForcePushServerChat(request.user, pathToFile, backupOwnerKey);
                     }
                     const payload = await updateSqliteLoadedMessageRange({
@@ -7485,40 +7290,7 @@ router.post('/group/save', async (request, response) => {
                     return response.send({ ok: true, chat_revision: payload.chat_revision, storage_mode: payload.storage_mode });
                 }
 
-                if (!effectiveExistingPayload.header) {
-                    return response.status(400).send({ error: 'invalid_loaded_range' });
-                }
-
-                const isForcePush = isForcePushAuthorityRequest(request.body);
-                const existingLogicalChat = [effectiveExistingPayload.header, ...effectiveExistingPayload.messages];
-                const loadedRangeResult = isForcePush
-                    ? applyForcePushLoadedMessageRange(
-                        existingLogicalChat,
-                        request.body.loaded_range_start,
-                        chat_data,
-                        request.body.loaded_range_end,
-                        request.body,
-                    )
-                    : applyLoadedMessageRange(
-                        existingLogicalChat,
-                        request.body.loaded_range_start,
-                        chat_data,
-                        request.body.loaded_range_end,
-                    );
-                if (!isForcePush) {
-                    const messageCountValidation = validateSubmittedMessageCount(request.body, effectiveExistingPayload.messages.length);
-                    if (!messageCountValidation.ok) {
-                        return response.status(400).send({ error: messageCountValidation.error });
-                    }
-                }
-                if (!loadedRangeResult.ok) {
-                    return response.status(400).send({ error: loadedRangeResult.error });
-                }
-                if (isForcePush) {
-                    await backupPreForcePushServerChat(request.user, pathToFile, backupOwnerKey);
-                }
-
-                messages = loadedRangeResult.chatData.slice(1);
+                return response.status(400).send({ error: 'invalid_loaded_range' });
             } else if (request.body.save_mode !== undefined) {
                 return response.status(400).send({ error: 'invalid_save_mode' });
             } else if (request.body.full_chat !== true) {
@@ -7572,10 +7344,10 @@ router.post('/group/save', async (request, response) => {
 for (const endpoint of ['find-messages', 'read-selected-messages']) {
     router.post(`/${endpoint}`, async (request, response) => {
         try {
-            return response.send(await readChatMessageSearch(request.user.directories, request.body, resolveLogicalChatReference, endpoint === 'read-selected-messages'));
+            return response.send(await readChatMessageSearch(request.user.directories, request.body, endpoint === 'read-selected-messages'));
         } catch (error) {
             const status = isChatPathValidationError(error) ? 400 : [400, 404, 409].includes(error.status) ? error.status : 500;
-            return response.status(status).send({ error: status === 409 ? 'chat_search_stale' : 'chat_search_unavailable' });
+            return response.status(status).send({ error: error.code === 'chat_migration_required' ? error.code : status === 409 ? 'chat_search_stale' : 'chat_search_unavailable' });
         }
     });
 }
@@ -7633,7 +7405,7 @@ router.post('/search', validateAvatarUrlMiddleware, async function (request, res
                 return response.send([]);
             }
 
-            chatFiles = getDeduplicatedChatHistoryFileNames(fs.readdirSync(directoryPath), { includeLegacyJsonl: false })
+            chatFiles = getDeduplicatedChatHistoryFileNames(fs.readdirSync(directoryPath))
                 .map(fileName => {
                     const filePath = path.join(directoryPath, fileName);
                     const stats = getChatFileStats(filePath);
@@ -7721,7 +7493,7 @@ router.post('/orphaned', async function (request, response) {
             const avatarUrl = `${orphanKey}.png`;
             const orphanChatDir = path.join(request.user.directories.chats, orphanKey);
             const orphanChatFiles = await fs.promises.readdir(orphanChatDir, { withFileTypes: true }).catch(() => []);
-            const directChatFiles = getDeduplicatedChatHistoryFileNames(orphanChatFiles, { includeLegacyJsonl: false });
+            const directChatFiles = getDeduplicatedChatHistoryFileNames(orphanChatFiles);
 
             const directChats = fragments.length
                 ? (await Promise.all(directChatFiles
@@ -7794,9 +7566,11 @@ router.post('/orphaned', async function (request, response) {
                 }
             }
 
-            if (directChats.length > 0 || relatedGroups.length > 0) {
+            const hasUnmigrated = !fragments.length && legacyChatNames(orphanChatFiles).some(name => !isHeadChatFile(name));
+            if (directChats.length > 0 || relatedGroups.length > 0 || hasUnmigrated) {
                 orphanEntries.push({
                     orphan_key: orphanKey,
+                    ...(hasUnmigrated && { has_unmigrated: true }),
                     direct_chats: directChats,
                     related_groups: relatedGroups,
                 });
@@ -7831,7 +7605,7 @@ router.post('/recent', async function (request, response) {
                 const pathStats = await fs.promises.stat(pathToChats);
                 if (pathStats.isDirectory()) {
                     const chatFiles = await fs.promises.readdir(pathToChats);
-                    const storageFiles = getDeduplicatedChatHistoryFileNames(chatFiles, { includeLegacyJsonl: false });
+                    const storageFiles = getDeduplicatedChatHistoryFileNames(chatFiles);
 
                     for (const file of storageFiles) {
                         const filePath = path.join(pathToChats, file);
@@ -7869,7 +7643,7 @@ router.post('/recent', async function (request, response) {
 
         const getRootChatFiles = async () => {
             const dirents = await fs.promises.readdir(request.user.directories.chats, { withFileTypes: true });
-            const chatFiles = getDeduplicatedChatHistoryFileNames(dirents, { includeLegacyJsonl: false });
+            const chatFiles = getDeduplicatedChatHistoryFileNames(dirents);
 
             for (const file of chatFiles) {
                 const filePath = path.join(request.user.directories.chats, file);

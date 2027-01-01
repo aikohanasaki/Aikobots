@@ -14,7 +14,7 @@ import {
     is_send_press,
     neutralCharacterName,
     newAssistantChat,
-    openCharacterChat,
+    openManageChatsOwnerChat,
     printCharactersDebounced,
     renameGroupOrCharacterChat,
     saveSettingsDebounced,
@@ -27,7 +27,7 @@ import {
     unshallowCharacter,
     updateRemoteChatName,
 } from '../script.js';
-import { deleteGroupChatByName, getGroupAvatar, groups, is_group_generating, openGroupById, openGroupChat } from './group-chats.js';
+import { deleteGroupChatByName, getGroupAvatar, groups, is_group_generating } from './group-chats.js';
 import { t } from './i18n.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
 import { getMessageTimeStamp } from './RossAscends-mods.js';
@@ -481,15 +481,9 @@ async function openRecentCharacterChat(avatarId, fileName) {
     }
 
     try {
-        await selectCharacterById(characterId);
+        if (!await openManageChatsOwnerChat({ type: 'character', id: characterId }, fileName)) return;
         setActiveCharacter(avatarId);
         saveSettingsDebounced();
-        const currentChatId = getCurrentChatId();
-        if (currentChatId === fileName) {
-            console.debug(`Chat ${fileName} is already open.`);
-            return;
-        }
-        await openCharacterChat(fileName);
     } catch (error) {
         console.error('Error opening recent chat:', error);
         toastr.error(appendErrorCode(t`Failed to open recent chat. See console for details.`, error));
@@ -509,15 +503,9 @@ async function openRecentGroupChat(groupId, fileName) {
     }
 
     try {
-        await openGroupById(groupId);
+        if (!await openManageChatsOwnerChat({ type: 'group', id: groupId }, fileName)) return;
         setActiveGroup(groupId);
         saveSettingsDebounced();
-        const currentChatId = getCurrentChatId();
-        if (currentChatId === fileName) {
-            console.debug(`Chat ${fileName} is already open.`);
-            return;
-        }
-        await openGroupChat(groupId, fileName);
     } catch (error) {
         console.error('Error opening recent group chat:', error);
         toastr.error(appendErrorCode(t`Failed to open recent group chat. See console for details.`, error));

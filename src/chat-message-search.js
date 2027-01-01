@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { validateStmbChatRef, resolveCharacterChatFilePath, resolveGroupChatFilePath } from './chat-paths.js';
-import { replaceChatStorageExtension } from './chat-storage.js';
+import { assertChatStorage, replaceChatStorageExtension } from './chat-storage.js';
 import { loadDb, getChatHeader, getLogicalMessageRow, getLogicalMessageRowByUuid } from './sqlite-manager.js';
 
 const digest = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -34,8 +34,8 @@ function project(message, index) {
     };
 }
 
-/** Executes a bounded search/read in one SQLite snapshot, or the existing legacy logical reader. */
-export async function readChatMessageSearch(directories, body, readLegacy, selected = false) {
+/** Executes a bounded search/read in one SQLite snapshot, using an existing database. */
+export async function readChatMessageSearch(directories, body, selected = false) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) fail();
     if (!['character', 'group'].includes(body.chatRef?.type)) fail();
     const reference = validateStmbChatRef(body?.chatRef);
@@ -91,22 +91,14 @@ export async function readChatMessageSearch(directories, body, readLegacy, selec
             const start = Math.max(0, offset - 100);
             const end = Math.min(message.mes.length, offset + Math.min(query.length, 200) + 200);
             const { mes, ...summary } = message;
-            matches.push({ ...summary, preview: `${start ? '…' : ''}${mes.slice(start, end)}${end < mes.length ? '…' : ''}` });
+            matches.push({ ...summary, preview: `${start ? 'â€¦' : ''}${mes.slice(start, end)}${end < mes.length ? 'â€¦' : ''}` });
         }
         return { revision, total, matches, nextCursor, scanned };
     };
 
     if (!fs.existsSync(sqlitePath)) {
-        if (!fs.existsSync(replaceChatStorageExtension(filePath, '.jsonl'))) fail(404);
-        const state = await readLegacy(directories, reference);
-        if (state.storageHealthy === false || state.missingRanges?.length) fail(409);
-        const messages = state.messages;
-        const revision = digest([reference, state.header, messages]);
-        const start = cursor === null ? 0 : cursor + 1;
-        if (!Number.isInteger(start)) fail();
-        return run(revision, function* () {
-            for (let index = start; index < messages.length; index++) yield { index, cursor: index, message: messages[index] };
-        }, identity => messages[identity.index] ? project(messages[identity.index], identity.index) : null, messages.length);
+        assertChatStorage(filePath);
+        fail(404);
     }
 
     const db = await loadDb(sqlitePath, { readonly: true });

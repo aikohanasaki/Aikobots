@@ -7,7 +7,8 @@ import { getSettingsBackupFilePrefix } from './settings.js';
 import { CHAT_BACKUPS_PREFIX, getDeduplicatedChatHistoryFileNames, getLogicalChatData, isHeadChatFile } from './chats.js';
 import { tryParse } from '../util.js';
 import { SETTINGS_FILE } from '../constants.js';
-import { deleteChatStorageCompanions, getChatStorageCompanionPaths, withChatSaveLock } from '../chat-storage.js';
+import { assertResolvedChatInventory } from '../chat-paths.js';
+import { assertChatStorage, deleteChatStorageCompanions, withChatSaveLock } from '../chat-storage.js';
 import { exportDatabaseFile } from '../sqlite-manager.js';
 import { advanceDataMaidScan, finalizeDataMaidScan, getDataMaidScanPaths, hashDataMaidReference } from '../data-maid-scan.js';
 import {
@@ -25,14 +26,6 @@ const LAYOUT_ASSET_REFERENCE_PATTERN = new RegExp(`${LAYOUT_ASSET_ROUTE_PREFIX.r
 const normalizeComparablePath = filePath => process.platform === 'win32'
     ? path.normalize(filePath).toLowerCase()
     : path.normalize(filePath);
-const getChatStoragePathsForCleanup = filePath => {
-    const extension = path.extname(filePath).toLowerCase();
-    if (extension !== '.jsonl' && extension !== '.sqlite') {
-        return [filePath];
-    }
-
-    return Object.values(getChatStorageCompanionPaths(filePath));
-};
 const resolveComparablePath = async filePath => {
     try {
         return normalizeComparablePath(await fs.promises.realpath(filePath));
@@ -62,6 +55,7 @@ const buildTokenPathsFromReport = report => Object.entries(report)
         const stat = isLorebook && fs.existsSync(filePath) ? fs.statSync(filePath) : null;
         return {
             path: filePath,
+            category,
             hash: sha256(filePath),
             kind: isLorebook ? 'lorebook' : 'file',
             name: isLorebook ? path.parse(filePath).name : undefined,
@@ -220,6 +214,14 @@ export class DataMaidService {
             lorebooks: !category || category === 'lorebooks' ? await this.#collectLorebooks() : [],
         };
 
+        try {
+            assertResolvedChatInventory(this.directories);
+        } catch {
+            for (const key of ['images', 'files', 'lorebooks', 'chats', 'groupChats']) {
+                report[key] = [];
+                if (!this.unavailableCategories.includes(key)) this.unavailableCategories.push(key);
+            }
+        }
         return report;
     }
 
@@ -342,7 +344,7 @@ export class DataMaidService {
                 }
             }
         } catch (error) {
-            if (this.references) {
+            {
                 this.unavailableCategories.push('images');
                 return [];
             }
@@ -427,7 +429,7 @@ export class DataMaidService {
                 }
             }
         } catch (error) {
-            if (this.references) {
+            {
                 this.unavailableCategories.push('files');
                 return [];
             }
@@ -458,7 +460,7 @@ export class DataMaidService {
                 if (folder.isDirectory() && !knownChatFolders.has(folder.name)) {
                     const chatFiles = await fs.promises.readdir(path.join(this.directories.chats, folder.name), { withFileTypes: true });
                     for (const file of chatFiles) {
-                        if (file.isFile() && (path.parse(file.name).ext === '.jsonl' || path.parse(file.name).ext === '.sqlite') && !isHeadChatFile(file.name)) {
+                        if (file.isFile() && path.parse(file.name).ext === '.sqlite' && !isHeadChatFile(file.name)) {
                             result.push(path.join(this.directories.chats, folder.name, file.name));
                         }
                     }
@@ -503,7 +505,7 @@ export class DataMaidService {
             }
             const groupChats = await fs.promises.readdir(this.directories.groupChats, { withFileTypes: true });
             for (const file of groupChats) {
-                if (file.isFile() && (path.parse(file.name).ext === '.jsonl' || path.parse(file.name).ext === '.sqlite') && !isHeadChatFile(file.name)) {
+                if (file.isFile() && path.parse(file.name).ext === '.sqlite' && !isHeadChatFile(file.name)) {
                     if (!knownGroupChats.has(path.parse(file.name).name)) {
                         result.push(path.join(this.directories.groupChats, file.name));
                     }
@@ -696,7 +698,7 @@ export class DataMaidService {
             const prefix = CHAT_BACKUPS_PREFIX;
             const backups = await fs.promises.readdir(this.directories.backups, { withFileTypes: true });
             for (const file of backups) {
-                if (file.isFile() && file.name.startsWith(prefix)) {
+                if (file.isFile() && file.name.startsWith(prefix) && file.name.endsWith('.jsonl')) {
                     result.push(path.join(this.directories.backups, file.name));
                 }
             }
@@ -758,8 +760,7 @@ export class DataMaidService {
 
             return allChats;
         } catch (error) {
-            console.error('[Data Maid] Error parsing chats:', error);
-            return [];
+            throw new Error('Chat references unavailable');
         }
     }
 
@@ -798,30 +799,22 @@ export class DataMaidService {
 
             return allMetadata;
         } catch (error) {
-            console.error('[Data Maid] Error parsing chats:', error);
-            return [];
+            throw new Error('Chat references unavailable');
         }
     }
 
     /**
      * Parses a single chat file and returns an array of chat messages.
-     * Each line in the JSONL file represents one message.
      * @param {string} filePath Path to the chat file to parse.
      * @returns {Promise<DataMaidMessage[]>} Parsed chat messages as an array.
      */
     async #parseChatFile(filePath) {
         try {
-            const logicalChat = await getLogicalChatData(filePath);
-            if (logicalChat.length > 0) {
-                return logicalChat;
-            }
-
-            const content = await fs.promises.readFile(filePath, 'utf-8');
-            const chatData = content.split('\n').map(tryParse).filter(Boolean);
-            return chatData;
-        } catch (error) {
-            console.error(`[Data Maid] Error reading chat file ${filePath}:`, error);
-            return [];
+            const records = await getLogicalChatData(filePath);
+            if (!records.length) throw new Error('Missing chat header');
+            return records;
+        } catch {
+            throw new Error('Chat references unavailable');
         }
     }
 
@@ -948,14 +941,10 @@ router.get('/view', async (req, res) => {
             return res.sendStatus(403);
         }
 
-        const storagePaths = getChatStoragePathsForCleanup(fileEntry.path);
-        const pathToFile = fs.existsSync(fileEntry.path)
-            ? fileEntry.path
-            : storagePaths.find(filePath => ['.jsonl', '.sqlite'].includes(path.extname(filePath).toLowerCase()) && fs.existsSync(filePath));
+        const pathToFile = fileEntry.path;
+        if (fileEntry.category !== 'chatBackups' && /\.jsonl$/i.test(pathToFile)) return res.sendStatus(409);
+        if (!fs.existsSync(pathToFile)) return res.sendStatus(404);
 
-        if (!pathToFile) {
-            return res.sendStatus(404);
-        }
 
         const fileBuffer = path.extname(pathToFile).toLowerCase() === '.sqlite'
             ? await withChatSaveLock(pathToFile, async () => await exportDatabaseFile(pathToFile))
@@ -988,6 +977,17 @@ router.post('/delete', async (req, res) => {
         const fileEntries = hashes
             .map(hash => authorizedPaths.find(entry => entry.hash === hash))
             .filter(Boolean);
+        if (fileEntries.length !== hashes.length) return res.status(409).send({ error: 'cleanup_conflict' });
+        if (fileEntries.some(entry => !entry.category || ['images', 'files', 'chats', 'groupChats', 'lorebooks'].includes(entry.category))) {
+            try {
+                assertResolvedChatInventory(req.user.directories);
+                for (const entry of fileEntries) {
+                    if (['chats', 'groupChats'].includes(entry.category)) assertChatStorage(entry.path, true);
+                }
+            } catch {
+                return res.status(409).send({ error: 'cleanup_conflict' });
+            }
+        }
         const kinds = new Set(fileEntries.map(entry => entry.kind || 'file'));
         if (kinds.has('lorebook-conflict')) {
             return res.status(409).json({ error: 'lorebook_cleanup_conflict' });
@@ -1021,8 +1021,10 @@ router.post('/delete', async (req, res) => {
             }
 
             const extension = path.extname(fileEntry.path).toLowerCase();
-            if (extension === '.jsonl' || extension === '.sqlite') {
+            if (extension === '.sqlite' && ['chats', 'groupChats'].includes(fileEntry.category)) {
                 await withChatSaveLock(fileEntry.path, async () => deleteChatStorageCompanions(fileEntry.path));
+            } else if (fileEntry.category === 'chatBackups') {
+                await withChatSaveLock(fileEntry.path, async () => fs.promises.unlink(fileEntry.path));
             } else if (fs.existsSync(fileEntry.path)) {
                 await fs.promises.unlink(fileEntry.path);
             }

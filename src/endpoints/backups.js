@@ -3,7 +3,9 @@ import fs, { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
 import sanitize from 'sanitize-filename';
 
-import { CHAT_BACKUPS_PREFIX, getChatInfo } from './chats.js';
+import readline from 'node:readline';
+import { withChatSaveLock } from '../chat-storage.js';
+import { CHAT_BACKUPS_PREFIX, normalizeChatTimestamp } from './chats.js';
 
 export const router = express.Router();
 
@@ -54,6 +56,35 @@ function getRequestedChatBackupPath(request, name) {
     return filePath;
 }
 
+/** Read only recovery files, without resolving a live chat companion. */
+async function backupSummary(filePath) {
+    const stat = await fsPromises.lstat(filePath);
+    if (!stat.isFile()) return null;
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    let count = 0;
+    let last;
+    try {
+        for await (const line of lines) {
+            if (!line.trim()) continue;
+            const record = JSON.parse(line);
+            if (typeof record?.mes === 'string') {
+                count++;
+                last = record;
+            }
+        }
+    } catch {
+        return null;
+    } finally {
+        lines.close();
+        stream.destroy();
+    }
+    return {
+        file_name: path.basename(filePath), file_size: `${(stat.size / 1024).toFixed(2)}kb`,
+        file_size_bytes: stat.size, chat_items: count, last_mes: normalizeChatTimestamp(last?.send_date, stat.mtimeMs),
+    };
+}
+
 router.post('/chat/list', async (request, response) => {
     try {
         const ownerKeys = normalizeBackupOwnerKeys(request.body?.owner_key, request.body?.owner_keys);
@@ -71,7 +102,7 @@ router.post('/chat/list', async (request, response) => {
 
         const backupModels = (await Promise.all(backupFiles.map(async (name) => {
             const filePath = path.join(request.user.directories.backups, name);
-            return await getChatInfo(filePath);
+            return await backupSummary(filePath);
         }))).filter(info => info?.file_name);
 
         return response.json(backupModels);
@@ -114,7 +145,7 @@ router.post('/chat/delete', async (request, response) => {
             return response.sendStatus(404);
         }
 
-        await fsPromises.unlink(filePath);
+        await withChatSaveLock(filePath, async () => fsPromises.unlink(filePath));
         return response.sendStatus(204);
     } catch (error) {
         console.error('Failed to delete chat backup:', error);

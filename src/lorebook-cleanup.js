@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { read as readCharacterCard } from './character-card-parser.js';
-import { getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
+import { assertResolvedChatInventory, getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
 import { withChatSaveLock } from './chat-storage.js';
 import { SETTINGS_FILE } from './constants.js';
 import { readHiddenLorebookBindings } from './hidden-lorebook-bindings.js';
@@ -59,33 +59,9 @@ export function addChatMetadataReferences(names, metadata) {
     addStmbStateReferences(names, metadata.STMemoryBooks);
 }
 
-function readFirstJsonlLine(filePath) {
-    const descriptor = fs.openSync(filePath, 'r');
-    const chunks = [];
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    try {
-        while (true) {
-            const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null);
-            if (bytesRead === 0) break;
-            const chunk = buffer.subarray(0, bytesRead);
-            const newlineIndex = chunk.indexOf(0x0A);
-            chunks.push(Buffer.from(newlineIndex === -1 ? chunk : chunk.subarray(0, newlineIndex)));
-            if (newlineIndex !== -1) break;
-        }
-    } finally {
-        fs.closeSync(descriptor);
-    }
-    return Buffer.concat(chunks).toString('utf8').replace(/\r$/, '');
-}
-
 async function readChatHeader(filePath) {
-    if (path.extname(filePath).toLowerCase() !== '.sqlite') {
-        const firstLine = readFirstJsonlLine(filePath);
-        return firstLine ? JSON.parse(firstLine) : null;
-    }
-
     return await withChatSaveLock(filePath, async () => {
-        const db = await loadDb(filePath);
+        const db = await loadDb(filePath, { readonly: true });
         try {
             return getChatHeader(db);
         } finally {
@@ -180,6 +156,7 @@ export async function collectReferencedLorebookNames(user, { chatReferences, onC
     }
 
     if (!chatReferences) {
+        assertResolvedChatInventory(user.directories);
         const chatFiles = [
             ...listChatFiles(user.directories.chats, { recursive: true }),
             ...listChatFiles(user.directories.groupChats),

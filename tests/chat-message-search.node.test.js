@@ -17,7 +17,7 @@ async function setup(t, messages) {
     const db = await loadDb(path.join(root, 'sample.sqlite'));
     setMessages(db, [{ chat_metadata: {}, chat_revision: 1 }, ...messages.map(message => ({ aikobots_message_uuid: randomUUID(), ...message }))]);
     db.close();
-    return { root, directories, chatRef, request: (body, selected = false) => readChatMessageSearch(directories, { chatRef, ...body }, null, selected) };
+    return { root, directories, chatRef, request: (body, selected = false) => readChatMessageSearch(directories, { chatRef, ...body }, selected) };
 }
 
 test('server search pages hidden/current text only and reads exact selections without changing storage', async t => {
@@ -69,18 +69,16 @@ test('search bounds scanning and rejects stale pages, changed identities and inv
     await assert.rejects(fixture.request({ chatRef: { type: 'group', chatId: 'missing' }, query: 'needle' }), { status: 404 });
 });
 
-test('legacy search uses fingerprint-bound indices without assigning identities', async t => {
+test('search and selection reject JSONL-only histories without opening them', async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-extract-legacy-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    fs.writeFileSync(path.join(root, 'legacy.jsonl'), '{}\n');
-    const messages = [{ mes: 'needle', is_system: true }, { mes: 'next' }];
-    const request = (body, selected = false) => readChatMessageSearch({ groupChats: root }, { chatRef: { type: 'group', chatId: 'legacy' }, ...body }, async () => ({ messages, storageHealthy: true }), selected);
-    const found = await request({ query: 'needle' });
-    assert.equal(found.matches[0].uuid, '');
-    assert.equal((await request({ revision: found.revision, messages: found.matches }, true)).messages[0].mes, 'needle');
-    assert.equal('aikobots_message_uuid' in messages[0], false);
-    messages[0].mes = 'edited';
-    await assert.rejects(request({ revision: found.revision, messages: found.matches }, true), { status: 409 });
+    const file = path.join(root, 'legacy.jsonl');
+    fs.writeFileSync(file, 'invalid synthetic history');
+    const chatRef = { type: 'group', chatId: 'legacy' };
+    const request = (body, selected) => readChatMessageSearch({ groupChats: root }, { chatRef, ...body }, selected);
+    await assert.rejects(request({ query: 'needle' }), { code: 'chat_migration_required' });
+    await assert.rejects(request({ revision: 'old', messages: [{}] }, true), { code: 'chat_migration_required' });
+    assert.equal(fs.existsSync(path.join(root, 'legacy.sqlite')), false);
 });
 
 test('read-only database opens cannot recreate deleted chats or mutate existing messages', async t => {

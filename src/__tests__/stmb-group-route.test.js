@@ -666,7 +666,7 @@ describe('STMB multi-lorebook group route', () => {
         expect(JSON.stringify(response.payload)).not.toContain('alice-id');
     });
 
-    it('saves numeric scene boundaries for legacy JSONL chats without message UUIDs', async () => {
+    it('rejects unavailable SQLite scenes without falling back to JSONL', async () => {
         resolveSqliteLogicalChatReference.mockResolvedValue({ sqliteMissing: true });
         resolveLogicalChatReference.mockResolvedValue({
             storageMode: 'jsonl',
@@ -677,12 +677,9 @@ describe('STMB multi-lorebook group route', () => {
 
         await handler(makeRequest(), response);
 
-        expect(response.statusCode).toBe(200);
-        expect(resolveLogicalChatReference).toHaveBeenCalledTimes(1);
-        const primaryEntry = Object.values(transactionSave.mock.calls[0][2].entries)[0];
-        expect(primaryEntry).toMatchObject({ STMB_start: 1, STMB_end: 4 });
-        expect(primaryEntry).not.toHaveProperty('STMB_startUuid');
-        expect(primaryEntry).not.toHaveProperty('STMB_endUuid');
+        expect(response.statusCode).toBe(409);
+        expect(resolveLogicalChatReference).not.toHaveBeenCalled();
+        expect(transactionSave).not.toHaveBeenCalled();
     });
 
     it('allocates canonical numbers from managed memories, not unrelated or consolidated entries', async () => {

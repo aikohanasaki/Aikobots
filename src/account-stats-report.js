@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import Database from 'better-sqlite3';
 import { collectRecords, modelFamily, personaLookup, wordCounter } from './account-stats-records.js';
 import moment from 'moment';
-import { getDeduplicatedChatHistoryFileNames, isHeadChatFile } from './chat-paths.js';
+import { getDeduplicatedChatHistoryFileNames, legacyChatNames } from './chat-paths.js';
 import { addChatMetadataReferences, collectReferencedLorebookNames } from './lorebook-cleanup.js';
 import { countOwnedLorebookBindings } from './lorebook-repository.js';
 
@@ -79,7 +79,11 @@ function* listChats(directory, group, incomplete, relative = '') {
         if (error?.code !== 'ENOENT' || relative) incomplete.unreadableDirectories++;
         return;
     }
-    for (const name of getDeduplicatedChatHistoryFileNames(entries).sort()) {
+    const sqlite = getDeduplicatedChatHistoryFileNames(entries);
+    const missing = new Set(legacyChatNames(entries).map(name => name.replace(/(?:\.head)?\.jsonl$/i, '.sqlite')));
+    for (const name of sqlite) missing.delete(name);
+    incomplete.unreadableChats += missing.size;
+    for (const name of sqlite.sort()) {
         yield { file: path.join(directory, relative, name), group, avatar: relative ? `${relative.split(path.sep)[0]}.png` : '' };
     }
     for (const entry of entries.filter(entry => entry.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -87,39 +91,7 @@ function* listChats(directory, group, incomplete, relative = '') {
     }
 }
 
-/** Streams complete UTF-8 JSONL lines with a bounded buffer, including an unterminated last line. */
-async function* jsonlLines(file) {
-    let pieces = [];
-    let length = 0;
-    let lineNumber = 0;
-    const stream = fs.createReadStream(file);
-    try {
-        for await (const chunk of stream) {
-            let start = 0;
-            for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
-                const part = chunk.subarray(start, end);
-                const line = length + part.length > MAX_RECORD_BYTES ? null : Buffer.concat([...pieces, part]).toString('utf8').trim();
-                lineNumber++;
-                if (line !== '') yield [line, lineNumber];
-                pieces = [];
-                length = 0;
-                start = end + 1;
-            }
-            const rest = chunk.subarray(start);
-            length += rest.length;
-            if (length <= MAX_RECORD_BYTES && rest.length) pieces.push(rest);
-            else if (length > MAX_RECORD_BYTES) pieces = [];
-        }
-        if (length) {
-            const line = length > MAX_RECORD_BYTES ? null : Buffer.concat(pieces).toString('utf8').trim();
-            if (line !== '') yield [line, lineNumber + 1];
-        }
-    } finally {
-        stream.destroy();
-    }
-}
-
-/** Streams a database snapshot or a JSONL history. The callback distinguishes headers from messages. */
+/** Scan one read-only SQLite snapshot. */
 async function scanChat(file, consume) {
     if (path.extname(file).toLowerCase() === '.sqlite') {
         const db = new Database(file, { readonly: true, fileMustExist: true, timeout: 2000 });
@@ -143,35 +115,6 @@ async function scanChat(file, consume) {
         return;
     }
 
-    let count = 0;
-    let split = null;
-    for await (const [line, lineNumber] of jsonlLines(file)) {
-        if (count === 0 && line !== null) {
-            const header = JSON.parse(line);
-            if (header?.chat_storage?.mode === 'split-tail') split = header.chat_storage;
-            else if (header?.split_part) throw new Error('Unsupported legacy split history');
-        }
-        consume(line, count++ === 0, file, { lineNumber });
-    }
-    if (!split) return;
-    const fallback = `${path.parse(file).name}.head.jsonl`;
-    const name = split.head_file ?? fallback;
-    if (typeof name !== 'string' || /[/\\:\0]/.test(name) || !isHeadChatFile(name)) throw new Error('Invalid legacy split history');
-    const head = path.join(path.dirname(file), name);
-    if (!fs.lstatSync(head).isFile()) throw new Error('Invalid legacy split history');
-    let headCount = 0;
-    for await (const [line, lineNumber] of jsonlLines(head)) {
-        if (headCount++ === 0) {
-            const header = JSON.parse(line);
-            if (!header || typeof header !== 'object' || typeof header.mes === 'string'
-                || header.chat_storage?.mode === 'split-tail' || (header.split_part && header.split_part !== 'head')) {
-                throw new Error('Invalid legacy split history');
-            }
-            continue;
-        }
-        consume(line, false, head, { lineNumber });
-    }
-    if (!headCount || split.head_count > headCount - 1 || split.tail_count > count - 1) throw new Error('Incomplete legacy split history');
 }
 
 function bucket() {
@@ -220,7 +163,7 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
         incomplete.unreadableRecords++;
         onUnreadableRecord?.({
             chatPath: path.relative(user.directories.root, file),
-            format: path.extname(file).toLowerCase() === '.sqlite' ? 'sqlite' : 'jsonl',
+            format: 'sqlite',
             ...location,
             reason,
         });
@@ -249,16 +192,9 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
             const type = chat.group ? 'group' : 'individual';
             const record = { chat: chats.length + 1, type, character: chat.group ? null : characterId(chat.avatar),
                 messages: 0, words: 0, userWords: 0, first: null, last: null };
-            // Split JSONL is read tail first. Defer only its leading reply totals until the head ends.
-            const pending = new Map();
             let persona;
-            let head = false;
             try {
                 await scanChat(chat.file, (line, mayBeHeader, file, location, missingReason) => {
-                    if (!head && file !== chat.file) {
-                        head = true;
-                        persona = null;
-                    }
                     if (line === null) {
                         rejectRecord(file, location, missingReason ?? 'record-over-16-mib');
                         return;
@@ -338,14 +274,6 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
                     for (const scope of fresh) {
                         const id = chat.group && !isUser ? null : persona;
                         scope.message({ day, minute, chat: record.chat, character, id, isUser, words, family });
-                        if (!chat.group && character && persona === undefined && !isUser) {
-                            if (!pending.has(scope)) pending.set(scope, new Map());
-                            const replies = pending.get(scope);
-                            const tally = replies.get(character) ?? { words: 0, messages: 0 };
-                            tally.words += words;
-                            tally.messages++;
-                            replies.set(character, tally);
-                        }
                     }
                     for (const target of counted) {
                         if (isUser) {
@@ -359,11 +287,6 @@ export async function buildAccountStatsReport(user, options, { onUnreadableRecor
                 });
             } catch {
                 incomplete.unreadableChats++;
-            }
-            if (head && persona) {
-                for (const [scope, replies] of pending) {
-                    for (const [id, tally] of replies) scope.pair(persona, id, tally.words, tally.messages);
-                }
             }
             if (record.messages) chats.push(record);
             for (const target of active) target.activeChats++;

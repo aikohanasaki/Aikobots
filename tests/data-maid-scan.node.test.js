@@ -34,13 +34,13 @@ async function request(routePath, user, body, targetRouter = router) {
     return response;
 }
 
-test('batches SQLite and UTF-8 JSONL once, continues on another worker, and preserves cleanup authorization', async () => {
+test('batches SQLite and UTF-8 records once, continues on another worker, and preserves cleanup authorization', async () => {
     const { user, restore } = fixture();
     try {
         const directory = path.join(user.directories.chats, 'Bot');
         fs.mkdirSync(directory);
         const sqlitePath = path.join(directory, 'large.sqlite');
-        const jsonlPath = path.join(directory, 'legacy.jsonl');
+        const utf8Path = path.join(directory, 'utf8.sqlite');
         const records = [
             { chat_metadata: { chat_backgrounds: ['user/images/background.png'], attachments: [{ url: 'user/files/header.txt' }] } },
             ...Array.from({ length: 1200 }, () => ({ mes: 'ordinary message text must not be persisted in scan state' })),
@@ -50,14 +50,11 @@ test('batches SQLite and UTF-8 JSONL once, continues on another worker, and pres
         await migrateFromJsonlRecords(records.map(record => JSON.stringify(record)), sqlitePath);
         const legacyRecords = [{ chat_metadata: {} }, ...Array.from({ length: 1200 }, () => ({ mes: '日本語'.repeat(100) })),
             { mes: 'last record without newline', extra: { image: 'user/images/日本語.png' } }];
-        fs.writeFileSync(jsonlPath, legacyRecords.map(record => JSON.stringify(record)).join('\r\n'));
-        // A JSONL companion is stale and must not be scanned in addition to SQLite.
-        fs.writeFileSync(path.join(directory, 'large.jsonl'), 'invalid companion');
+        await migrateFromJsonlRecords(legacyRecords.map(record => JSON.stringify(record)), utf8Path);
         for (const name of ['background.png', 'current.png', 'swipe.png', '日本語.png', 'unused.png']) {
             fs.writeFileSync(path.join(user.directories.userImages, name), name);
         }
         for (const name of ['header.txt', 'current.txt', 'swipe.txt', 'unused.txt']) fs.writeFileSync(path.join(user.directories.files, name), name);
-        const originalJsonl = fs.readFileSync(jsonlPath);
         const secondWorker = await import(`../src/endpoints/data-maid.js?worker=${Date.now()}`);
         let response = await request('/report', user, { batched: true });
         assert.equal(response.statusCode, 200);
@@ -77,7 +74,7 @@ test('batches SQLite and UTF-8 JSONL once, continues on another worker, and pres
         const state = fs.readFileSync(path.join(globalThis.DATA_ROOT, '_data-maid-scans', `${userKey}.json`), 'utf8');
         assert.ok(!state.includes('ordinary message text'));
         assert.ok(!state.includes('chat_metadata'));
-        assert.deepEqual(fs.readFileSync(jsonlPath), originalJsonl);
+        assert.equal(fs.existsSync(utf8Path), true);
         DataMaidService.TOKENS.clear();
         const deletion = await request('/delete', user, { token, hashes: [response.payload.report.files[0].hash] }, secondWorker.router);
         assert.equal(deletion.statusCode, 204);

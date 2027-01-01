@@ -382,7 +382,7 @@ describe('SQLite chat length handling', () => {
         }
     });
 
-    it('deletes every chat storage companion under the shared lock', async () => {
+    it('protects unresolved companions and deletes SQLite under the shared lock', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-companion-delete-'));
         const chatPath = path.join(tempDir, 'chat.sqlite');
         const companionPaths = [chatPath, chatPath.replace('.sqlite', '.jsonl'), `${chatPath}-wal`, `${chatPath}-shm`];
@@ -390,6 +390,9 @@ describe('SQLite chat length handling', () => {
             for (const companionPath of companionPaths) {
                 fs.writeFileSync(companionPath, 'test');
             }
+            await expect(withChatSaveLock(chatPath, async () => deleteChatStorageCompanions(chatPath))).rejects.toMatchObject({ code: 'chat_storage_conflict' });
+            expect(companionPaths.every(file => fs.existsSync(file))).toBe(true);
+            fs.unlinkSync(companionPaths[1]);
             await withChatSaveLock(chatPath, async () => deleteChatStorageCompanions(chatPath));
             expect(companionPaths.every(companionPath => !fs.existsSync(companionPath))).toBe(true);
         } finally {
@@ -646,7 +649,7 @@ describe('SQLite chat length handling', () => {
         }
     });
 
-    it('calculates equivalent message statistics from SQLite and legacy JSONL chats', async () => {
+    it('withholds incomplete statistics for legacy histories', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-chat-stats-'));
         const sqliteDir = path.join(tempDir, 'SqliteBot');
         const jsonlDir = path.join(tempDir, 'JsonlBot');
@@ -662,11 +665,11 @@ describe('SQLite chat length handling', () => {
             fs.writeFileSync(path.join(sqliteDir, 'chat.jsonl'), 'legacy duplicate that must not be counted');
             fs.writeFileSync(path.join(jsonlDir, 'chat.jsonl'), [makeHeader(), ...messages].map(value => JSON.stringify(value)).join('\n'));
 
+            await expect(calculateStats(tempDir, 'SqliteBot.png')).rejects.toMatchObject({ code: 'chat_storage_conflict' });
+            await expect(calculateStats(tempDir, 'JsonlBot.png')).rejects.toMatchObject({ code: 'chat_migration_required' });
+            fs.unlinkSync(path.join(sqliteDir, 'chat.jsonl'));
             const sqliteStats = (await calculateStats(tempDir, 'SqliteBot.png'))['SqliteBot.png'];
-            const jsonlStats = (await calculateStats(tempDir, 'JsonlBot.png'))['JsonlBot.png'];
-            for (const key of ['total_gen_time', 'user_word_count', 'non_user_word_count', 'user_msg_count', 'non_user_msg_count', 'total_swipe_count', 'date_first_chat']) {
-                expect(sqliteStats[key]).toBe(jsonlStats[key]);
-            }
+            expect(sqliteStats.user_msg_count + sqliteStats.non_user_msg_count).toBe(3);
             expect(sqliteStats.chat_size).toBe(fs.statSync(path.join(sqliteDir, 'chat.sqlite')).size);
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
@@ -730,25 +733,15 @@ describe('SQLite chat length handling', () => {
             fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
             fs.writeFileSync(jsonlPath, [makeHeader(), ...makeMessages(3)].map(record => JSON.stringify(record)).join('\n'), 'utf8');
 
-            const chatState = await resolveSqliteLogicalChatReference({
-                chats: chatsDir,
-                groupChats: groupChatsDir,
-            }, {
-                type: 'character',
-                avatarUrl: 'avatar.png',
-                fileName: 'chat',
-            });
-
-            expect(chatState.sqliteMissing).toBe(true);
-            expect(chatState.totalMessages).toBe(0);
-            expect(chatState.lastAvailableMessageId).toBe(-1);
-            expect(chatState.messages).toEqual([]);
+            await expect(resolveSqliteLogicalChatReference({ chats: chatsDir, groupChats: groupChatsDir }, {
+                type: 'character', avatarUrl: 'avatar.png', fileName: 'chat',
+            })).rejects.toMatchObject({ error: 'chat_migration_required' });
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }
     });
 
-    it('resolves extensionless logical chat references to legacy JSONL storage', async () => {
+    it('requires migration for extensionless legacy references', async () => {
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jsonl-logical-chat-reference-'));
         const chatsDir = path.join(tempDir, 'chats');
         const groupChatsDir = path.join(tempDir, 'group chats');
@@ -758,15 +751,9 @@ describe('SQLite chat length handling', () => {
             fs.mkdirSync(path.dirname(jsonlPath), { recursive: true });
             fs.writeFileSync(jsonlPath, [makeHeader(), ...makeMessages(3)].map(record => JSON.stringify(record)).join('\n'), 'utf8');
 
-            const chatState = await resolveLogicalChatReference({ chats: chatsDir, groupChats: groupChatsDir }, {
-                type: 'character',
-                avatarUrl: 'avatar.png',
-                fileName: 'chat',
-            });
-
-            expect(chatState.storageMode).toBe('jsonl');
-            expect(chatState.totalMessages).toBe(3);
-            expect(chatState.messages).toHaveLength(3);
+            await expect(resolveLogicalChatReference({ chats: chatsDir, groupChats: groupChatsDir }, {
+                type: 'character', avatarUrl: 'avatar.png', fileName: 'chat',
+            })).rejects.toMatchObject({ error: 'chat_migration_required' });
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
         }
@@ -2599,9 +2586,9 @@ describe('SQLite chat length handling', () => {
                 JSON.stringify(makeMessages(1)[0]),
             ].join('\n'));
             await expect(migrateChatHeaderReferences(legacyPath, 'test-user', 'Old Lorebook', 'New Lorebook'))
-                .resolves.toMatchObject({ changed: true });
+                .rejects.toMatchObject({ status: 409 });
             const legacyRows = fs.readFileSync(legacyPath, 'utf8').split('\n').map(line => JSON.parse(line));
-            expect(legacyRows[0].chat_metadata.world_info).toBe('New Lorebook');
+            expect(legacyRows[0].chat_metadata.world_info).toBe('Old Lorebook');
             expect(legacyRows[1].mes).toBe('message 0');
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
@@ -3127,7 +3114,7 @@ describe('SQLite chat length handling', () => {
             await expect(buildChunkedChatPayload(chatPath, {
                 displayCount: 50,
             })).rejects.toMatchObject({
-                code: 'unsupported_split_tail',
+                error: 'chat_migration_required',
             });
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });

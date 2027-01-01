@@ -56,10 +56,11 @@ import {
 import { countBotDryRunMessageTokens, countBotDryRunTextTokens, countBotDryRunTokens } from './tokenizers.js';
 import { assembleChatCompletionPrompt } from '../prompting/chat-completion-assembly.js';
 import { prepareServerPromptContext } from './backends/chat-completions.js';
+import { assertResolvedChatDirectory } from '../chat-paths.js';
 import { migrateFromJsonlRecords } from '../sqlite-manager.js';
 import {
     backupSqliteDatabaseFile,
-    copyLegacyJsonlFile,
+    assertChatStorage,
     deleteChatStorageCompanions,
     withChatSaveLocks,
 } from '../chat-storage.js';
@@ -82,10 +83,10 @@ const TOKEN_DRY_RUN_VERSION = 1;
 const TOKEN_DRY_RUN_ASSEMBLY_MODEL = 'gpt-4o';
 const CATALOG_CHARACTER_DIRECTORY = 'characters';
 const CATALOG_CHARACTER_EXTENSION = '.png';
-const CHAT_STORAGE_EXTENSIONS = new Set(['.jsonl', '.sqlite']);
 
 /** Stages consistent chat copies before publishing a renamed character. */
 async function migrateCharacterChatsForRename(oldChatsPath, newChatsPath, publishCharacter) {
+    assertResolvedChatDirectory(oldChatsPath);
     const chatFiles = fs.existsSync(oldChatsPath)
         ? getDeduplicatedChatHistoryFileNames(fs.readdirSync(oldChatsPath, { withFileTypes: true }))
         : [];
@@ -96,6 +97,7 @@ async function migrateCharacterChatsForRename(oldChatsPath, newChatsPath, publis
 
     try {
         await withChatSaveLocks([...sourcePaths, ...targetPaths], async () => {
+            assertResolvedChatDirectory(oldChatsPath);
             try {
                 if (chatFiles.length > 0) {
                     fs.mkdirSync(newChatsPath, { recursive: true });
@@ -103,11 +105,8 @@ async function migrateCharacterChatsForRename(oldChatsPath, newChatsPath, publis
                 for (let index = 0; index < sourcePaths.length; index++) {
                     const sourcePath = sourcePaths[index];
                     const targetPath = targetPaths[index];
-                    if (path.extname(sourcePath).toLowerCase() === '.sqlite') {
-                        await backupSqliteDatabaseFile(sourcePath, targetPath);
-                    } else {
-                        copyLegacyJsonlFile(sourcePath, targetPath);
-                    }
+                    assertChatStorage(sourcePath, true);
+                    await backupSqliteDatabaseFile(sourcePath, targetPath);
                     stagedTargets.push(targetPath);
                 }
 
@@ -155,9 +154,11 @@ async function migrateCharacterChatsForRename(oldChatsPath, newChatsPath, publis
 /** Deletes primary chat files and SQLite companions while holding every chat lock. */
 async function deleteCharacterChatsSafely(chatsPath) {
     if (!fs.existsSync(chatsPath)) return;
+    assertResolvedChatDirectory(chatsPath);
     const chatFiles = getDeduplicatedChatHistoryFileNames(fs.readdirSync(chatsPath, { withFileTypes: true }));
     const chatPaths = chatFiles.map(fileName => path.join(chatsPath, fileName));
     await withChatSaveLocks(chatPaths, async () => {
+        assertResolvedChatDirectory(chatsPath);
         for (const chatPath of chatPaths) {
             deleteChatStorageCompanions(chatPath);
         }
@@ -654,12 +655,13 @@ const calculateChatSize = (charDir) => {
         const chats = fs.readdirSync(charDir);
         if (Array.isArray(chats) && chats.length) {
             for (const chat of chats) {
+                if (!/\.sqlite(?:-wal|-shm)?$/i.test(chat)) continue;
                 const chatStat = fs.statSync(path.join(charDir, chat));
                 chatSize += chatStat.size;
                 dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
 
                 const extension = path.extname(chat).toLowerCase();
-                if (CHAT_STORAGE_EXTENSIONS.has(extension) && !chat.toLowerCase().endsWith('.head.jsonl') && chatStat.mtimeMs >= latestChatMtime) {
+                if (extension === '.sqlite' && chatStat.mtimeMs >= latestChatMtime) {
                     latestChatMtime = chatStat.mtimeMs;
                     latestChat = path.parse(chat).name;
                 }
@@ -671,7 +673,7 @@ const calculateChatSize = (charDir) => {
 };
 
 /**
- * Checks whether a character chat has either current SQLite or legacy JSONL storage.
+ * Checks whether a character chat has SQLite storage.
  */
 function hasCharacterChatStorageFile(chatsDirectory, chatName) {
     const normalizedChatName = String(chatName || '').trim();
@@ -679,12 +681,8 @@ function hasCharacterChatStorageFile(chatsDirectory, chatName) {
         return false;
     }
 
-    const extension = path.extname(normalizedChatName).toLowerCase();
-    const candidateFileNames = CHAT_STORAGE_EXTENSIONS.has(extension)
-        ? [normalizedChatName]
-        : ['.sqlite', '.jsonl'].map(storageExtension => `${normalizedChatName}${storageExtension}`);
-
-    return candidateFileNames.some(fileName => fs.existsSync(path.join(chatsDirectory, sanitize(fileName))));
+    const fileName = normalizedChatName.replace(/\.(?:sqlite|jsonl)$/i, '') + '.sqlite';
+    return fs.existsSync(path.join(chatsDirectory, sanitize(fileName)));
 }
 
 // Calculate the total string length of the data object
@@ -2076,6 +2074,7 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         return response.send({ avatar: newAvatarName });
     }
     catch (err) {
+        if (['chat_migration_required', 'chat_storage_conflict'].includes(err.code)) return response.status(409).send({ error: err.code });
         if (err instanceof PathSecurityError) {
             return response.status(400).json({ error: err.message });
         }
@@ -2561,13 +2560,16 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
 
     if (deleteForAllUsers) {
         try {
+            const users = await getAllEnabledUsers();
+            if (request.body.delete_chats == true) {
+                for (const user of users) assertResolvedChatDirectory(resolveCharacterChatDirectory(getUserDirectories(user.handle), dir_name));
+            }
             const sharedRecord = await getSharedCharacterRecord(avatarUrl);
             const removedSharedBacking = Boolean(sharedRecord);
             if (sharedRecord) {
                 await deleteSharedCharacter(request.user, avatarUrl);
             }
 
-            const users = await getAllEnabledUsers();
             let deletedCount = 0;
 
             for (const user of users) {
@@ -2581,6 +2583,7 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
                 return response.sendStatus(400);
             }
         } catch (err) {
+            if (['chat_migration_required', 'chat_storage_conflict'].includes(err.code)) return response.status(409).send({ error: err.code });
             if (err instanceof PathSecurityError) {
                 return response.status(400).json({ error: err.message });
             }
@@ -2600,6 +2603,7 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
     try {
         avatarPath = resolveCharacterFilePath(request.user.directories, avatarUrl);
     } catch (err) {
+        if (['chat_migration_required', 'chat_storage_conflict'].includes(err.code)) return response.status(409).send({ error: err.code });
         if (err instanceof PathSecurityError) {
             return response.status(400).json({ error: err.message });
         }
@@ -2619,12 +2623,14 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
             });
         }
 
+        if (request.body.delete_chats == true) assertResolvedChatDirectory(resolveCharacterChatDirectory(request.user.directories, dir_name));
         if (request.body.skip_future_pushes == true && !deleteForAllUsers) {
             await enrollDeletingUserInRepushBlacklist(avatarPath);
         }
 
         await deleteCharacterFromDirectories(request.user.directories);
     } catch (err) {
+        if (['chat_migration_required', 'chat_storage_conflict'].includes(err.code)) return response.status(409).send({ error: err.code });
         if (err instanceof PathSecurityError) {
             return response.status(400).json({ error: err.message });
         }
@@ -2780,7 +2786,7 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
         }
 
         const files = fs.readdirSync(chatsDirectory, { withFileTypes: true });
-        const jsonFiles = getDeduplicatedChatHistoryFileNames(files, { includeLegacyJsonl: false });
+        const jsonFiles = getDeduplicatedChatHistoryFileNames(files);
 
         if (jsonFiles.length === 0) {
             return response.send([]);

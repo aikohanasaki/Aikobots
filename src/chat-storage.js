@@ -27,10 +27,25 @@ export function getChatStorageCompanionPaths(filePath) {
     };
 }
 
+/** Reserve legacy names even when the history cannot be opened. */
+export function chatStorageIssue(filePath, destructive = false) {
+    if (!filePath) return null;
+    const { sqlitePath, jsonlPath } = getChatStorageCompanionPaths(filePath);
+    if (!fs.existsSync(jsonlPath) && !fs.existsSync(jsonlPath.replace(/\.jsonl$/i, '.head.jsonl'))) return null;
+    if (!fs.existsSync(sqlitePath)) return 'chat_migration_required';
+    return destructive ? 'chat_storage_conflict' : null;
+}
+
+/** Reject unsafe operations while holding the logical chat lock. */
+export function assertChatStorage(filePath, destructive = false) {
+    const issue = chatStorageIssue(filePath, destructive);
+    if (issue) throw Object.assign(new Error(issue), { status: 409, error: issue, code: issue });
+}
+
 /** Returns whether either supported primary chat file exists. */
 export function hasPrimaryChatStorageFile(filePath) {
     const { jsonlPath, sqlitePath } = getChatStorageCompanionPaths(filePath);
-    return fs.existsSync(sqlitePath) || fs.existsSync(jsonlPath);
+    return fs.existsSync(sqlitePath) || fs.existsSync(jsonlPath) || fs.existsSync(jsonlPath.replace(/\.jsonl$/i, '.head.jsonl'));
 }
 
 /**
@@ -59,7 +74,7 @@ export async function withChatSaveLock(filePath, callback) {
         staleMs: CHAT_SAVE_LOCK_STALE_MS,
         heartbeatMs: CHAT_SAVE_LOCK_HEARTBEAT_MS,
         timeoutMessage: `Timed out waiting for chat save lock: ${lockTargetPath}`,
-    }, async lock => await lock.run(callback));
+    }, async lock => await lock.run(() => callback(lock)));
 }
 
 /** Acquires multiple logical-chat locks in deterministic order. */
@@ -78,7 +93,8 @@ export async function withChatSaveLocks(filePaths, callback) {
 /** Deletes all storage companions. The caller must hold the logical-chat lock. */
 export function deleteChatStorageCompanions(filePath) {
     const companions = getChatStorageCompanionPaths(filePath);
-    for (const companionPath of Object.values(companions)) {
+    assertChatStorage(filePath, true);
+    for (const companionPath of [companions.sqlitePath, companions.walPath, companions.shmPath]) {
         if (fs.existsSync(companionPath)) {
             fs.unlinkSync(companionPath);
         }
@@ -106,26 +122,6 @@ export async function backupSqliteDatabaseFile(sourcePath, targetPath) {
         published = true;
     } finally {
         db.close();
-        if (!published && fs.existsSync(tempPath)) {
-            fs.unlinkSync(tempPath);
-        }
-    }
-}
-
-/** Copies legacy JSONL atomically. The caller must hold source and target locks. */
-export function copyLegacyJsonlFile(sourcePath, targetPath) {
-    const resolvedTarget = path.resolve(targetPath);
-    if (Object.values(getChatStorageCompanionPaths(resolvedTarget)).some(companionPath => fs.existsSync(companionPath))) {
-        throw new Error('Legacy chat copy target storage already exists.');
-    }
-    fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
-    const tempPath = `${resolvedTarget}.${process.pid}.${Date.now()}.tmp`;
-    let published = false;
-    try {
-        fs.copyFileSync(sourcePath, tempPath);
-        fs.renameSync(tempPath, resolvedTarget);
-        published = true;
-    } finally {
         if (!published && fs.existsSync(tempPath)) {
             fs.unlinkSync(tempPath);
         }

@@ -10,7 +10,7 @@ import { getFileNameValidationFunction } from '../middleware/validateFileName.js
 import { createFavoritesState, flushFavoritesState, getGroupFavorite, setGroupFavorite } from '../favorites-repository.js';
 import { isChatPathValidationError, resolveGroupChatStoragePaths } from '../chat-paths.js';
 import { withDirectoryLock } from '../file-system-lock.js';
-import { deleteChatStorageCompanions, withChatSaveLock } from '../chat-storage.js';
+import { assertChatStorage, deleteChatStorageCompanions, withChatSaveLocks } from '../chat-storage.js';
 
 export const router = express.Router();
 
@@ -110,7 +110,6 @@ router.post('/all', (request, response) => {
 
                         let chatPath = null;
                         if (fs.existsSync(chatPaths.sqlitePath)) chatPath = chatPaths.sqlitePath;
-                        else if (fs.existsSync(chatPaths.jsonlPath)) chatPath = chatPaths.jsonlPath;
 
                         if (chatPath) {
                             const chatStat = fs.statSync(chatPath);
@@ -214,38 +213,19 @@ router.post('/delete', getFileNameValidationFunction('id'), async (request, resp
 
     try {
         return await withGroupMetadataLock(pathToGroup, async () => {
-            try {
-                // Delete group chats
-                const group = JSON.parse(fs.readFileSync(pathToGroup, 'utf8'));
-
-                if (group && Array.isArray(group.chats)) {
-                    for (const chat of group.chats) {
-                        console.info('Deleting group chat', chat);
-                        let chatPaths;
-                        try {
-                            chatPaths = resolveGroupChatStoragePaths(request.user.directories.groupChats, chat);
-                        } catch (error) {
-                            if (isChatPathValidationError(error)) {
-                                continue;
-                            }
-                            throw error;
-                        }
-
-                        await withChatSaveLock(chatPaths.sqlitePath, async () => deleteChatStorageCompanions(chatPaths.sqlitePath));
-                    }
-                }
-            } catch (error) {
-                console.error('Could not delete group chats. Clean them up manually.', error);
-            }
-
-            if (fs.existsSync(pathToGroup)) {
+            const group = JSON.parse(fs.readFileSync(pathToGroup, 'utf8'));
+            if (!Array.isArray(group.chats)) return response.status(400).send({ error: 'invalid_group' });
+            const paths = [...new Set(group.chats)].map(id => resolveGroupChatStoragePaths(request.user.directories.groupChats, id).sqlitePath);
+            await withChatSaveLocks(paths, async () => {
+                for (const file of paths) assertChatStorage(file, true);
+                for (const file of paths) deleteChatStorageCompanions(file);
                 fs.unlinkSync(pathToGroup);
-            }
+            });
 
             return response.send({ ok: true });
         });
     } catch (error) {
         console.error(error);
-        return response.status(error?.status || 500).send({ error: 'group_delete_failed' });
+        return response.status(error?.status || 500).send({ error: error.status === 409 ? error.code : 'group_delete_failed' });
     }
 });

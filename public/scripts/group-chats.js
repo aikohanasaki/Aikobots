@@ -2383,12 +2383,16 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
 
     const fileName = group.chat_id;
     let replacement;
+    if (loadChat && fileName && isChatSynchronized()) {
+        replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName, { allowNew: true, allowConversion: true });
+        if (!replacement) return false;
+    }
     if (!await clearChatForNavigation({ flushPendingSave, parkGeneration: true, validateDestination: stage => {
         if (!groups.includes(group) || (loadChat && group.chat_id !== fileName)) return false;
         if (!stage || !loadChat) return validateDestination(stage);
         return Promise.resolve(validateDestination(stage)).then(async valid => {
             if (!valid) return false;
-            replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName);
+            replacement = await stageRecoveryChatDestination({ type: 'group', id: groupId }, fileName, { allowConversion: true });
             return Boolean(replacement);
         });
     } })) return false;
@@ -2403,7 +2407,7 @@ export async function openGroupById(groupId, { loadChat = true, flushPendingSave
     updateChatMetadata({}, true);
     chat.length = 0;
     if (loadChat) {
-        await getGroupChat(groupId, false, replacement, true);
+        return await getGroupChat(groupId, false, replacement, true);
     }
     return true;
 }
@@ -2554,11 +2558,19 @@ export async function openGroupChat(groupId, chatId, { skipClear = false, flushP
 
     try {
         if (!skipClear) {
+            const owner = { type: 'group', id: groupId };
+            if (!replacement && isChatSynchronized()) {
+                replacement = await stageRecoveryChatDestination(owner, chatId, { allowConversion: true, allowNew: true });
+                if (!replacement) return false;
+            }
             if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
                 if (!groups.includes(group) || !group.chats.includes(chatId)) return false;
-                if (!stage) return true;
-                return stageRecoveryChatDestination({ type: 'group', id: groupId }, chatId).then(payload => { replacement = payload; return Boolean(payload); });
-            } })) return;
+                if (!stage || replacement) return true;
+                return stageRecoveryChatDestination(owner, chatId, { allowConversion: true }).then(payload => {
+                    replacement = payload;
+                    return Boolean(payload);
+                });
+            } })) return false;
         } else if (blockMessageEditNavigation()) {
             return;
         }
@@ -2569,7 +2581,7 @@ export async function openGroupChat(groupId, chatId, { skipClear = false, flushP
         updateChatMetadata({}, true);
 
         await editGroup(groupId, true, false);
-        await getGroupChat(groupId, false, replacement);
+        return await getGroupChat(groupId, false, replacement, !replacement?.header);
     } finally {
         await deferredLoader.clear();
     }

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import writeFileAtomic from 'write-file-atomic';
-import { getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
+import { assertResolvedChatDirectory, getDeduplicatedChatHistoryFileNames } from './chat-paths.js';
 import { withChatSaveLock } from './chat-storage.js';
 import { withDirectoryLock } from './file-system-lock.js';
 import { SETTINGS_FILE } from './constants.js';
@@ -24,6 +24,7 @@ export function hashDataMaidReference(filePath) {
 function listChats(directories) {
     const files = [];
     const visit = directory => {
+        assertResolvedChatDirectory(directory);
         const entries = fs.readdirSync(directory, { withFileTypes: true });
         files.push(...getDeduplicatedChatHistoryFileNames(entries).map(name => path.join(directory, name)));
         for (const entry of entries) {
@@ -113,46 +114,6 @@ function readSqlitePage(filePath, cursor, consume, deadline) {
     }
 }
 
-/** Reads complete JSONL records from a byte cursor, including UTF-8 and a final unterminated line. */
-function readJsonlPage(filePath, cursor, consume, deadline) {
-    const fd = fs.openSync(filePath, 'r');
-    const buffer = Buffer.allocUnsafe(64 * 1024);
-    const start = cursor;
-    let position = cursor;
-    let pending = Buffer.alloc(0);
-    let count = 0;
-    try {
-        while (true) {
-            const read = fs.readSync(fd, buffer, 0, buffer.length, position);
-            position += read;
-            pending = Buffer.concat([pending, buffer.subarray(0, read)]);
-            let newline;
-            while ((newline = pending.indexOf(10)) !== -1 || (read === 0 && pending.length)) {
-                const length = newline === -1 ? pending.length : newline;
-                if (length > MAX_RECORD_BYTES) throw new Error('Chat record exceeds scan limit');
-                const line = pending.subarray(0, length).toString('utf8').trim();
-                const consumed = length + (newline === -1 ? 0 : 1);
-                pending = pending.subarray(consumed);
-                cursor += consumed;
-                if (line) {
-                    consume(JSON.parse(line));
-                    count++;
-                }
-                if (count >= PAGE_RECORDS || cursor - start >= PAGE_BYTES || Date.now() >= deadline) {
-                    return { cursor, done: false, count };
-                }
-            }
-            if (!read) return { cursor, done: true, count };
-            // A single record is the indivisible unit. Oversized records withhold cleanup;
-            // supporting larger records requires a streaming JSON parser, not full-file reads.
-            if (pending.length > MAX_RECORD_BYTES) throw new Error('Chat record exceeds scan limit');
-        }
-    } finally {
-        fs.closeSync(fd);
-    }
-}
-
-/** Serializes session updates across workers using the existing filesystem lock. */
 async function withSession(user, operation) {
     const userKey = crypto.createHash('sha256').update(user.profile.handle).digest('hex');
     const filePath = path.join(globalThis.DATA_ROOT, '_data-maid-scans', `${userKey}.json`);
@@ -208,9 +169,7 @@ export async function advanceDataMaidScan(user, token, categories, collectCatego
                         const before = fingerprint(chat);
                         if (state.stamps[chat] && state.stamps[chat] !== before) throw new Error('Chat changed');
                         const consume = record => collectReferences(record, user.directories.root, references);
-                        const result = chat.endsWith('.sqlite')
-                            ? readSqlitePage(chat, state.cursor, consume, deadline)
-                            : readJsonlPage(chat, state.cursor, consume, deadline);
+                        const result = readSqlitePage(chat, state.cursor, consume, deadline);
                         const after = fingerprint(chat);
                         if (before !== after) throw new Error('Chat changed');
                         state.stamps[chat] = after;
@@ -288,7 +247,13 @@ export async function advanceDataMaidScan(user, token, categories, collectCatego
 export async function getDataMaidScanPaths(user, token) {
     return await withSession(user, async filePath => {
         const state = readSession(filePath, user, token);
-        return state?.phase === 'done' ? state.paths : null;
+        if (state?.phase !== 'done') return null;
+        try {
+            listChats(user.directories);
+        } catch {
+            return state.paths.filter(entry => !['images', 'files', 'lorebooks', 'chats', 'groupChats'].includes(entry.category));
+        }
+        return state.paths;
     });
 }
 

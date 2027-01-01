@@ -9,7 +9,7 @@ import { withStmbMemoryTransaction, resolveStmbOperations } from '../stmb-operat
 import { getStmbSidePromptHistoryGroup, stampStmbSidePromptRollback, updateStmbSidePromptArchiveState } from '../stmb-rollback.js';
 import { SIDE_PROMPT_HISTORY_KEY, formatSidePromptVersionTitle, resolveSidePromptHistory, sidePromptHistoryError, validateSidePromptHistoryRequest } from '../../public/scripts/stmb-sideprompt-history.js';
 import { getStmbMemoryRole } from '../../public/scripts/stmb-group-policy.js';
-import { resolveLogicalChatReference, resolveSqliteLogicalChatReference } from './chats.js';
+import { resolveSqliteLogicalChatReference } from './chats.js';
 import { stableHashString } from '../../public/scripts/hashing.js';
 import { applyStloCharacterFilters } from '../../public/scripts/stlo-utils.js';
 import { withChatSaveLock } from '../chat-storage.js';
@@ -314,11 +314,7 @@ async function addAuthoritativeSceneBoundaryUuids(request, sceneContext, chatRef
         throw createStmbRequestError(400, 'StmbBadRequest', 'A valid chat reference and scene range are required to save a memory.');
     }
 
-    let chatState = await resolveStmbChatStateForRange(request, chatRef, sceneStart, sceneEnd);
-    if (chatState?.sqliteMissing) {
-        chatState = await resolveLogicalChatReference(request.user.directories, chatRef);
-    }
-
+    const chatState = await resolveStmbChatStateForRange(request, chatRef, sceneStart, sceneEnd);
     const sceneStartMessage = chatState.messages?.[sceneStart];
     const sceneEndMessage = chatState.messages?.[sceneEnd];
     if (!sceneStartMessage || !sceneEndMessage) {
@@ -327,9 +323,6 @@ async function addAuthoritativeSceneBoundaryUuids(request, sceneContext, chatRef
 
     const sceneStartUuid = chatState.messages?.[sceneStart]?.[AIKOBOTS_MESSAGE_UUID_KEY];
     const sceneEndUuid = chatState.messages?.[sceneEnd]?.[AIKOBOTS_MESSAGE_UUID_KEY];
-    if (chatState.storageMode === 'jsonl' && (!isValidAikobotsUuid(sceneStartUuid) || !isValidAikobotsUuid(sceneEndUuid))) {
-        return { ...sceneContext };
-    }
     if (!isValidAikobotsUuid(sceneStartUuid) || !isValidAikobotsUuid(sceneEndUuid)) {
         throw createStmbRequestError(409, 'StmbMessageIdentityUnavailable', 'The scene message identities could not be resolved. Reload the chat and try again.');
     }

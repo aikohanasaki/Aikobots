@@ -2959,7 +2959,7 @@ async function deleteCurrentTopChat() {
     }
 
     if (this_chid !== undefined) {
-        await delChat(`${currentChatId}.jsonl`);
+        await delChat(currentChatId);
     }
 }
 
@@ -5039,6 +5039,13 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
         const deferredLoader = deferLoader();
         try {
             let replacement;
+            if (loadChat && fileName && isChatSynchronized()) {
+                await unshallowCharacter(id);
+                character = characters[id];
+                if (!character || character.avatar !== avatar || character.chat !== fileName || getActiveChatRevisionKey() !== key) return false;
+                replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName, { allowConversion: true, allowNew: true });
+                if (!replacement) return false;
+            }
             if (!await clearChatForNavigation({ flushPendingSave, parkGeneration: true, validateDestination: stage => {
                 if (characters[id] !== character || character.avatar !== avatar || (loadChat && character.chat !== fileName) || getActiveChatRevisionKey() !== key) return false;
                 if (!stage || !loadChat) return validateDestination(stage);
@@ -5049,7 +5056,7 @@ export async function selectCharacterById(id, { switchMenu = true, loadChat = tr
                         const hydrated = characters[id];
                         if (!hydrated || hydrated.shallow || hydrated.avatar !== avatar || hydrated.chat !== fileName || getActiveChatRevisionKey() !== key) return false;
                         character = hydrated;
-                        replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName);
+                        replacement = await stageRecoveryChatDestination({ type: 'character', id }, fileName, { allowConversion: true });
                         return Boolean(replacement);
                     } catch {
                         return false;
@@ -6711,6 +6718,7 @@ function getServerGenerationSource(type) {
  * @returns {object|null|false} The accepted header, null for an accepted empty chat, or false for a different chat.
  */
 export function applyChunkedChatPayload(response, { replace = false, currentView = null } = {}) {
+    if (response?.storageMode === 'jsonl' || response?.storage_mode === 'jsonl') return false;
     const payload = validateChunkedChatPayload(response, {
         requireLatestTail: replace && currentView === 'tail',
     });
@@ -6737,8 +6745,7 @@ export function applyChunkedChatPayload(response, { replace = false, currentView
         for (let i = 0; i < messages.length; i++) {
             const existing = chat[loadedRangeStart + i];
             if (!existing) continue;
-            const legacyMissingIdentity = response.storageMode === 'jsonl' && !messages[i][AIKOBOTS_MESSAGE_UUID_KEY] && totalMessages === chat.length;
-            if (!legacyMissingIdentity && existing[AIKOBOTS_MESSAGE_UUID_KEY] !== messages[i][AIKOBOTS_MESSAGE_UUID_KEY]) return false;
+            if (!messages[i][AIKOBOTS_MESSAGE_UUID_KEY] || existing[AIKOBOTS_MESSAGE_UUID_KEY] !== messages[i][AIKOBOTS_MESSAGE_UUID_KEY]) return false;
             messages[i] = existing;
         }
     }
@@ -6866,9 +6873,17 @@ export async function prefetchCurrentChatTailBuffer(chatId) {
 
 /** Reports an explicit migration requirement without interpreting it as an empty chat. */
 export async function checkChatMigrationResponse(response) {
-    if (response.status === 409 && (await response.clone().json().catch(() => null))?.error === 'chat_migration_required') {
-        toastr.warning(t`This chat must be migrated to SQLite before editing.`);
+    if (response.status !== 409) return false;
+    const code = (await response.clone().json().catch(() => null))?.error;
+    if (code === 'chat_storage_conflict') {
+        toastr.warning(t`An administrator must reconcile the two chat files.`);
+        return true;
     }
+    if (code === 'chat_migration_required') {
+        toastr.warning(t`This chat must be migrated to SQLite before editing.`);
+        return true;
+    }
+    return false;
 }
 
 async function fetchChunkedChat({ rangeStart = null, count = null, hydrateFull = false, fileName = null } = {}) {
@@ -8096,7 +8111,7 @@ async function recoverChat(state, manual = false) {
         const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
         const revision = header?.chat_revision ?? payload.chat_revision;
         if (payload.chat_repaired || !Number.isSafeInteger(revision) || revision < 0 || payload.revisionChatKey !== state.key
-            || messages.some(message => !message || (payload.storageMode !== 'jsonl' && !message[AIKOBOTS_MESSAGE_UUID_KEY]))) throw new Error('Invalid replacement');
+            || messages.some(message => !message || !message[AIKOBOTS_MESSAGE_UUID_KEY])) throw new Error('Invalid replacement');
         if (revision < minimumRevision) {
             if (manual) toastr.error(t`Chat refresh failed. Please retry.`);
             return;
@@ -15443,7 +15458,7 @@ export async function openCharacterChat(file_name, { skipClear = false, flushPen
             blockMessageEditNavigation();
             return;
         }
-        if (!await validateRecoveryChatDestination({ type: 'character', id: this_chid }, file_name)) return;
+        if (!replacement && !await validateRecoveryChatDestination(owner, file_name)) return;
     }
 
     await waitUntilCondition(() => !isChatSaving, debounce_timeout.extended, 10);
@@ -15451,11 +15466,19 @@ export async function openCharacterChat(file_name, { skipClear = false, flushPen
 
     try {
         if (!skipClear) {
+            if (isChatSynchronized() && blockMessageEditNavigation()) return false;
+            if (!replacement && isChatSynchronized()) {
+                replacement = await stageRecoveryChatDestination(owner, file_name, { allowConversion: true });
+                if (!replacement) return false;
+            }
             if (!await clearChatForNavigation({ flushPendingSave, validateDestination: stage => {
                 if (characters[this_chid] !== character) return false;
-                if (!stage) return true;
-                return stageRecoveryChatDestination(owner, file_name).then(payload => { replacement = payload; return Boolean(payload); });
-            } })) return;
+                if (!stage || replacement) return true;
+                return stageRecoveryChatDestination(owner, file_name, { allowConversion: true }).then(payload => {
+                    replacement = payload;
+                    return Boolean(payload);
+                });
+            } })) return false;
         } else if (blockMessageEditNavigation()) {
             return;
         }
@@ -15466,13 +15489,14 @@ export async function openCharacterChat(file_name, { skipClear = false, flushPen
         chat_metadata = {};
         if (replacement) {
             replacement.revisionChatKey = getActiveChatRevisionKey();
-            await loadCharacterChat(replacement);
-        } else await getChat();
+            if (!await loadCharacterChat(replacement)) return false;
+        } else if (!await getChat()) return false;
         setTemporaryCharacterChatPreviousFileName(previousChatFileName);
         $('#selected_chat_pole').val(file_name);
         if (!isCurrentCharacterChatTemporary()) {
             await updateRemoteChatName(this_chid, file_name);
         }
+        return true;
     } finally {
         await deferredLoader.clear();
     }
@@ -16481,7 +16505,7 @@ export function captureMessageTarget(messageId, message, { pendingSave = false, 
 /** Check admission before changing a stored message or submitting an update. */
 export function canUpdateStoredMessage(messageId, message, persistedReply = false) {
     if (!message || chat[messageId] !== message || !isChatSynchronized()) return false;
-    if (!currentChatFileNameLooksSqlite()) return true;
+    if (!currentChatFileNameLooksSqlite()) return false;
     const uuid = message[AIKOBOTS_MESSAGE_UUID_KEY];
     if (!isChatMessageLoaded(messageId) || !isValidAikobotsUuid(uuid)
         || chatLoadState.parkedStreamKey || chatLoadState.hasLocalPristineGreeting
@@ -16575,12 +16599,6 @@ export async function saveSingleMessageMutation(messageId, message, { persistedR
     if (!canUpdateStoredMessage(messageId, message, persistedReply)) {
         toastr.warning(t`Message update failed.`);
         return CHAT_SAVE_RESULT.FAILED;
-    }
-    if (!currentChatFileNameLooksSqlite()) {
-        if (selected_group && await saveCurrentGroupMessageIncremental(messageId, message) === CHAT_SAVE_RESULT.SAVED) {
-            return CHAT_SAVE_RESULT.SAVED;
-        }
-        return saveChatConditional();
     }
     const key = getActiveChatRevisionKey();
     const edit = pendingSqliteAutoEditMessage?.message === message ? pendingSqliteAutoEditMessage : undefined;
@@ -17823,6 +17841,12 @@ async function validateRecoveryChatDestination(ownerContext, fileName) {
             available = owner.isGroup
                 ? owner.group.chats.some(id => normalizeTopChatFileName(id) === name)
                 : (await getSimplePastCharacterChatNames(owner.characterId)).includes(name);
+            if (!available && !owner.isGroup) {
+                const response = await fetch('/api/chats/migration/list', {
+                    method: 'POST', headers: getRequestHeaders(), body: JSON.stringify({ type: 'character', avatarUrl: owner.avatarUrl }),
+                });
+                available = response.ok && (await response.json()).some(entry => entry.name === name);
+            }
         }
     } catch {
         // A failed listing cannot establish that the destination is available.
@@ -17837,29 +17861,114 @@ async function validateRecoveryChatDestination(ownerContext, fileName) {
     return true;
 }
 
+/** Request a verified conversion only from explicit navigation or Manage Chats. */
+async function convertChatForOpening(owner, fileName, key) {
+    const choice = await Popup.show.confirm(t`This chat needs to be converted`,
+        t`Aikobots will create a recovery backup, convert the chat to SQLite and verify that your messages and swipes are preserved.`,
+        { okButton: t`Convert and open`, cancelButton: t`Cancel` });
+    if (choice !== POPUP_RESULT.AFFIRMATIVE || key !== getActiveChatRevisionKey()) return false;
+    const loader = deferLoader();
+    try {
+        const response = await fetch('/api/chats/migration/convert', {
+            method: 'POST', headers: getRequestHeaders(),
+            body: JSON.stringify(owner.isGroup
+                ? { type: 'group', groupId: owner.groupId, chatId: fileName }
+                : { type: 'character', avatarUrl: owner.avatarUrl, fileName }),
+        });
+        if (!response.ok) {
+            if (!await checkChatMigrationResponse(response)) toastr.error(t`Conversion failed. Check the chat and its recovery backup before trying again.`);
+            return false;
+        }
+        const result = await response.json();
+        if (result.storageMode !== 'sqlite' || normalizeTopChatFileName(result.name) !== normalizeTopChatFileName(fileName)) return false;
+        return key === getActiveChatRevisionKey();
+    } catch {
+        toastr.error(t`Conversion failed. Check the chat and its recovery backup before trying again.`);
+        return false;
+    } finally {
+        await loader.clear();
+    }
+}
+
+/** Render migration actions separately from searchable, selectable message histories. */
+async function displayUnmigratedChats(details, orphanKey = null) {
+    const owner = details.isGroup ? { type: 'group', groupId: details.groupId } : { type: 'character', avatarUrl: details.avatarUrl };
+    const section = $('<div class="flex-container flexFlowColumn gap5px"></div>').appendTo('#select_chat_div');
+    try {
+        const response = await fetch('/api/chats/migration/list', {
+            method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(owner),
+        });
+        if (!response.ok) throw new Error('migration_list_unavailable');
+        const entries = await response.json();
+        if (!section[0].isConnected || !entries.length) return;
+        section.append($('<div class="manage_chats_section_title"></div>').text(t`Unmigrated chats`));
+        for (const entry of entries) {
+            const row = $('<div class="flex-container alignitemscenter gap5px"></div>').appendTo(section);
+            $('<span class="flex1"></span>').text(entry.name).appendTo(row);
+            $('<span class="text_muted"></span>').text(new Date(entry.modified).toLocaleString() + ' / ' + humanFileSize(entry.size)).appendTo(row);
+            if (entry.conflict) {
+                row.append($('<span></span>').text(t`An administrator must reconcile the two chat files.`));
+                continue;
+            }
+            const button = $('<button type="button" class="menu_button"></button>').text(t`Convert and open`).appendTo(row);
+            button.on('click', async () => {
+                button.prop('disabled', true);
+                try {
+                    if (orphanKey) {
+                        if (!await convertChatForOpening(details, entry.name, getActiveChatRevisionKey())) return;
+                        await displayDeletedCharacterChats(orphanKey);
+                        await openManageChatsOrphanCharacterChat(orphanKey, entry.name);
+                    } else {
+                        await openManageChatsOwnerChat(details.ownerContext, entry.name);
+                        if (section[0].isConnected) await displayPastChats([], details.ownerContext);
+                    }
+                } finally {
+                    button.prop('disabled', false);
+                }
+            });
+        }
+    } catch {
+        section.text(t`Could not check for unmigrated chats.`);
+    }
+}
+
 /** Reads a stored destination before protected local work is discarded. */
-export async function stageRecoveryChatDestination(ownerContext, fileName) {
+export async function stageRecoveryChatDestination(ownerContext, fileName, { allowConversion = false, allowNew = false } = {}) {
     const owner = getManageChatsOwnerDetails(ownerContext);
     const key = getActiveChatRevisionKey();
     try {
         if (!owner.ownerContext || isUnsafeTemporaryChatFileName(fileName)) return null;
-        const response = await fetch(owner.isGroup ? '/api/chats/group/get' : '/api/chats/get', {
+        const read = () => fetch(owner.isGroup ? '/api/chats/group/get' : '/api/chats/get', {
             method: 'POST', headers: getRequestHeaders(), cache: 'no-cache',
             body: JSON.stringify({
                 ...(owner.isGroup ? { id: fileName, with_metadata: true } : { avatar_url: owner.avatarUrl, file_name: fileName }),
                 chunked: true, for_editing: true, count: getInitialChatDisplayCount(), display_count: getConfiguredLongChatDisplayCount(),
             }),
         });
+        let response = await read();
+        if (allowConversion && response.status === 409 && (await response.clone().json())?.error === 'chat_migration_required') {
+            if (key !== getActiveChatRevisionKey() || !await convertChatForOpening(owner, fileName, key)) return null;
+            response = await read();
+        }
         if (!response.ok) {
             await checkChatMigrationResponse(response);
             return null;
         }
         if (key !== getActiveChatRevisionKey()) return null;
-        const payload = await response.json();
+        let payload = await response.json();
+        if (payload.chat_repaired) {
+            response = await read();
+            if (!response.ok) return null;
+            payload = await response.json();
+        }
+        if (allowNew && !payload.header && !payload.messages?.length && !payload.totalMessages && !payload.storageMode) {
+            return key === getActiveChatRevisionKey() ? payload : null;
+        }
+        if (payload.storageMode !== 'sqlite' || key !== getActiveChatRevisionKey()) return null;
         const { header, messages } = validateChunkedChatPayload(payload, { requireLatestTail: true });
         const revision = header?.chat_revision ?? payload.chat_revision;
         if (!header || payload.chat_repaired || !Number.isSafeInteger(revision) || revision < 0
-            || messages.some(message => !message || (payload.storageMode !== 'jsonl' && !message[AIKOBOTS_MESSAGE_UUID_KEY]))) return null;
+            || messages.some(message => !message || !message[AIKOBOTS_MESSAGE_UUID_KEY])) return null;
         if (owner.isGroup) {
             const catalog = await fetch('/api/groups/all', { method: 'POST', headers: getRequestHeaders(), cache: 'no-cache' });
             if (!catalog.ok) return null;
@@ -17881,14 +17990,15 @@ export async function openManageChatsOwnerChat(ownerContext, fileName, { discard
         return;
     }
     const owner = getManageChatsOwnerDetails(normalizedOwner);
-    let replacement;
-    const validateDestination = stage => {
+    if (!owner.ownerContext || (isChatSynchronized() && blockMessageEditNavigation())) return false;
+    const replacement = await stageRecoveryChatDestination(normalizedOwner, fileName, { allowConversion: true });
+    if (!replacement) return false;
+    const validateDestination = () => {
         const latest = getManageChatsOwnerDetails(normalizedOwner);
         const available = !!latest.ownerContext && (latest.isGroup
             ? latest.group === owner.group && latest.group.chats.includes(fileName)
             : latest.avatarUrl === owner.avatarUrl && !isUnsafeTemporaryChatFileName(fileName));
-        if (!available || !stage) return available;
-        return stageRecoveryChatDestination(normalizedOwner, fileName).then(payload => { replacement = payload; return Boolean(payload); });
+        return available;
     };
     if (!validateDestination()) {
         toastr.warning(t`The destination chat is unavailable. Your current chat was kept.`);
@@ -17909,13 +18019,13 @@ export async function openManageChatsOwnerChat(ownerContext, fileName, { discard
     }
 
     if (normalizedOwner.type === 'group') {
-        await openGroupChat(String(normalizedOwner.id), fileName, {
+        return await openGroupChat(String(normalizedOwner.id), fileName, {
             skipClear: !ownerAlreadyActive,
             flushPendingSave: !discardCurrentChat,
             replacement,
         });
     } else {
-        await openCharacterChat(fileName, {
+        return await openCharacterChat(fileName, {
             skipClear: !ownerAlreadyActive,
             flushPendingSave: !discardCurrentChat,
             replacement,
@@ -19226,7 +19336,8 @@ async function displayDeletedCharacterChats(orphanKey = manageChatsSelectedOrpha
             });
         }
 
-        if (!directChats.length && !groupsWithChats.length) {
+        if (!trimmedQuery) await displayUnmigratedChats({ avatarUrl: makeOrphanAvatarUrl(entry.orphan_key) }, entry.orphan_key);
+        if (!directChats.length && !groupsWithChats.length && !entry.has_unmigrated) {
             $('#select_chat_div').append(`<div class="text_muted padding10px">${t`No chats matched your search.`}</div>`);
         }
     };
@@ -19321,6 +19432,7 @@ async function displayChats(searchQuery, chatDetails, highlightNames) {
                 isSelected,
             });
         }
+        if (!searchQuery) await displayUnmigratedChats(chatDetails);
     } catch (error) {
         console.error('Error loading chats:', error);
         toastr.error(translate('Could not load chat data. Try reloading the page.'));
@@ -22367,7 +22479,7 @@ export async function doNewChat({ deleteCurrentChat = false } = {}) {
         await getChat();
         setTemporaryCharacterChatPreviousFileName(previousChatFileName);
         if (deleteCurrentChat && !currentChatWasTemporary) {
-            const deleted = await delChat(chat_file_for_del + '.jsonl', { backupBeforeDelete: true });
+            const deleted = await delChat(chat_file_for_del, { backupBeforeDelete: true });
             if (deleted) {
                 setTemporaryCharacterChatPreviousFileName('');
             }
@@ -23596,15 +23708,7 @@ jQuery(async function () {
             return;
         }
 
-        // If user didn't provide extension, keep the original one
-        if (!newName.endsWith('.jsonl') && !newName.endsWith('.sqlite')) {
-            const ext = oldFileNameFull.match(/\.(jsonl|sqlite)$/i);
-            if (ext) {
-                newName += ext[0];
-            } else {
-                newName += '.sqlite'; // Default for new style
-            }
-        }
+        newName = newName.replace(/\.(jsonl|sqlite)$/i, '') + '.sqlite';
 
         await renameManageChatsChat(rowContext, oldFileName, newName);
 

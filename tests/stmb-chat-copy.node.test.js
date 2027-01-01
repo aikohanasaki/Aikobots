@@ -308,6 +308,7 @@ test('direct and group copy transactions prevalidate rollback, publish once, and
             StmbChatCopyError, structuredClone, Map, Set, AIKOBOTS_MESSAGE_UUID_KEY, AIKOBOTS_SWIPE_UUID_KEY,
             normalizeStmbCopyKind: request => request.copy_kind, requireRequestOperationId: request => request.operation_id,
             getStmbCopyReplay: async (_path, id) => child?.marker.operation_id === id ? { ok: true, duplicate_operation: true } : null,
+            requireChatStorage() {},
             hasPrimaryChatStorageFile: () => child !== null,
             getStmbCopyLockOptions: () => ({}),
             withLorebookManagementTransaction: async callback => {

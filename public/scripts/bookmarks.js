@@ -931,18 +931,11 @@ export function updateBookmarkDisplay(mes, newBookmarkLink = null) {
 
 async function backToMainChat() {
     const mainChatName = getMainChatName();
-    const allChats = await getExistingChatNames();
-
-    if (allChats.includes(mainChatName)) {
-        if (selected_group) {
-            await openGroupChat(selected_group, mainChatName);
-        } else {
-            await openCharacterChat(mainChatName);
-        }
-        return mainChatName;
-    }
-
-    return null;
+    if (!mainChatName) return null;
+    const opened = selected_group
+        ? await openGroupChat(selected_group, mainChatName)
+        : await openCharacterChat(mainChatName);
+    return opened ? mainChatName : null;
 }
 
 export async function convertSoloToGroupChat() {
@@ -1388,11 +1381,10 @@ function registerBookmarksSlashCommands() {
                 return '';
             }
 
-            if (selected_group) {
-                await openGroupChat(selected_group, checkPointName);
-            } else {
-                await openCharacterChat(checkPointName);
-            }
+            const opened = selected_group
+                ? await openGroupChat(selected_group, checkPointName)
+                : await openCharacterChat(checkPointName);
+            if (!opened) return '';
 
             return checkPointName;
         },

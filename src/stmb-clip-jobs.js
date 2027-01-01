@@ -108,7 +108,7 @@ export async function captureClipMessages(user, input) {
             const page = await readChatMessageSearch(user.directories, {
                 chatRef: scene.chatRef, revision: source.revision,
                 messages: source.message_hashes.slice(offset, offset + 500).map(({ id, uuid, hash }) => ({ index: id, uuid, hash })),
-            }, null, true);
+            }, true);
             messages.push(...page.messages);
         }
         const sparse = [];

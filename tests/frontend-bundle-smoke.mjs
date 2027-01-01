@@ -10,6 +10,7 @@ import { finished } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { chromium, firefox, webkit } from 'playwright';
+import { migrateFromJsonlRecords } from '../src/sqlite-manager.js';
 import { fingerprintLorebookEntry, verifySummarySourceFingerprints } from '../public/scripts/stmb-summary.js';
 import { normalizeStmbSettings } from '../public/scripts/stmb-core.js';
 import { resolveSystemChromiumPath } from '../scripts/browser-path.mjs';
@@ -37,10 +38,10 @@ async function testAccountStats(page, dataRoot) {
     for (const [name, message, messages] of [['Synthetic Alpha', 'Short reply', 1], ['Synthetic Zeta', 'This reply contains more words', 100]]) {
         const chatPath = path.join(dataRoot, 'default-user', 'chats', name);
         await fs.mkdir(chatPath, { recursive: true });
-        await fs.writeFile(path.join(chatPath, 'dashboard.jsonl'), [
+        await migrateFromJsonlRecords([
             { chat_metadata: {} },
             ...Array.from({ length: messages }, () => ({ mes: message, name, is_user: false, send_date: '2026-02-12T12:00:00Z' })),
-        ].map(record => JSON.stringify(record)).join('\n'));
+        ].map(record => JSON.stringify(record)), path.join(chatPath, 'dashboard.sqlite'));
     }
     const drawer = page.locator('#user-settings-button .drawer-toggle');
     await drawer.click();
@@ -566,6 +567,141 @@ async function testZaiModelDiscovery(page) {
     }
 }
 
+/** Verify legacy admission, navigation and recovery with a disposable account. */
+async function testChatMigration(page, dataRoot, avatar) {
+    const confirm = () => page.locator('dialog[open] .popup-button-ok').last().click();
+    const folder = path.join(dataRoot, 'default-user', 'chats', path.basename(avatar, '.png'));
+    await fs.mkdir(folder, { recursive: true });
+    // JSONL-only histories require migration before editing, even when addressed without an extension.
+    const legacyRecords = [
+        { chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' },
+        { mes: 'Synthetic legacy message', name: 'Revision Smoke', is_user: false,
+            extra: { display_text: 'old text', reasoning: 'original', reasoning_display_text: 'old reasoning' } },
+    ];
+    const legacyFile = path.join(folder, 'unmigrated.jsonl');
+    const legacyContent = legacyRecords.map(record => JSON.stringify(record)).join('\n');
+    await fs.writeFile(legacyFile, legacyContent);
+    const groupFolder = path.join(dataRoot, 'default-user', 'group chats');
+    await fs.mkdir(groupFolder, { recursive: true });
+    const legacyGroupFile = path.join(groupFolder, 'unmigrated-group.jsonl');
+    const legacyGroupContent = JSON.stringify(legacyRecords[1]);
+    await fs.writeFile(legacyGroupFile, legacyGroupContent);
+    const migrationChecks = await page.evaluate(async ({ avatar, legacyRecords }) => {
+        const ctx = SillyTavern.getContext();
+        const post = async (url, body) => {
+            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
+            return { status: response.status, error: (await response.json()).error };
+        };
+        return Promise.all([
+            post('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true, for_editing: true }),
+            post('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, for_editing: true, with_metadata: true }),
+            post('/api/chats/save', { avatar_url: avatar, file_name: 'unmigrated', chat: legacyRecords, full_chat: true, saved_message_count: 1, base_revision: 0 }),
+            post('/api/chats/group/save', { id: 'unmigrated-group', chat: legacyRecords.slice(1), full_chat: true, saved_message_count: 1, base_revision: 0 }),
+        ]);
+    }, { avatar, legacyRecords });
+    for (const result of migrationChecks) assert.deepEqual(result, { status: 409, error: 'chat_migration_required' });
+    assert.equal(await fs.readFile(legacyFile, 'utf8'), legacyContent);
+    assert.equal(await fs.readFile(legacyGroupFile, 'utf8'), legacyGroupContent);
+    const legacyReads = await page.evaluate(async avatar => {
+        const ctx = SillyTavern.getContext();
+        const post = async (url, body) => {
+            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
+            return [response.status, (await response.json()).error];
+        };
+        return Promise.all([
+            post('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true }),
+            post('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated.jsonl', for_editing: true }),
+            post('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, with_metadata: true }),
+            post('/api/chats/message-visibility', { avatar_url: avatar, file_name: 'unmigrated.jsonl', start: 0, base_revision: 0 }),
+        ]);
+    }, avatar);
+    for (const result of legacyReads) assert.deepEqual(result, [409, 'chat_migration_required']);
+    await assert.rejects(fs.access(path.join(folder, 'unmigrated.sqlite')), { code: 'ENOENT' });
+    await assert.rejects(fs.access(path.join(groupFolder, 'unmigrated-group.sqlite')), { code: 'ENOENT' });
+    const before = await page.evaluate(() => SillyTavern.getContext().getCurrentChatId());
+    const openLegacy = () => page.evaluate(() => SillyTavern.getContext().openCharacterChat('unmigrated'));
+    const cancelled = openLegacy();
+    await page.locator('dialog[open] .popup-button-cancel').last().click();
+    await cancelled;
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().getCurrentChatId()), before);
+    assert.equal(await fs.readFile(legacyFile, 'utf8'), legacyContent);
+    await page.locator('#top_chat_bar_chat_manager').evaluate(button => button.click());
+    const migration = page.locator('#select_chat_div').getByRole('button', { name: 'Convert and open' });
+    await migration.waitFor();
+    assert.equal(await page.locator('#select_chat_div .select_chat_block_filename').filter({ hasText: 'unmigrated' }).count(), 0);
+    await migration.click();
+    await confirm();
+    await page.waitForFunction(() => SillyTavern.getContext().getCurrentChatId() === 'unmigrated');
+    await migration.waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => SillyTavern.getContext().chat[0].mes), legacyRecords[1].mes);
+    await fs.access(path.join(folder, 'unmigrated.sqlite'));
+    await assert.rejects(fs.access(legacyFile), { code: 'ENOENT' });
+
+    const restored = await page.evaluate(async avatar => {
+        const ctx = SillyTavern.getContext();
+        const post = (url, body) => fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
+        const backups = await (await post('/api/backups/chat/list', { owner_key: avatar.replace(/\.png$/, '') })).json();
+        const backup = backups.find(entry => entry.file_name.includes('_migration_'));
+        const data = await (await post('/api/backups/chat/download', { name: backup.file_name })).blob();
+        const form = new FormData();
+        form.set('avatar', data, 'restored.jsonl');
+        form.set('avatar_url', avatar);
+        form.set('file_type', 'jsonl');
+        form.set('character_name', 'Revision Smoke');
+        const imported = await (await fetch('/api/chats/import', { method: 'POST', headers: ctx.getRequestHeaders({ omitContentType: true }), body: form })).json();
+        const result = await (await post('/api/chats/get', { avatar_url: avatar, file_name: imported.fileNames[0], chunked: true })).json();
+        return [result.storageMode, result.messages[0].mes, result.messages[0].aikobots_message_uuid === ctx.chat[0].aikobots_message_uuid];
+    }, avatar);
+    assert.deepEqual(restored, ['sqlite', legacyRecords[1].mes, true]);
+    if (await page.locator('#select_chat_div').isVisible()) await page.keyboard.press('Escape');
+    await page.route('**/api/translate/**', route => route.fulfill({ body: 'translated ' + route.request().postDataJSON().text }));
+    const row = page.locator('#chat .mes[mesid="0"]');
+    const click = selector => row.locator(selector).evaluate(element => element.click());
+    const mode = value => page.evaluate(value => globalThis.jQuery('#translation_auto_mode').val(value).trigger('change'), value);
+    const edit = async (reasoning, value, expected) => {
+        const button = reasoning ? '.mes_reasoning_edit' : '.mes_edit';
+        const field = reasoning ? '.reasoning_edit_textarea' : '#curEditTextarea';
+        const key = reasoning ? 'reasoning_display_text' : 'display_text';
+        await row.locator('.mes_reasoning_details').evaluate((element, open) => { element.open = open; }, reasoning);
+        await click(button);
+        await row.locator(field).fill(value);
+        const update = page.waitForResponse(response => response.url().endsWith('/api/chats/message/update')
+            && response.request().postDataJSON().message.extra?.[key] === expected);
+        await click(button + '_done');
+        assert.equal((await update).status(), 200);
+        await row.locator(field).waitFor({ state: 'detached' });
+        await page.waitForFunction(({ selector, text }) => document.querySelector(selector)?.textContent.trim() === text,
+            { selector: '#chat .mes[mesid="0"] ' + (reasoning ? '.mes_reasoning' : '.mes_text'), text: expected ?? value });
+    };
+    const verify = async (text, reason) => {
+        const extra = await page.evaluate(async avatar => {
+            const ctx = SillyTavern.getContext();
+            const response = await fetch('/api/chats/get', { method: 'POST', headers: ctx.getRequestHeaders(),
+                body: JSON.stringify({ avatar_url: avatar, file_name: 'unmigrated', chunked: true }) });
+            return (await response.json()).messages[0].extra;
+        }, avatar);
+        assert.equal(extra.display_text, text);
+        assert.equal(extra.reasoning_display_text, reason);
+    };
+    await mode('both');
+    await edit(false, 'edited', 'translated edited');
+    await edit(true, 'changed', 'translated changed');
+    await verify('translated edited', 'translated changed');
+    await mode('none');
+    await edit(false, 'plain', undefined);
+    await edit(true, 'plain reasoning', undefined);
+    await verify(undefined, undefined);
+    await mode('both');
+    await edit(true, 'restore', 'translated restore');
+    await click('.mes_reasoning_delete');
+    const deletion = page.waitForResponse(response => response.url().endsWith('/api/chats/message/update'));
+    await confirm();
+    assert.equal((await deletion).status(), 200);
+    await verify(undefined, undefined);
+    await mode('none');
+    await page.unroute('**/api/translate/**');
+}
+
 /** Exercises revision recovery through the real chat UI and synthetic persisted chats. */
 async function testChatRevisionRecovery(page, dataRoot) {
     const avatar = await page.evaluate(async () => {
@@ -686,50 +822,7 @@ async function testChatRevisionRecovery(page, dataRoot) {
     assert.equal(regenerationAttempts, 3);
     await page.unroute(regenerateRoute);
 
-    const folder = path.join(dataRoot, 'default-user', 'chats', path.basename(avatar, '.png'));
-    await fs.mkdir(folder, { recursive: true });
-    // JSONL-only histories require migration before editing, even when addressed without an extension.
-    const legacyRecords = [{ chat_metadata: {}, character_name: 'Revision Smoke', user_name: 'User' }, { mes: 'Synthetic legacy message', is_user: true }];
-    const legacyFile = path.join(folder, 'unmigrated.jsonl');
-    const legacyContent = legacyRecords.map(record => JSON.stringify(record)).join('\n');
-    await fs.writeFile(legacyFile, legacyContent);
-    const groupFolder = path.join(dataRoot, 'default-user', 'group chats');
-    await fs.mkdir(groupFolder, { recursive: true });
-    const legacyGroupFile = path.join(groupFolder, 'unmigrated-group.jsonl');
-    const legacyGroupContent = JSON.stringify(legacyRecords[1]);
-    await fs.writeFile(legacyGroupFile, legacyGroupContent);
-    const migrationChecks = await page.evaluate(async ({ avatar, legacyRecords }) => {
-        const ctx = SillyTavern.getContext();
-        const post = async (url, body) => {
-            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
-            return { status: response.status, error: (await response.json()).error };
-        };
-        return Promise.all([
-            post('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true, for_editing: true }),
-            post('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, for_editing: true, with_metadata: true }),
-            post('/api/chats/save', { avatar_url: avatar, file_name: 'unmigrated', chat: legacyRecords, full_chat: true, saved_message_count: 1, base_revision: 0 }),
-            post('/api/chats/group/save', { id: 'unmigrated-group', chat: legacyRecords.slice(1), full_chat: true, saved_message_count: 1, base_revision: 0 }),
-        ]);
-    }, { avatar, legacyRecords });
-    for (const result of migrationChecks) assert.deepEqual(result, { status: 409, error: 'chat_migration_required' });
-    assert.equal(await fs.readFile(legacyFile, 'utf8'), legacyContent);
-    assert.equal(await fs.readFile(legacyGroupFile, 'utf8'), legacyGroupContent);
-    const legacyReads = await page.evaluate(async avatar => {
-        const ctx = SillyTavern.getContext();
-        const read = async (url, body) => {
-            const response = await fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify(body) });
-            if (!response.ok) return false;
-            const payload = await response.json();
-            return payload.messages?.some(message => message.mes === 'Synthetic legacy message') ?? false;
-        };
-        return Promise.all([
-            read('/api/chats/get', { avatar_url: avatar, file_name: 'unmigrated', chunked: true }),
-            read('/api/chats/group/get', { id: 'unmigrated-group', chunked: true, with_metadata: true }),
-        ]);
-    }, avatar);
-    assert.deepEqual(legacyReads, [true, true]);
-    await assert.rejects(fs.access(path.join(folder, 'unmigrated.sqlite')), { code: 'ENOENT' });
-    await assert.rejects(fs.access(path.join(groupFolder, 'unmigrated-group.sqlite')), { code: 'ENOENT' });
+    await testChatMigration(page, dataRoot, avatar);
 
     // Native SQLite history with zero, one and multiple stored swipes.
     await page.evaluate(async avatar => {
@@ -1901,6 +1994,22 @@ try {
         await testWrappedPresentation(page);
         await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
+    } else if (process.argv.includes('--chat-migration')) {
+        const avatar = await page.evaluate(async () => {
+            const ctx = SillyTavern.getContext();
+            const result = await fetch('/api/characters/create', {
+                method: 'POST', headers: ctx.getRequestHeaders(),
+                body: JSON.stringify({ ch_name: 'Revision Smoke', first_mes: 'Synthetic greeting.' }),
+            });
+            if (!result.ok) throw new Error('Could not create synthetic character');
+            const avatar = await result.text();
+            await ctx.getCharacters();
+            const current = SillyTavern.getContext();
+            await current.selectCharacterById(current.characters.findIndex(character => character.avatar === avatar));
+            return avatar;
+        });
+            await testChatMigration(page, dataRoot, avatar);
+        assert.deepEqual(pageErrors, []);
     } else if (process.argv.includes('--chat-revision')) {
         if (process.argv.includes('--zai-before-chat-revision')) await testZaiModelDiscovery(page);
         await testChatRevisionRecovery(page, dataRoot);

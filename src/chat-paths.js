@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 
 const CHAT_HEAD_FILE_SUFFIX = '.head.jsonl';
 const CHAT_STORAGE_EXTENSIONS = new Set(['.jsonl', '.sqlite']);
@@ -135,13 +136,40 @@ function isChatHistoryFileName(fileName) {
     return (extension === '.jsonl' || extension === '.sqlite') && !isHeadChatFile(fileName);
 }
 
+/** Enumerate legacy names for migration and conflict checks without reading content. */
+export function legacyChatNames(entries) {
+    return entries.filter(entry => entry.isFile() && /\.jsonl$/i.test(entry.name)).map(entry => entry.name);
+}
+
+/** Reject incomplete inventories before dependent operations. */
+export function assertResolvedChatDirectory(directory, recursive = false) {
+    if (!fs.existsSync(directory)) return;
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    const legacy = legacyChatNames(entries);
+    if (legacy.length) {
+        const error = legacy.some(name => fs.existsSync(path.join(directory, name.replace(/\.jsonl$/i, '.sqlite'))))
+            ? 'chat_storage_conflict' : 'chat_migration_required';
+        throw Object.assign(new Error(error), { status: 409, code: error, error });
+    }
+    if (recursive) {
+        for (const entry of entries) {
+            if (entry.isDirectory()) assertResolvedChatDirectory(path.join(directory, entry.name), true);
+        }
+    }
+}
+
+/** Check both chat trees for unresolved references. */
+export function assertResolvedChatInventory(directories) {
+    assertResolvedChatDirectory(directories.chats, true);
+    assertResolvedChatDirectory(directories.groupChats, true);
+}
+
 /**
  * Returns one storage file per logical chat history, preferring SQLite over legacy JSONL.
  * @param {(string|import('node:fs').Dirent)[]} files Directory entries or file names to inspect.
- * @param {{includeLegacyJsonl?: boolean}} [options] Include JSONL-only legacy chat files.
  * @returns {string[]} Deduplicated chat file names.
  */
-export function getDeduplicatedChatHistoryFileNames(files, { includeLegacyJsonl = true } = {}) {
+export function getDeduplicatedChatHistoryFileNames(files) {
     const chatFiles = new Map();
 
     for (const file of files) {
@@ -153,7 +181,7 @@ export function getDeduplicatedChatHistoryFileNames(files, { includeLegacyJsonl 
         if (!fileName || !isChatHistoryFileName(fileName)) {
             continue;
         }
-        if (!includeLegacyJsonl && path.extname(fileName).toLowerCase() === '.jsonl') {
+        if (path.extname(fileName).toLowerCase() === '.jsonl') {
             continue;
         }
 

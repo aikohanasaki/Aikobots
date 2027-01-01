@@ -86,10 +86,10 @@ test('regular, group and deleted chat responses expose exact bytes with and with
         assert.equal(entries[0].direct_chats[0].file_size_bytes, sizes[0]);
         assert.equal(entries[0].related_groups[0].chats[0].file_size_bytes, sizes[1]);
     }
-    // The shared summary helper also supports legacy reads outside Manage Chats.
+    // Legacy histories require conversion before search.
     const legacy = path.join(root, 'legacy.jsonl');
     fs.writeFileSync(legacy, '{"chat_metadata":{}}\n{"mes":"synthetic needle","send_date":1}\n');
-    assert.equal((await getChatSearchResult({ path: legacy, file_name: 'legacy.jsonl', file_size: '1 KB' })).file_size_bytes, fs.statSync(legacy).size);
+    await assert.rejects(getChatSearchResult({ path: legacy, file_name: 'legacy.jsonl' }), { error: 'chat_migration_required' });
 });
 
 test('chat summaries use persisted last-message dates despite identical file modification times', async t => {
@@ -112,16 +112,12 @@ test('chat summaries use persisted last-message dates despite identical file mod
         ['invalid', fallback],
     ];
     for (const [index, [send_date, expected]] of cases.entries()) {
-        for (const extension of ['sqlite', 'jsonl']) {
-            const file = path.join(root, `${index}.${extension}`);
+        {
+            const file = path.join(root, `${index}.sqlite`);
             const records = [{ chat_metadata: {} }, { mes: 'synthetic needle', send_date }];
-            if (extension === 'sqlite') {
-                const db = await loadDb(file);
-                setMessages(db, records);
-                db.close();
-            } else {
-                fs.writeFileSync(file, records.map(record => JSON.stringify(record)).join('\n') + '\n');
-            }
+            const db = await loadDb(file);
+            setMessages(db, records);
+            db.close();
             fs.utimesSync(file, fallback / 1000, fallback / 1000);
             for (const isGroup of [false, true]) {
                 assert.equal((await getChatInfo(file, {}, isGroup)).last_mes, expected);

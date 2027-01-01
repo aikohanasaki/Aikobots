@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import readline from 'node:readline';
 
 import express from 'express';
 import writeFileAtomic from 'write-file-atomic';
@@ -10,7 +9,7 @@ const readFile = fs.promises.readFile;
 const readdir = fs.promises.readdir;
 
 import { getAllUserHandles, getUserDirectories } from '../users.js';
-import { getDeduplicatedChatHistoryFileNames } from '../chat-paths.js';
+import { assertResolvedChatDirectory, getDeduplicatedChatHistoryFileNames } from '../chat-paths.js';
 import { getChatStorageCompanionPaths, withChatSaveLock } from '../chat-storage.js';
 import { loadDb } from '../sqlite-manager.js';
 import { router as accountStatsRouter } from './account-stats.js';
@@ -174,7 +173,12 @@ export async function init() {
             } catch (err) {
                 // If the file doesn't exist or is invalid, initialize stats
                 if (err.code === 'ENOENT' || err instanceof SyntaxError) {
-                    await recreateStats(handle, directories.chats, directories.characters);
+                    try {
+                        await recreateStats(handle, directories.chats, directories.characters);
+                    } catch (error) {
+                        if (error.status !== 409) throw error;
+                        console.warn('Statistics incomplete. Resolve legacy chat storage before recalculation.');
+                    }
                 } else {
                     throw err; // Rethrow the error if it's something we didn't expect
                 }
@@ -269,6 +273,7 @@ export async function calculateStats(chatsPath, item) {
     let uniqueGenStartTimes = new Set();
 
     if (fs.existsSync(chatDir)) {
+        assertResolvedChatDirectory(chatDir);
         const chats = getDeduplicatedChatHistoryFileNames(fs.readdirSync(chatDir, { withFileTypes: true }));
         if (Array.isArray(chats) && chats.length) {
             for (const chat of chats) {
@@ -286,9 +291,7 @@ export async function calculateStats(chatsPath, item) {
 
                 const primaryPath = path.join(chatDir, chat);
                 const companions = getChatStorageCompanionPaths(primaryPath);
-                const storagePaths = path.extname(primaryPath).toLowerCase() === '.sqlite'
-                    ? [companions.sqlitePath, companions.walPath, companions.shmPath]
-                    : [companions.jsonlPath];
+                const storagePaths = [companions.sqlitePath, companions.walPath, companions.shmPath];
                 for (const storagePath of storagePaths) {
                     if (!fs.existsSync(storagePath)) continue;
                     const chatStat = fs.statSync(storagePath);
@@ -425,16 +428,6 @@ async function calculateTotalGenTimeAndWordCount(
                 db.close();
             }
         });
-    } else {
-        const lines = readline.createInterface({ input: fs.createReadStream(filepath, { encoding: 'utf8' }), crlfDelay: Infinity });
-        for await (const line of lines) {
-            if (!line) continue;
-            try {
-                processMessage(JSON.parse(line));
-            } catch (error) {
-                console.error(`Error parsing JSONL chat row in ${filepath}: ${error}`);
-            }
-        }
     }
     return {
         totalGenTime,
@@ -466,6 +459,7 @@ router.post('/recreate', async function (request, response) {
         await recreateStats(request.user.profile.handle, request.user.directories.chats, request.user.directories.characters);
         return response.sendStatus(200);
     } catch (error) {
+        if (error.status === 409) return response.status(409).send({ error: error.code });
         console.error(error);
         return response.sendStatus(500);
     }

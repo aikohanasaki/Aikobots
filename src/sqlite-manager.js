@@ -72,9 +72,9 @@ class NativeStatementAdapter {
  * executing against a native, file-backed SQLite connection.
  */
 class NativeDatabaseAdapter {
-    constructor(filePath, { initialize = false, journalMode = 'WAL', readonly = false } = {}) {
+    constructor(filePath, { initialize = false, journalMode = 'WAL', readonly = false, mustExist = false } = {}) {
         this.filePath = filePath;
-        this.database = new Database(filePath, { readonly, fileMustExist: readonly });
+        this.database = new Database(filePath, { readonly, fileMustExist: readonly || mustExist });
         this.database.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
         this.database.pragma('synchronous = FULL');
         this.database.pragma('foreign_keys = ON');
@@ -239,11 +239,11 @@ class NativeDatabaseAdapter {
  * @param {{readonly?: boolean}} [options] Read-only opens require an existing database and never upgrade its schema.
  * @returns {Promise<NativeDatabaseAdapter>}
  */
-export async function loadDb(filePath, { readonly = false } = {}) {
+export async function loadDb(filePath, { readonly = false, mustExist = false } = {}) {
     const resolvedPath = path.resolve(filePath);
-    const initialize = !readonly && !fs.existsSync(resolvedPath);
+    const initialize = !readonly && !mustExist && !fs.existsSync(resolvedPath);
     if (!readonly) fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    return new NativeDatabaseAdapter(resolvedPath, { initialize, readonly });
+    return new NativeDatabaseAdapter(resolvedPath, { initialize, readonly, mustExist });
 }
 
 /**
@@ -286,7 +286,7 @@ export async function migrateFromJsonlRecords(records, sqlitePath) {
         throw new Error(`SQLite migration target already exists: ${resolvedSqlitePath}`);
     }
 
-    const tempPath = `${resolvedSqlitePath}.${process.pid}.${Date.now()}.tmp`;
+    const tempPath = `${resolvedSqlitePath}.${crypto.randomUUID()}.tmp`;
     fs.mkdirSync(path.dirname(resolvedSqlitePath), { recursive: true });
     const db = new NativeDatabaseAdapter(tempPath, { initialize: true, journalMode: 'DELETE' });
     let migrated = false;
@@ -306,9 +306,8 @@ export async function migrateFromJsonlRecords(records, sqlitePath) {
                 let parsedRecord;
                 try {
                     parsedRecord = JSON.parse(line);
-                } catch (error) {
-                    const label = typeof record === 'object' && record?.label ? record.label : `line ${index + 1}`;
-                    throw new Error(`Invalid JSONL at ${label}: ${error.message}`);
+                } catch {
+                    throw new Error(`Invalid JSONL at record ${index + 1}`);
                 }
                 stmt.run([index, line, index > 0 ? getPersistedMessageUuid(parsedRecord) : null]);
                 index++;
@@ -583,7 +582,7 @@ function migrationValuesEqual(left, right) {
  * @returns {Promise<void>}
  */
 export async function verifyJsonlRecordsMatchSqlite(records, sqlitePath) {
-    const db = await loadDb(sqlitePath);
+    const db = await loadDb(sqlitePath, { readonly: true });
     let statement;
     let rowIterator;
     let sourceIndex = 0;

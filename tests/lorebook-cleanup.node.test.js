@@ -36,9 +36,8 @@ function writeCharacter(user, name, card) {
     fs.writeFileSync(path.join(user.directories.characters, `${name}.png`), buffer);
 }
 
-function writeJsonlChat(filePath, metadata) {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, `${JSON.stringify({ chat_metadata: metadata })}\n${JSON.stringify({ mes: 'body is not scanned' })}\n`, 'utf8');
+async function writeChat(filePath, metadata) {
+    await migrateFromJsonlRecords([JSON.stringify({ chat_metadata: metadata }), JSON.stringify({ mes: 'body is not scanned' })], filePath);
 }
 
 async function createFixture() {
@@ -97,7 +96,7 @@ test('lists only ordinary lorebooks absent from every durable reference source',
                 },
             },
         });
-        writeJsonlChat(path.join(user.directories.chats, 'Bot', 'chat.jsonl'), {
+        await writeChat(path.join(user.directories.chats, 'Bot', 'chat.sqlite'), {
             world_info: 'ChatPrimary',
             STMemoryBooks: {
                 manualLorebook: 'ChatManual',

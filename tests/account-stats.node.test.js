@@ -39,8 +39,9 @@ function write(file, content) {
     fs.writeFileSync(file, content);
 }
 
-function jsonl(file, records) {
-    write(file, records.map(record => JSON.stringify(record)).join('\n'));
+function writeHistory(file, records) {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+    sqlite(file, records).close();
 }
 
 function sqlite(file, records) {
@@ -78,7 +79,7 @@ test('counts saved versions across storage and scopes, including local dates, hi
     ]);
     user.onCleanup(() => writer.close());
     write(`${solo}.jsonl`, 'invalid companion should never be scanned');
-    jsonl(path.join(user.directories.chats, 'Deleted card', 'branch.jsonl'), [
+    writeHistory(path.join(user.directories.chats, 'Deleted card', 'branch.sqlite'), [
         { chat_metadata: {} }, userMessage,
         { ...reply, mes: 'different saved text' },
         { mes: 'saved notice', is_system: true, send_date: '2026-11-1 @08h 30m 00s 1ms' },
@@ -132,7 +133,7 @@ test('counts owned inventory through presets, hidden bindings and chat links; wi
     writeHiddenLorebookBindings({ global: ['shared-source'] }, { rootDir: root });
     const settings = path.join(directories.root, 'settings.json');
     write(settings, JSON.stringify({ extension_settings: { worldInfoPresets: { presetList: [{ worldList: ['preset-source'] }] } } }));
-    jsonl(path.join(directories.groupChats, 'chat.jsonl'), [
+    writeHistory(path.join(directories.groupChats, 'chat.sqlite'), [
         { is_group_chat_header: true, chat_metadata: { world_info: 'chat-source' } },
         { mes: 'outside date range', send_date: '2020-10-01' },
     ]);
@@ -148,22 +149,16 @@ test('counts owned inventory through presets, hidden bindings and chat links; wi
     assert.deepEqual(incomplete.lorebooks, { total: 5, bound: null, unbound: null, complete: false });
 });
 
-test('streams both segments of a legacy split history without counting head files as chats', async t => {
+test('counts a skipped split history once without reading its segments', async t => {
     const user = setup(t, 'stats-split-user');
     const directory = path.join(user.directories.chats, 'Split card');
-    const header = { chat_storage: { mode: 'split-tail', head_count: 1, tail_count: 1 } };
-    jsonl(path.join(directory, 'legacy.jsonl'), [header, { mes: 'tail message', send_date: '2026-01-02' }]);
-    jsonl(path.join(directory, 'legacy.head.jsonl'), [{ split_part: 'head' }, { mes: 'head message', send_date: '2026-01-01' }]);
+    write(path.join(directory, 'legacy.jsonl'), 'invalid');
+    write(path.join(directory, 'legacy.head.jsonl'), 'invalid');
     const report = await buildAccountStatsReport(user, ALL_TIME);
-    assert.equal(report.totals.combined.messages, 2);
-    assert.equal(report.totals.combined.activeChats, 1);
-    assert.equal(report.completeness.chatsComplete, true);
-
-    jsonl(path.join(directory, 'legacy.jsonl'), [{ chat_storage: { ...header.chat_storage, head_file: '../other.head.jsonl' } }, { mes: 'tail message' }]);
-    const incomplete = await buildAccountStatsReport(user, ALL_TIME);
-    assert.equal(incomplete.completeness.chatsComplete, false);
-    assert.equal(incomplete.completeness.unreadableChats, 1);
-    assert.equal(incomplete.lorebooks.unbound, null);
+    assert.equal(report.totals.combined.messages, 0);
+    assert.equal(report.completeness.chatsComplete, false);
+    assert.equal(report.completeness.unreadableChats, 1);
+    assert.equal(report.lorebooks.unbound, null);
 });
 
 test('locates rejected records without including payloads and withholds lorebook classification', async t => {
@@ -172,7 +167,7 @@ test('locates rejected records without including payloads and withholds lorebook
     const legacy = path.join(chats, 'Card', 'split.jsonl');
     const head = path.join(chats, 'Card', 'split.head.jsonl');
     const database = path.join(groupChats, 'legacy.sqlite');
-    jsonl(legacy, [{ chat_storage: { mode: 'split-tail', head_count: 1, tail_count: 1 } }, { mes: '' }]);
+    writeHistory(legacy, [{ chat_storage: { mode: 'split-tail', head_count: 1, tail_count: 1 } }, { mes: '' }]);
     write(head, '{"split_part":"head"}\n\n{"mes":"legacy message"}\n{invalid synthetic payload\n{"mes":null}');
     const writer = sqlite(database, [{ chat_storage: { mode: 'split-tail' } }, { mes: 'legacy message' }]);
     writer.exec('INSERT INTO messages VALUES (2, NULL), (3, zeroblob(16777217))');
@@ -181,14 +176,12 @@ test('locates rejected records without including payloads and withholds lorebook
 
     const diagnostics = [];
     const report = await buildAccountStatsReport(user, ALL_TIME, { onUnreadableRecord: entry => diagnostics.push(entry) });
-    assert.equal(report.totals.combined.messages, 3);
+    assert.equal(report.totals.combined.messages, 1);
     assert.deepEqual(report.completeness, {
-        chatsComplete: false, unreadableDirectories: 0, unreadableChats: 0, unreadableRecords: 5, undatedMessages: 3,
+        chatsComplete: false, unreadableDirectories: 0, unreadableChats: 1, unreadableRecords: 3, undatedMessages: 1,
     });
     assert.deepEqual(report.lorebooks, { total: 1, bound: null, unbound: null, complete: false });
     assert.deepEqual(diagnostics, [
-        { chatPath: path.relative(root, head), format: 'jsonl', lineNumber: 4, reason: 'invalid-json' },
-        { chatPath: path.relative(root, head), format: 'jsonl', lineNumber: 5, reason: 'missing-or-non-string-mes' },
         { chatPath: path.relative(root, database), format: 'sqlite', rowId: 1, orderIndex: 0, reason: 'split-tail-header-in-sqlite' },
         { chatPath: path.relative(root, database), format: 'sqlite', rowId: 3, orderIndex: 2, reason: 'missing-content' },
         { chatPath: path.relative(root, database), format: 'sqlite', rowId: 4, orderIndex: 3, reason: 'record-over-16-mib' },
@@ -266,7 +259,7 @@ test('runs a real background scan and serves only the authenticated account’s 
     const user = setup(t, 'stats-http-user');
     user.profile.admin = false;
     const warn = t.mock.method(console, 'warn', () => {});
-    jsonl(path.join(user.directories.chats, 'Card', 'http.jsonl'), [
+    writeHistory(path.join(user.directories.chats, 'Card', 'http.sqlite'), [
         { chat_metadata: {} },
         { mes: 'example text', is_user: true, send_date: '2026-11-01' },
         ...Array(23).fill({ extra: { display_text: 'synthetic display text' } }),
@@ -309,8 +302,8 @@ test('runs a real background scan and serves only the authenticated account’s 
         const diagnostics = warn.mock.calls.filter(call => call.arguments[0] === '[Account Stats] Unreadable record');
         assert.equal(diagnostics.length, 20);
         assert.deepEqual(JSON.parse(diagnostics[0].arguments[1]), {
-            handle: user.profile.handle, jobId: state.jobId, chatPath: path.join('chats', 'Card', 'http.jsonl'),
-            format: 'jsonl', lineNumber: 3, reason: 'missing-or-non-string-mes',
+            handle: user.profile.handle, jobId: state.jobId, chatPath: path.join('chats', 'Card', 'http.sqlite'),
+            format: 'sqlite', rowId: 3, orderIndex: 2, reason: 'missing-or-non-string-mes',
         });
         const summaries = warn.mock.calls.filter(call => call.arguments[0] === '[Account Stats] Additional unreadable records');
         assert.deepEqual(summaries.map(call => JSON.parse(call.arguments[1])), [
@@ -329,8 +322,8 @@ test('top words retain 40 per scope with the original lexical tie-break and tota
     const user = setup(t, 'stats-top-words');
     const words = Array.from({ length: 42 }, (_, i) => 'bloom' + (i < 26 ? 'a' : 'b') + String.fromCharCode(97 + i % 26));
     const turn = { is_user: true, send_date: '2026-11-01', mes: words.toReversed().join(' ') };
-    jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{}, turn]);
-    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'violet violet' }]);
+    writeHistory(path.join(user.directories.chats, 'Card', 'one.sqlite'), [{}, turn]);
+    writeHistory(path.join(user.directories.groupChats, 'two.sqlite'), [{}, { ...turn, mes: 'violet violet' }]);
     const report = await buildAccountStatsReport(user, DST_DAY);
     const { combined, individual, group } = report.records;
     assert.equal(report.totals.combined.userWords, 44);
@@ -349,14 +342,14 @@ test('English favorites skip contractions and common verbs but keep fillers and 
     const user = setup(t, 'stats-word-filter');
     const excluded = "I'm I’ve don't didn’t can't won’t it's you’re that's we'd she'll let’s get got go going come want know think see look feel say went thought felt";
     const turn = { is_user: true, send_date: '2026-11-01', mes: excluded };
-    jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{}, turn]);
-    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'really really eyes' }]);
+    writeHistory(path.join(user.directories.chats, 'Card', 'one.sqlite'), [{}, turn]);
+    writeHistory(path.join(user.directories.groupChats, 'two.sqlite'), [{}, { ...turn, mes: 'really really eyes' }]);
     const { records, totals } = await buildAccountStatsReport(user, DST_DAY);
     assert.equal(records.individual.favorite, null);
     assert.deepEqual(records.individual.topWords, []);
     assert.deepEqual(records.combined.favorite, { word: 'really', count: 2 });
     assert.equal(totals.combined.userWords, excluded.split(' ').length + 3);
-    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, mes: 'eyes eyes really' }]);
+    writeHistory(path.join(user.directories.groupChats, 'two.sqlite'), [{}, { ...turn, mes: 'eyes eyes really' }]);
     assert.deepEqual((await buildAccountStatsReport(user, DST_DAY)).records.group.favorite, { word: 'eyes', count: 2 });
 });
 
@@ -364,8 +357,8 @@ test('favorite words exclude saved names, historical speakers and fallback chara
     const user = setup(t, 'stats-word-names');
     write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: { 'one.png': { name: 'Mae Rose' } } }));
     const turn = { is_user: true, send_date: '2026-11-01', mes: "MAE rose Iris's iris Clover clover bluebell" };
-    jsonl(path.join(user.directories.chats, 'Clover', 'one.jsonl'), [{}, turn]);
-    jsonl(path.join(user.directories.groupChats, 'two.jsonl'), [{}, { ...turn, name: 'Iris', mes: 'Rose rose' }]);
+    writeHistory(path.join(user.directories.chats, 'Clover', 'one.sqlite'), [{}, turn]);
+    writeHistory(path.join(user.directories.groupChats, 'two.sqlite'), [{}, { ...turn, name: 'Iris', mes: 'Rose rose' }]);
     const { records, totals } = await buildAccountStatsReport(user, DST_DAY);
     assert.deepEqual(records.combined.favorite, { word: 'bluebell', count: 1 });
     assert.deepEqual(records.combined.topWords, [records.combined.favorite]);
@@ -374,7 +367,7 @@ test('favorite words exclude saved names, historical speakers and fallback chara
     assert.equal(totals.combined.userWords, 9);
 });
 
-test('attributes replies across split boundaries and stops at unknown turns, without disclosing message or avatar data', async t => {
+test('attributes replies across saved turns and stops at unknown turns, without disclosing message or avatar data', async t => {
     const user = setup(t, 'stats-personas');
     const directory = path.join(user.directories.chats, 'Card');
     write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: {
@@ -383,11 +376,8 @@ test('attributes replies across split boundaries and stops at unknown turns, wit
     const turn = (file, time) => ({ mes: 'The violet violet', is_user: true, is_system: true,
         send_date: '2026-11-01T' + time, force_avatar: '/thumbnail?type=persona&file=' + file + '.png' });
     const reply = model => ({ mes: 'private reply', send_date: '2026-11-01', extra: { model, api: 'private-provider' } });
-    jsonl(path.join(directory, 'private.head.jsonl'), [
-        { split_part: 'head' }, reply('private-model'), { ...turn('one', '19:00'), send_date: '2025-01-01' },
-    ]);
-    jsonl(path.join(directory, 'private.jsonl'), [
-        { chat_storage: { mode: 'split-tail' } }, reply('anthropic/claude-3.5-sonnet'),
+    writeHistory(path.join(directory, 'private.sqlite'), [
+        {}, reply('private-model'), { ...turn('one', '19:00'), send_date: '2025-01-01' }, reply('anthropic/claude-3.5-sonnet'),
         { ...turn('two', '23:00'), force_avatar: 'User%20Avatars/two.png' }, reply('claude-4'),
         turn('missing', '00:00'), reply('gpt-4o'), turn('one', '01:59'), reply('google/gemini-2.5-pro'),
         { ...turn('three', '10:30'), send_date: '2026-11-01' }, { ...reply('gpt-5'), send_date: '2026-12-01' },
@@ -420,8 +410,8 @@ test('keeps inherited chat lengths separate from hidden, deduplicated account re
     const rows = Array.from({ length: 1200 }, (_, i) => ({
         mes: 'word', is_system: true, is_user: true, aikobots_message_uuid: String(i), send_date: '2026-11-01',
     }));
-    jsonl(path.join(directory, 'original.jsonl'), rows.slice(0, 1000));
-    jsonl(path.join(directory, 'branch.jsonl'), rows);
+    writeHistory(path.join(directory, 'original.sqlite'), rows.slice(0, 1000));
+    writeHistory(path.join(directory, 'branch.sqlite'), rows);
     const report = await buildAccountStatsReport(user, ALL_TIME);
     assert.equal(report.totals.combined.messages, 1200);
     assert.deepEqual(report.records.chats.map(c => c.words), [1200, 1000]);
@@ -445,12 +435,12 @@ test('filters common words in supported languages and keeps user activity separa
     const user = setup(t, 'stats-language');
     write(path.join(user.directories.root, 'personas.json'), JSON.stringify({ personas: { 'test.png': { name: 'A' } } }));
     const turn = { is_user: true, send_date: '2026-11-01T07:30:00Z', force_avatar: '/thumbnail?type=persona&file=test.png' };
-    jsonl(path.join(user.directories.groupChats, 'group.jsonl'), [
+    writeHistory(path.join(user.directories.groupChats, 'group.sqlite'), [
         { ...turn, mes: 'Violet Violet', send_date: '2026-11-01T08:30:00Z' },
         { mes: 'other', original_avatar: 'Somebody.png', extra: { model: 'custom-private' } },
     ]);
     for (const [locale, common] of Object.entries({ en: 'the', de: 'der', fr: 'les', ja: 'の', pt: 'que', ru: 'это' })) {
-        jsonl(path.join(user.directories.chats, 'Card', 'one.jsonl'), [{ ...turn, mes: [common, common, common, 'Lilac'].join(' ') }]);
+        writeHistory(path.join(user.directories.chats, 'Card', 'one.sqlite'), [{ ...turn, mes: [common, common, common, 'Lilac'].join(' ') }]);
         const { records } = await buildAccountStatsReport(user, { ...ALL_TIME, locale });
         assert.deepEqual(records.individual.favorite, { word: 'lilac', count: 1 });
         assert.equal(records.combined.favorite.word, 'violet');

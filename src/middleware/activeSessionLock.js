@@ -12,7 +12,7 @@ const READ_ONLY_POST_ROUTES = [
     /^\/api\/backups\/chat\/(?:list|download)$/,
     /^\/api\/backends\/chat-completions\/(?:status|bias)$/,
     /^\/api\/characters\/(?:all|get|chats|export|repush-blacklist\/list|distribution-policy)$/,
-    /^\/api\/chats\/(?:get|group\/get|search|find-messages|read-selected-messages|orphaned|recent|export)$/,
+    /^\/api\/chats\/(?:get|group\/get|search|find-messages|read-selected-messages|migration\/list|orphaned|recent|export)$/,
     /^\/api\/extra\/classify(?:\/labels)?$/,
     /^\/api\/files\/(?:sanitize-filename|verify)$/,
     /^\/api\/groups\/all$/,

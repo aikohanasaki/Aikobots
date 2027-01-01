@@ -352,11 +352,11 @@ A logical response composed from multiple queries must use a read transaction wh
 
 The browser may continue to receive complete swipe data for each returned message. Chunking remains by logical message unless measured evidence justifies a separate swipe-loading design.
 
-Active chat saves use the revision acknowledgement queue. The client adopts the confirmed revision before the next save. Retries use the original operation ID and base revision. Direct and group chunked reads with `for_editing: true` require SQLite when a stored chat exists. Those reads and ordinary save requests against JSONL-only histories return HTTP 409 with `chat_migration_required` under the logical-chat lock, including force push. Run the explicit migration tool before editing these files.
+Active chat saves use the revision acknowledgement queue. The client adopts the confirmed revision before the next save. Retries use the original operation ID and base revision. All direct and group reads, including unchunked requests, require SQLite for stored histories. A JSONL-only history returns HTTP 409 with `chat_migration_required` for normal access. The same name remains reserved for creation and imports. An old reference ending in `.jsonl` resolves to its SQLite counterpart when present.
 
 Swipe displays and picker eligibility do not create swipe data. An ordinary text edit of a stored message without swipes preserves the absence of swipe fields. A real swipe operation can initialize the structure through the existing mutation path.
 
-Legacy JSONL reads still require parsing. JSONL is a migration or import source, not a second indefinitely writable authoritative format.
+JSONL content is read only for explicit conversion, import and recovery backups. JSONL export reads SQLite.
 
 ## Target Mutation Contract
 
@@ -579,11 +579,7 @@ Full replacement may be valid for:
 `/api/chats/save-prefix` is creation-only. It rejects an existing target and a
 source/target path collision; it is not an implicit restore or replacement path.
 
-Migration cleanup retires JSONL only after SQLite integrity succeeds and every
-ordered structured record (header plus all messages and embedded swipe state)
-matches. Legacy split-storage bookkeeping is removed from the recombined header;
-no other metadata difference is ignored. Verification failures retain JSONL and
-report only a safe mismatch category.
+Migration retires a source only after SQLite integrity and ordered record comparison succeed. The allowed differences are removal of split bookkeeping, construction of a missing group header and assignment of missing message and swipe UUIDs. Existing identifiers and all other data must match.
 
 It must not implement ordinary:
 
@@ -734,8 +730,7 @@ abandoned lease can be reclaimed and its token cannot publish a stale result.
 A failed run preserves the latest successful JSON. Account reset and deletion
 remove the saved result and fence any in-flight publish.
 
-Each SQLite chat is read through one read-only snapshot. Legacy JSONL is
-streamed from disk, and SQLite takes precedence over same-name JSONL. The scan
+Each SQLite chat is read through one read-only snapshot. A skipped JSONL-only history counts once toward unreadable chats, including a split history. The scan
 does not hold chat save locks or upgrade storage. The report combines separate
 reads across chats and settings, so it does not represent one simultaneous
 account snapshot. Unreadable records are flagged. Lorebook classification
@@ -750,8 +745,7 @@ The first 20 rejected records per scan produce individual `[Account Stats] Unrea
 warnings in the server logs. If more were rejected, one final warning gives the
 number suppressed. The report counts every rejected record. Match warnings by
 account handle and job ID. The chat path is
-relative to the account directory. For JSONL, `lineNumber` is the physical
-one-based line number, including blank lines. For SQLite, `rowId` identifies
+relative to the account directory. For SQLite, `rowId` identifies
 the row in `messages` and `orderIndex` gives its stored position. Diagnose
 against the same snapshot when possible, since later edits can move records.
 An incomplete report still completes the job and follows the same cooldown rules.
@@ -780,28 +774,20 @@ JS
 
 ## JSONL Migration
 
-JSONL migration is an explicit replacement operation.
+Character and group chat histories use SQLite. Manage Chats lists legacy files separately using filesystem metadata. An old link or **Convert and open** prompts for consent before switching. Cancel or a failed conversion keeps the active chat and drafts. Background work never initiates conversion.
 
-A failure-atomic migration should:
+| Files present | Runtime behavior |
+| --- | --- |
+| SQLite only | Read, edit and perform lifecycle operations under the existing safeguards. |
+| JSONL only | Reserve the name and require explicit conversion. |
+| Both | Read and edit SQLite. Block rename, deletion, replacement, force push and dependent cleanup with `chat_storage_conflict`. |
+| Neither | Preserve normal missing-chat and first-save behavior. |
 
-1. Identify and validate the source format.
-2. Check schema version.
-3. Preserve the source according to backup policy.
-4. Build a temporary native SQLite database beside the destination.
-5. Validate every source record.
-6. Preserve or assign message UUIDs.
-7. Preserve or assign swipe UUIDs where required.
-8. Preserve order, selected swipe, and documented timestamps.
-9. Insert in one transaction.
-10. Run `PRAGMA integrity_check`.
-11. Compare the logical chat before and after migration.
-12. Close the temporary database.
-13. Rename it into place atomically where supported.
-14. Mark migration complete only after validation.
+`POST /api/chats/migration/list` takes a character avatar or group ID. `POST /api/chats/migration/convert` also takes the logical chat name. The server checks account ownership, group membership and active-session authorization. The group metadata lock precedes chat locking. The conversion also locks its unique recovery backup against concurrent deletion.
 
-On failure, the source must remain recoverable and the incomplete target must not become authoritative.
+The shared `convertLegacyChat` service streams the source and constructs a logical recovery copy with missing UUIDs filled in. It preserves the first message of headerless groups. Split conversion requires the matching head, declared counts and complete segments. Invalid records, duplicate identities, inconsistent swipes and unsafe metadata abort conversion. The backup is verified against the source and the staged SQLite database. After integrity checks and revalidation of source, lock and session, the server publishes the database with a no-overwrite hard link and retires the source. Conversion requires a writable backup directory and enabled chat backups. Migration backups use unique names and are exempt from automatic retention. Users can explicitly delete them through backup management. Restore imports a separate SQLite history.
 
-Split-tail JSONL remains unsupported unless separately designed and tested.
+The offline `npm run migrate:sqlite` command uses the same logical locks and verification with a temporary recovery file. Stop workers before running it. A failed conversion retains the source. If publication succeeds before a retirement failure, preserve the remaining files. Reconcile existing pairs offline only after verifying equivalence. For different histories, retain both and review them manually before resolving the conflict. Never discard a source based solely on the presence of SQLite.
 
 ## Backups and Raw Export
 
@@ -829,7 +815,7 @@ Lifecycle operations use canonical validated paths and required locks.
 
 Delete must account for:
 
-- `.jsonl`;
+- unresolved `.jsonl` and `.head.jsonl` files, which block deletion;
 - `.sqlite`;
 - `.sqlite-wal`;
 - `.sqlite-shm`;
@@ -1129,7 +1115,7 @@ The owning worker keeps the admitted snapshot in memory, releases the storage lo
 
 The job database automatically adds `generation_cancellations`, keyed by generation UUID and hashed user identity, with a creation timestamp. Cancelling a not-yet-created job records a seven-day tombstone. Cancellation and creation use immediate SQLite transactions, preventing delayed admission on another worker from creating a cancelled job. No chat identity or message format changes are required. The browser retains cancellation intent and recovery until a successful cancellation response confirms the same job ID and a cancelled, cancellation-requested, or terminal state. For managed Google jobs, the browser keeps the cancellation intent unconfirmed and retains pending recovery if the job state is `cancel_requested` or `deferred`, or if the Google status is `unverified`. Failed requests are retried during workspace refresh and reconnection. Confirmed cancellation IDs remain in session storage for seven days to suppress stale recovery-index responses; Only IDs, timestamps, confirmation flags and the cancellation intent are stored. The active tab sends user_stop, automatic_abort or discard. Missing intent defaults to automatic_abort. The immediate cancellation transaction ignores automatic aborts for Google checkpoints and accepts discard only for terminal recoverable results.
 
-Secure lorebook entries are resolved only inside the owning worker during server assembly and are not returned to the browser or written into generation metadata, recovery state, errors, or logs. Built-in chat-vector rearrangement runs in the same server extension stage when its configured embedding source is server-capable. JSONL migration inputs and enabled client-only prompt interceptors retain the direct `/generate` path; those requests cannot be parked until browser preparation has finished. STMB, custom generation requests, and the internal provider dispatcher also retain the direct route contract.
+Secure lorebook entries are resolved only inside the owning worker during server assembly and are not returned to the browser or written into generation metadata, recovery state, errors, or logs. Built-in chat-vector rearrangement runs in the same server extension stage when its configured embedding source is server-capable. Enabled client-only prompt interceptors retain the direct `/generate` path; those requests cannot be parked until browser preparation has finished. STMB, custom generation requests, and the internal provider dispatcher also retain the direct route contract.
 
 Scheduling is shared across workers but does not require PM2: one Node event loop can own multiple concurrent provider calls. `generationJobs.maxConcurrentGlobal` is divided into general slots and `reservedFirstGenerationSlots` first-generation-only slots. A first generation is the oldest queued job for a user who has no running job; it may claim either pool. Other jobs use only general slots. General claims prefer first generations, then secondary generations; a secondary waiting at least `secondaryPriorityAgeSeconds` joins normal general-pool FIFO priority without becoming eligible for a reserved slot. Classification is recalculated after every claim or completion and running calls are never preempted. Standard users may run one generation at a time; patrons and admins may run `maxConcurrentPerUser`. Every user may additionally retain up to `maxQueuedPerUser` waiting jobs. Accounts-disabled installations receive the same running entitlement as admins.
 
@@ -1214,7 +1200,7 @@ World Info preset character locks use the character avatar filename as their sta
 
 ### STMB Memory Assistance and Topical Clip message sources
 
-Find in chat and Extract share revision-bound, read-only message search. Highlighted text, Find in chat, and the Topical Clip editor's **Extract…** button open the same picker. Search matches literal, case-insensitive active message text, including hidden messages by default; it never searches alternate swipes or lorebook data. SQLite search uses keyset batches of at most 500 messages and returns at most 50 bounded previews per page. Full text is fetched only for expanded or selected messages. This remains an O(history size) scan; an index is the upgrade path if measured latency warrants one. JSONL-only chats retain the logical reader and fingerprint-bound indices without assigning identities.
+Find in chat and Extract share revision-bound, read-only message search. Highlighted text, Find in chat, and the Topical Clip editor's **Extract…** button open the same picker. Search matches literal, case-insensitive active message text, including hidden messages by default; it never searches alternate swipes or lorebook data. SQLite search uses keyset batches of at most 500 messages and returns at most 50 bounded previews per page. Full text is fetched only for expanded or selected messages. This remains an O(history size) scan; an index is the upgrade path if measured latency warrants one. JSONL-only chats require conversion before search.
 
 `POST /api/chats/find-messages` accepts `chatRef`, `query`, `hiddenOnly`, `cursor`, `revision`, and `limit`; it returns preview records, a revision token, and `nextCursor`. `POST /api/chats/read-selected-messages` accepts `chatRef`, `revision`, and up to 500 `{index, uuid, hash}` identities, optionally requesting the immediate `before` or `after` neighbor of one identity. Both resolve paths inside the authenticated user's chat directories. SQLite reads use read-only, existing-file-only database handles and validate revisions and identities within one read transaction; they cannot recreate a concurrently deleted chat or upgrade its schema. No process-local snapshot or lock is required. A changed revision returns 409 and requires a fresh search. Pending committed edits are flushed through existing acknowledged saves before searching; unfinished edits are not submitted.
 
@@ -1224,7 +1210,7 @@ Memory Assistance is integrated into the core STMB job queue rather than loaded 
 
 Suggested updates are stored in a disabled, non-vectorized `Memory Assistance (STMB SidePrompt)` entry. Report creation and replacement use expected-absence or full-content-hash checks, and applying a suggestion adds expected title and Clip-type checks to the existing `/api/stmb/update-entry-by-uid` transaction. All identity and hash checks occur while the cross-worker lorebook mutation lock is held. A concurrent edit therefore returns a typed `409` instead of overwriting the newer Clip. Secure lorebook names, bindings, content, keys, and hidden metadata are not returned or logged by this workflow.
 
-Topical Clip metadata version 2 may include both selected Memory entries and an authoritative chat-message range. Message capture resolves the numeric range through the existing SQLite reader and records boundary UUIDs plus non-content message hashes; it does not toggle message visibility or rewrite the chat. Ordinary JSONL chats retain the existing logical-range fallback. Memory Assistance stores the generating scene's start and end message numbers on each suggested topic and pre-fills them when that suggestion opens the same core Topical Clip editor. The editor's auto-accept action closes after validation, generates in the background, and removes the originating suggestion only after the established revision-checked lorebook save succeeds.
+Topical Clip metadata version 2 may include both selected Memory entries and an authoritative chat-message range. Message capture resolves the numeric range through the existing SQLite reader and records boundary UUIDs plus non-content message hashes; it does not toggle message visibility or rewrite the chat. Legacy histories require conversion before range capture. Memory Assistance stores the generating scene's start and end message numbers on each suggested topic and pre-fills them when that suggestion opens the same core Topical Clip editor. The editor's auto-accept action closes after validation, generates in the background, and removes the originating suggestion only after the established revision-checked lorebook save succeeds.
 
 Opening Memory Books settings in a manual group chat reconciles configured character-lorebook bindings with STLO character filters. Shared character books are grouped into one target and the existing `/api/stmb/sync-group-stlo` transaction re-reads, updates, and saves all changed lorebooks under the cross-worker lorebook mutation lock; missing, reserved, canonical, and unbound books are skipped by the client. The operation is idempotent. The client sends only lorebook names, storage classes, and character names, and the endpoint never returns or logs lorebook entry content.
 
@@ -1260,7 +1246,7 @@ For legacy summaries identified only by `type` and lacking `stmbSourceEntryUids`
 
 When rollback deletes a source-owned Memory, its verified source UUID range is clamped to the copied message prefix and those retained child messages are saved visible (`is_system: false`) in the initial child write. The selected message remains eligible when an alternate swipe moves the rollback boundary before it. Dependent summaries and Side Prompts do not create additional visibility ranges. Existing copies are unchanged; no browser `/unhide` step or separate visibility receipt is needed for new copies.
 
-Base-memory saves fall back to the existing logical JSONL reader when the referenced chat has not yet been migrated to SQLite. The server still verifies that both numeric scene boundaries exist in that exact referenced chat; persisted boundary UUIDs are included only when both are already present. This compatibility read does not migrate, rewrite, or delete the legacy chat, and the resulting numeric-only memory continues through the existing legacy range rules.
+Base-memory saves require persisted SQLite scene boundaries and their UUIDs. Legacy histories require conversion before memory creation.
 
 ### Generation transport recovery
 
@@ -1308,7 +1294,7 @@ New ordinary-user consolidations store `stmbSourceEntryUids`; legacy consolidati
 
 ### Data Maid batched scans
 
-The Data Maid dialog sends sequential `POST /api/data-maid/report` requests with `batched: true`, then the returned opaque `token`. Chat reference scanning uses SQLite primary-key pages and JSONL byte cursors, collecting image/file references and metadata together. Requests target a one-second work budget, at most eight pages, and stop after reaching 500 records; pages stop after 4 MiB or 500 records. One JSON record is indivisible: records over 16 MiB withhold media cleanup rather than loading an unbounded record. SQLite reads open existing databases read-only under the normal logical-chat lock, without migration or full export. Legacy JSONL is not rewritten.
+The Data Maid dialog sends sequential `POST /api/data-maid/report` requests with `batched: true`, then the returned opaque `token`. Chat reference scanning uses SQLite primary-key pages, collecting image/file references and metadata together. Requests target a one-second work budget, at most eight pages, and stop after reaching 500 records; pages stop after 4 MiB or 500 records. One JSON record is indivisible: records over 16 MiB withhold media cleanup rather than loading an unbounded record. SQLite reads open existing databases read-only under the normal logical-chat lock, without migration or full export. Unresolved histories withhold dependent cleanup. Deletion rechecks the inventory even for previously issued tokens.
 
 Each user has one private scratch file under `DATA_ROOT/_data-maid-scans`, named by a hash of their handle and kept outside user exports. Updates use atomic replacement and the existing cross-process directory lock. State contains cursors, file fingerprints, media-reference hashes, and ordinary cleanup candidates, never chat text or secure lorebook metadata. It is valid for 24 hours, replaced on a new scan, and removed on matching cancellation/finalization while valid. Abandoned state is bounded to one file per user. Completed authorization is persisted there so requests landing on another PM2 worker do not regenerate the report. Missing, partial, expired, or superseded scan tokens cannot authorize viewing/deletion.
 

@@ -191,7 +191,7 @@ describe('SQLite chat length handling', () => {
             await expect(buildChunkedChatPayload(chatPath, {
                 displayCount: 50,
             })).rejects.toMatchObject({
-                code: 'unsupported_split_tail',
+                error: 'chat_migration_required',
             });
         } finally {
             fs.rmSync(tempDir, { recursive: true, force: true });
