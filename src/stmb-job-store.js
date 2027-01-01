@@ -55,14 +55,41 @@ export function admitStmbJobBatch(profile, authorization, steps) {
     }).immediate();
 }
 
+/** Only a confirmed process exit can stand in for the dispatcher's acknowledgement. */
+function reclaimStoppedProviders(db) {
+    const interrupted = db.prepare(`SELECT id, provider_owner FROM stmb_jobs
+        WHERE provider_owner IS NOT NULL AND state <> 'generating'`).all();
+    for (const { id, provider_owner: owner } of interrupted) {
+        try {
+            process.kill(Number(owner.split(':')[0]), 0);
+        } catch (error) {
+            if (error.code === 'ESRCH') {
+                db.prepare('UPDATE stmb_jobs SET provider_owner = NULL, slot_type = NULL WHERE id = ? AND provider_owner = ?').run(id, owner);
+            }
+        }
+    }
+}
+
+/** Release only this settled dispatch, even if expiry or cancellation fenced its result. */
+export function releaseStmbProvider({ id, token }) {
+    try {
+        openStmbJobDatabase().prepare('UPDATE stmb_jobs SET provider_owner = NULL, slot_type = NULL WHERE id = ? AND provider_owner = ?')
+            .run(id, `${process.pid}:${token}`);
+    } catch {
+        // A storage outage can also prevent acknowledgement. Retry only the release while this PID is live.
+        setTimeout(releaseStmbProvider, 5000, { id, token }).unref();
+    }
+}
+
 /** Claim only a ready step. An expired provider dispatch is never automatically repeated. */
 export function claimStmbJob(now = Date.now()) {
     const db = openStmbJobDatabase();
     return db.transaction(() => {
         db.prepare(`UPDATE stmb_jobs SET state = 'needs_review', token = NULL, lease_until = NULL, version = version + 1, updated_at = ?
             WHERE state = 'generating' AND lease_until <= ?`).run(now, now);
+        reclaimStoppedProviders(db);
         const row = db.prepare(`SELECT * FROM stmb_jobs j WHERE state IN ('queued','saving','canceling')
-            AND (lease_until IS NULL OR lease_until <= ?) AND (state <> 'queued' OR NOT EXISTS (
+            AND provider_owner IS NULL AND (lease_until IS NULL OR lease_until <= ?) AND (state <> 'queued' OR NOT EXISTS (
                 SELECT 1 FROM stmb_jobs earlier WHERE earlier.owner = j.owner AND earlier.chat_key = j.chat_key
                 AND earlier.state NOT IN ('completed','failed','canceled') AND earlier.rowid < j.rowid
             )) ORDER BY updated_at, rowid LIMIT 1`).get(now);
@@ -88,7 +115,7 @@ export function updateStmbClaim(row, state, { draft = row.draft, result = row.re
     const input = JSON.parse(row.input);
     const storedInput = terminal ? JSON.stringify({ scene: input.scene, range: input.range, lorebookName: input.lorebookName, type: input.type }) : row.input;
     const updated = openStmbJobDatabase().prepare(`UPDATE stmb_jobs SET state = ?, draft = ?, result = ?, resume_state = ?, input = ?,
-        updated_at = ?, version = version + 1, token = NULL, lease_until = NULL, slot_type = NULL
+        updated_at = ?, version = version + 1, token = NULL, lease_until = NULL, slot_type = NULL, provider_owner = NULL
         WHERE id = ? AND token = ? AND lease_until > ?`).run(state, terminal ? null : draft, result, resume, storedInput, now, row.id, row.token, now);
     if (!updated.changes) throw stmbOperationConflict();
 }

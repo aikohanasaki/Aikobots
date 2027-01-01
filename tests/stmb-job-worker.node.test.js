@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import https from 'node:https';
+import { Writable } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import { setConfigFilePath } from '../src/util.js';
+import { keyToEnv, setConfigFilePath } from '../src/util.js';
 import { fingerprintStmbSource } from '../public/scripts/stmb-source.js';
 import { stableHashString } from '../public/scripts/hashing.js';
 import { fingerprintLorebookEntry, migrateLorebookSummarySchema } from '../public/scripts/stmb-summary.js';
@@ -19,7 +23,8 @@ const { getBackgroundUser, initUserStorage } = await import('../src/users.js');
 const { activeSessionStore } = await import('../src/active-session-store.js');
 const { handleStmbJobs, runStmbJob } = await import('../src/stmb-job-worker.js');
 const { claimStmbJob, readStmbJob } = await import('../src/stmb-job-store.js');
-const { closeGenerationJobStore } = await import('../src/generation-job-store.js');
+const { closeGenerationJobStore, openStmbJobDatabase, createGenerationJob, claimScheduledGenerationJob, finishGenerationJob } = await import('../src/generation-job-store.js');
+const { SECRET_KEYS, writeSecret } = await import('../src/endpoints/secrets.js');
 const { loadDb, setMessages, getChatHeader } = await import('../src/sqlite-manager.js');
 const { createUserLorebookForManagement, getLorebookForManagement } = await import('../src/lorebook-repository.js');
 const { resolveCharacterChatFilePath } = await import('../src/chat-paths.js');
@@ -70,6 +75,95 @@ test('a released tab can leave a job running and another tab can approve the ori
     assert.equal(Object.keys(getLorebookForManagement(user, 'Test', false, 'user').data.entries).length, 1);
     const clips = [{ uid: 1, comment: 'A [STMB Clip]', content: 'First' }, { uid: 2, comment: 'B [STMB Clip]', content: 'Second' }];
     await createUserLorebookForManagement(user, 'Clips', { entries: { 1: clips[0], 2: clips[1] } });
+    const compaction = { type: 'compaction', scene: body.scene, lorebookName: 'Clips', provider: body.provider,
+        uid: 1, entryKind: 'clip', template: '{{ENTRY_CONTENT}}', expectedContentHash: stableHashString('First') };
+    await t.test('expiry cannot admit another generation before the provider transport stops', async subtest => {
+        const limit = keyToEnv('generationJobs.maxConcurrentGlobal');
+        const previous = process.env[limit];
+        process.env[limit] = '1';
+        subtest.after(() => {
+            if (previous === undefined) delete process.env[limit];
+            else process.env[limit] = previous;
+        });
+        subtest.mock.timers.enable({ apis: ['setInterval'] });
+        const started = Promise.withResolvers();
+        const abort = subtest.mock.fn();
+        subtest.mock.method(https, 'request', () => {
+            started.resolve();
+            return Object.assign(new Writable({ write(_chunk, _encoding, done) { done(); } }), { abort });
+        });
+        writeSecret(user.directories, SECRET_KEYS.OPENAI, 'synthetic-only');
+        const id = randomUUID();
+        await handleStmbJobs({ user, headers, body: { id, ...compaction } }, 'submit');
+        const running = runStmbJob(claimStmbJob());
+        await Promise.race([started.promise, running]);
+        assert.equal(readStmbJob(user.profile, id).state, 'generating');
+        const next = randomUUID();
+        createGenerationJob({ id: next, userHandle: 'other', requestFingerprint: 'test' });
+        const tryStart = () => claimScheduledGenerationJob(next, 'other', { maxConcurrentGlobal: 1 }).claimed;
+        try {
+            assert.equal(tryStart(), false);
+            openStmbJobDatabase().prepare('UPDATE stmb_jobs SET lease_until = 0 WHERE id = ?').run(id);
+            assert.equal(tryStart(), false);
+            const code = `globalThis.DATA_ROOT = process.env.STMB_TEST_ROOT;
+                const { claimStmbJob } = await import('./src/stmb-job-store.js');
+                const { claimScheduledGenerationJob } = await import('./src/generation-job-store.js');
+                claimStmbJob();
+                process.stdout.write(String(claimScheduledGenerationJob(process.argv[1], 'other', { maxConcurrentGlobal: 1 }).claimed));`;
+            const peer = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', code, next], {
+                env: { ...process.env, STMB_TEST_ROOT: root },
+            });
+            assert.equal(peer.stdout, 'false');
+            assert.equal(abort.mock.callCount(), 0);
+            assert.equal(tryStart(), false);
+        } finally {
+            subtest.mock.timers.tick(5000);
+            await running;
+        }
+        assert.equal(abort.mock.callCount(), 1);
+        assert.equal(tryStart(), true);
+        finishGenerationJob(next, 'other', 'completed');
+        const interrupted = readStmbJob(user.profile, id);
+        assert.equal(interrupted.state, 'needs_review');
+        await handleStmbJobs({ user, headers, body: { id, version: interrupted.version, action: 'cancel', actionId: randomUUID() } }, 'action');
+        await runStmbJob(claimStmbJob());
+    });
+    await t.test('an aborted provider keeps its slot through delayed settlement and retry', async subtest => {
+        subtest.mock.timers.enable({ apis: ['setInterval'] });
+        const id = randomUUID();
+        await handleStmbJobs({ user, headers, body: { id, ...compaction } }, 'submit');
+        const started = Promise.withResolvers();
+        const settled = Promise.withResolvers();
+        const running = runStmbJob(claimStmbJob(), async (_user, _input, _scene, _book, signal) => {
+            started.resolve(signal);
+            await settled.promise;
+            return { content: 'Late result' };
+        });
+        const act = action => handleStmbJobs({ user, headers, body: { id, version: readStmbJob(user.profile, id).version,
+            action, actionId: randomUUID() } }, 'action');
+        const next = randomUUID();
+        const tryStart = () => claimScheduledGenerationJob(next, 'other', { maxConcurrentGlobal: 1 }).claimed;
+        try {
+            const signal = await Promise.race([started.promise, running]);
+            createGenerationJob({ id: next, userHandle: 'other', requestFingerprint: 'test' });
+            openStmbJobDatabase().prepare('UPDATE stmb_jobs SET lease_until = 0 WHERE id = ?').run(id);
+            subtest.mock.timers.tick(5000);
+            assert.equal(signal.aborted, true);
+            assert.equal(claimStmbJob(), null);
+            await act('retry');
+            assert.equal(claimStmbJob(), null);
+            assert.equal(tryStart(), false);
+        } finally {
+            settled.resolve();
+            await running;
+        }
+        assert.equal(tryStart(), true);
+        finishGenerationJob(next, 'other', 'completed');
+        assert.equal(readStmbJob(user.profile, id).state, 'queued');
+        assert.equal(readStmbJob(user.profile, id).draft, null);
+        await act('cancel');
+        await runStmbJob(claimStmbJob());
+    });
     const runClip = async (type, data, content) => {
         const id = randomUUID();
         await handleStmbJobs({ user, headers, body: { id, type, scene: body.scene, lorebookName: 'Clips', provider: body.provider, ...data } }, 'submit');
@@ -265,6 +359,33 @@ test('a released tab can leave a job running and another tab can approve the ori
     await runStmbJob(claimStmbJob());
     const pending = { ...body, id: randomUUID(), operation: { ...body.operation, fingerprint: fingerprintStmbSource([{ ...message, mes: 'Edited exchange.' }]) },
         allowOverlap: true };
+    await t.test('the first live takeover pauses queued work and a reset revokes it', async subtest => {
+        const id = randomUUID();
+        const provider = subtest.mock.fn(async () => memory);
+        const listedJob = async () => (await handleStmbJobs({ user, headers, body: {} }, 'list')).jobs.find(job => job.id === id);
+        const act = (action, version) => handleStmbJobs({ user, headers, body: { id, action, version, actionId: randomUUID() } }, 'action');
+        await handleStmbJobs({ user, headers, body: { ...pending, id } }, 'submit');
+        headers['x-tab-session-id'] = randomUUID();
+        await activeSessionStore.takeOver(user.profile.handle, headers['x-tab-session-id']);
+        await runStmbJob(claimStmbJob(), provider);
+        const paused = readStmbJob(user.profile, id);
+        assert.equal(paused.state, 'paused');
+        assert.equal(paused.resume_state, 'queued');
+        assert.equal((await listedJob()).state, 'paused');
+        assert.equal((await act('continue', paused.version)).state, 'queued');
+
+        await activeSessionStore.resetUser(user.profile.handle);
+        await activeSessionStore.claim(user.profile.handle, headers['x-tab-session-id']);
+        await runStmbJob(claimStmbJob(), provider);
+        assert.equal(provider.mock.callCount(), 0);
+        assert.equal(readStmbJob(user.profile, id).state, 'needs_review');
+        const revoked = await listedJob();
+        assert.equal(revoked.revoked, true);
+        await assert.rejects(act('continue', revoked.version), { status: 409 });
+        await act('cancel', revoked.version);
+        await runStmbJob(claimStmbJob(), provider);
+        assert.equal(readStmbJob(user.profile, id).state, 'canceled');
+    });
     await assert.rejects(handleStmbJobs({ user, headers, body: { ...pending, provider: { ...pending.provider, custom_api_key: 'synthetic-only' } } }, 'submit'));
     await handleStmbJobs({ user, headers, body: pending }, 'submit');
     await runStmbJob(claimStmbJob(), async () => memory);

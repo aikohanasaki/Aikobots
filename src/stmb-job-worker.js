@@ -21,7 +21,7 @@ import { isReservedRecommendedTemplateSource } from './recommended-chat-template
 import { resolveStmbOperations } from './stmb-operation-service.js';
 import { hashStmbRollbackState } from './stmb-rollback.js';
 import { stmbOperationConflict } from './stmb-operations.js';
-import { actOnStmbJob, admitStmbJobBatch, pinStmbJobBook, claimStmbJob, listStmbJobs, readStmbJob, renewStmbClaim, updateStmbClaim } from './stmb-job-store.js';
+import { actOnStmbJob, admitStmbJobBatch, pinStmbJobBook, claimStmbJob, listStmbJobs, readStmbJob, releaseStmbProvider, renewStmbClaim, updateStmbClaim } from './stmb-job-store.js';
 import { getStmbContextSetting, resolveStmbContextSettingEntries } from './stmb-context-settings.js';
 import { isValidAikobotsUuid } from '../public/scripts/chat-identities.js';
 import { assembleMemoryPromptText } from '../public/scripts/stmb-memory-prompt.js';
@@ -483,6 +483,7 @@ export async function runStmbJob(row, provider = generate, request = requestProv
             return { user, compiled, book };
         }, row.state);
         if (!dispatch) return;
+        controller.signal.throwIfAborted();
         if (['consolidation', 'memoryAssistance'].includes(input.type)) {
             const send = async (prompt, schema) => {
                 const response = await request(dispatch.user, input, controller.signal, prompt, schema);
@@ -511,7 +512,12 @@ export async function runStmbJob(row, provider = generate, request = requestProv
         row.draft = JSON.stringify(draft);
         await authorized(row, () => updateStmbClaim(row, next), next);
     } catch {
-        try { updateStmbClaim(row, 'needs_review', { resume: row.state }); } catch { /* A newer claim or cancellation owns this job. */ }
+        try {
+            updateStmbClaim(row, 'needs_review', { resume: row.state });
+        } catch {
+            // The claim can be gone while this worker still holds the provider slot.
+            releaseStmbProvider(row);
+        }
     } finally {
         clearInterval(timer);
     }

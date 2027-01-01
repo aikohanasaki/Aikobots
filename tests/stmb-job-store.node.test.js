@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { closeGenerationJobStore, claimScheduledGenerationJob, listActiveGenerationJobs } from '../src/generation-job-store.js';
+import { closeGenerationJobStore, listActiveGenerationJobs } from '../src/generation-job-store.js';
 import { admitStmbJob, claimStmbJob, updateStmbClaim, actOnStmbJob, readStmbJob, listStmbJobs } from '../src/stmb-job-store.js';
 import { activeSessionStore } from '../src/active-session-store.js';
 
@@ -31,7 +31,10 @@ test('multiple processes share one claim and an interrupted provider waits for e
     const worker = async () => {
         const code = `globalThis.DATA_ROOT = process.env.STMB_TEST_ROOT;
             const { claimStmbJob } = await import('./src/stmb-job-store.js');
-            process.stdout.write(JSON.stringify(claimStmbJob()?.token ?? null));`;
+            const { claimScheduledGenerationJob } = await import('./src/generation-job-store.js');
+            const row = claimStmbJob();
+            if (row && !claimScheduledGenerationJob(row.id, row.handle, {}, row.token).claimed) throw new Error('Dispatch failed');
+            process.stdout.write(JSON.stringify(row?.token ?? null));`;
         const result = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', code], {
             env: { ...process.env, STMB_TEST_ROOT: root },
         });
@@ -39,7 +42,7 @@ test('multiple processes share one claim and an interrupted provider waits for e
     };
     const claims = (await Promise.all([worker(), worker()])).filter(Boolean);
     assert.equal(claims.length, 1);
-    assert.equal(claimScheduledGenerationJob(job.id, user.handle, {}, claims[0]).claimed, true);
+    assert.equal(readStmbJob(user, job.id).state, 'generating');
     assert.deepEqual(listActiveGenerationJobs(user.handle), []);
     assert.equal(claimStmbJob(Date.now() + 50000), null);
     const interrupted = readStmbJob(user, job.id);

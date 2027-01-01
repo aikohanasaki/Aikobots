@@ -8,6 +8,8 @@ import { CHAT_COMPLETION_SOURCES } from './constants.js';
 export const GOOGLE_STATUS_TIMEOUT_MS = 30_000;
 export const GOOGLE_RELEASE_DELAY_MS = 25_000;
 const OCCUPIED_SLOTS = '(state IN (\'running\', \'cancel_requested\') OR (state = \'deferred\' AND google_job IS NOT NULL))';
+// Include pre-migration dispatches and owners still stopping after expiry or cancellation.
+const STMB_OCCUPIED_SLOTS = '(state = \'generating\' OR provider_owner IS NOT NULL)';
 
 const SQLITE_BUSY_TIMEOUT_MS = 10_000;
 const TERMINAL_JOB_RETENTION_MS = 24 * 60 * 60_000;
@@ -32,10 +34,10 @@ function getUserKey(userHandle) {
 }
 
 /** Adds one generation-job column while the caller holds the migration transaction. */
-function ensureGenerationJobColumn(db, name, definition) {
-    const columns = db.prepare('PRAGMA table_info(generation_jobs)').all();
+function ensureGenerationJobColumn(db, name, definition, table = 'generation_jobs') {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all();
     if (!columns.some(column => column.name === name)) {
-        db.exec(`ALTER TABLE generation_jobs ADD COLUMN ${definition}`);
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
     }
 }
 
@@ -109,9 +111,11 @@ function openDatabase() {
         ensureGenerationJobColumn(database, 'google_mode', 'google_mode TEXT');
         ensureGenerationJobColumn(database, 'google_job', 'google_job TEXT');
         ensureGenerationJobColumn(database, 'display_chat_json', 'display_chat_json TEXT');
+        ensureGenerationJobColumn(database, 'provider_owner', 'provider_owner TEXT', 'stmb_jobs');
     });
     migrate.immediate();
     database.exec(`
+        CREATE INDEX IF NOT EXISTS idx_stmb_provider ON stmb_jobs(user_key, slot_type) WHERE ${STMB_OCCUPIED_SLOTS};
         CREATE INDEX IF NOT EXISTS idx_generation_jobs_user_updated
             ON generation_jobs(user_key, updated_at);
         CREATE INDEX IF NOT EXISTS idx_generation_jobs_user_recovery
@@ -430,7 +434,6 @@ export function markGenerationJobRunning(id, userHandle) {
  */
 export function claimScheduledGenerationJob(id, userHandle, limits, stmbToken = null) {
     const db = openDatabase();
-    const now = Date.now();
     const userKey = getUserKey(userHandle);
     const maxConcurrentGlobal = Math.max(1, Number(limits?.maxConcurrentGlobal) || 1);
     const reservedFirstGenerationSlots = Math.min(
@@ -443,6 +446,7 @@ export function claimScheduledGenerationJob(id, userHandle, limits, stmbToken = 
     const staleOwnerMs = Math.max(1, Number(limits?.staleOwnerMs) || 45_000);
 
     const claim = db.transaction(() => {
+        const now = Date.now();
         finalizeStaleGenerationJobsInTransaction(db, now - staleOwnerMs);
         const requested = stmbToken ? db.prepare("SELECT id, state FROM stmb_jobs WHERE id = ? AND user_key = ? AND token = ? AND lease_until > ?")
             .get(id, userKey, stmbToken, now) : db.prepare(`
@@ -456,8 +460,8 @@ export function claimScheduledGenerationJob(id, userHandle, limits, stmbToken = 
             SELECT user_key, slot_type FROM generation_jobs
             WHERE ${OCCUPIED_SLOTS}
             UNION ALL SELECT user_key, slot_type FROM stmb_jobs
-            WHERE state = 'generating' AND lease_until > ?
-        `).all(now);
+            WHERE ${STMB_OCCUPIED_SLOTS}
+        `).all();
         if (runningRows.length >= maxConcurrentGlobal) {
             return { claimed: false, job: serializeJob(requested) };
         }
@@ -486,8 +490,9 @@ export function claimScheduledGenerationJob(id, userHandle, limits, stmbToken = 
             ORDER BY created_at, id
         `).all(now);
         const takeSlot = slot => {
-            const updated = db.prepare("UPDATE stmb_jobs SET state = 'generating', slot_type = ?, updated_at = ?, version = version + 1 WHERE id = ? AND token = ? AND state = 'queued'")
-                .run(slot, now, id, stmbToken);
+            const updated = db.prepare(`UPDATE stmb_jobs SET state = 'generating', slot_type = ?, provider_owner = ?, updated_at = ?, version = version + 1
+                WHERE id = ? AND token = ? AND state = 'queued' AND provider_owner IS NULL`)
+                .run(slot, `${process.pid}:${stmbToken}`, now, id, stmbToken);
             return { claimed: updated.changes === 1 };
         };
         const oldestQueuedByUser = new Map();
