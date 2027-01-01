@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { appendClipBullet } from '../public/scripts/stmb-clip-prompt.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -32,7 +33,7 @@ test('ordinary append and rename preserve a recorded custom format', () => {
     const start = source.indexOf('function buildUpdatedExistingContent(');
     const functionSource = source.slice(start, source.indexOf('\n}', start) + 2);
     const sandbox = vm.createContext({
-        validateClipHeadline: value => value, readFormattedClip, renderClipFormat,
+        validateClipHeadline: value => value, appendClipBullet,
         formatClipBullet: value => `- ${value}`,
     });
     vm.runInContext(`${functionSource}\nglobalThis.update = buildUpdatedExistingContent;`, sandbox);

@@ -652,6 +652,7 @@ function getSafeProviderRequestLog(body) {
  * @param {unknown} [detail]
  */
 function logChatCompletionFailure(request, message, context = {}, detail) {
+    if (request?.stmbJobId) return;
     const logContext = {
         requestId: request?.requestId || undefined,
         provider: context.provider || getRequestProvider(request),
@@ -4723,7 +4724,7 @@ export async function handleChatCompletionsGenerate(request, response) {
                             attemptedStructuredOutputFallbacks: [...attemptedStructuredOutputFallbacks, fallbackMode],
                         });
                     } catch (fallbackError) {
-                        console.warn('Structured output fallback request failed:', fallbackError?.message || fallbackError);
+                        if (!request.stmbJobId) console.warn('Structured output fallback request failed:', fallbackError?.message || fallbackError);
                     }
                 }
             }

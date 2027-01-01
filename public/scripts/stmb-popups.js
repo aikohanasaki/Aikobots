@@ -125,6 +125,7 @@ export async function showRegenerationReviewPopup({
     formatTitle,
     linkedLorebooks = [],
     contentOnly = false,
+    saveDraft,
 } = {}) {
     const initialFinalTitle = formatTitle?.(generatedTitle) || String(generatedTitle || '').trim();
     const linkedWarning = linkedLorebooks.length > 0
@@ -179,7 +180,14 @@ export async function showRegenerationReviewPopup({
 
     activePreviewPopups.add(popup);
     try {
-        if (await popup.show() !== POPUP_RESULT.AFFIRMATIVE) {
+        const flushDraft = trackStmbDraft(popup, () => ({
+            title: titleInput.value,
+            content: popup.dlg.querySelector('#stmb-regeneration-content').value,
+            keywords: parseKeywords(popup.dlg.querySelector('#stmb-regeneration-keywords').value),
+        }), saveDraft);
+        const result = await popup.show();
+        await flushDraft();
+        if (result !== POPUP_RESULT.AFFIRMATIVE) {
             return { action: 'cancel' };
         }
         const title = contentOnly
@@ -232,6 +240,7 @@ export async function showConsolidationPreviewPopup({
     ambiguousAssignments = false,
     lockedCount = 0,
     pendingCount = 0,
+    saveDraft,
 } = {}) {
     const candidates = Array.isArray(summaryCandidates) ? summaryCandidates : [];
     const sources = Array.isArray(selectedEntries) ? selectedEntries : [];
@@ -355,16 +364,7 @@ export async function showConsolidationPreviewPopup({
         }],
     });
 
-    activePreviewPopups.add(popup);
-    try {
-        const result = await popup.show();
-        if (result === STMB_POPUP_RESULTS.RETRY) {
-            return { action: 'retryAll' };
-        }
-        if (result !== POPUP_RESULT.AFFIRMATIVE) {
-            return { action: 'cancel' };
-        }
-
+    const readDraft = () => {
         const acceptedCandidates = [];
         const rejectedCandidates = [];
         for (const card of Array.from(popup.dlg?.querySelectorAll('.stmb-consolidation-preview-card') || [])) {
@@ -402,6 +402,21 @@ export async function showConsolidationPreviewPopup({
             acceptedCandidates,
             rejectedCandidates,
         };
+    };
+    activePreviewPopups.add(popup);
+    try {
+        const shown = popup.show();
+        const flushDraft = trackStmbDraft(popup, readDraft, saveDraft);
+        const result = await shown;
+        await flushDraft();
+        if (result === STMB_POPUP_RESULTS.RETRY) {
+            return { action: 'retryAll' };
+        }
+        if (result !== POPUP_RESULT.AFFIRMATIVE) {
+            return { action: 'cancel' };
+        }
+
+        return readDraft();
     } finally {
         activePreviewPopups.delete(popup);
     }
@@ -1389,6 +1404,29 @@ export async function showAdvancedOptionsPopup(data) {
     return buildResult(createButton?.dataset.shouldSave === 'true' ? 'save_and_confirm' : 'confirm');
 }
 
+/** Debounce review edits and flush the last change before a decision. */
+export function trackStmbDraft(popup, readDraft, save) {
+    if (!save) return async () => {};
+    let timer;
+    let pending = Promise.resolve();
+    const saveDraft = () => {
+        clearTimeout(timer);
+        timer = null;
+        const draft = readDraft();
+        pending = pending.then(() => save(draft)).catch(() => {
+            toastr.error(translate('Could not save draft.'), 'STMB');
+        });
+    };
+    popup.dlg.addEventListener('input', () => {
+        clearTimeout(timer);
+        timer = setTimeout(saveDraft, 500);
+    });
+    return async () => {
+        if (timer) saveDraft();
+        await pending;
+    };
+}
+
 export async function showMemoryPreviewPopup(memoryResult, sceneData, profileSettings, options = {}) {
     if (!memoryResult || typeof memoryResult !== 'object') {
         console.error('STMB invalid memoryResult passed to showMemoryPreviewPopup');
@@ -1484,9 +1522,16 @@ export async function showMemoryPreviewPopup(memoryResult, sceneData, profileSet
                 ],
         });
 
+        const readDraft = () => ({
+            title: options.lockTitle ? title : popup.dlg.querySelector('#stmb-preview-title').value,
+            content: popup.dlg.querySelector('#stmb-preview-content').value,
+            keywords: parseKeywords(popup.dlg.querySelector('#stmb-preview-keywords').value),
+        });
+        const flushDraft = trackStmbDraft(popup, readDraft, options.saveDraft);
         activePreviewPopups.add(popup);
         try {
             const result = await popup.show();
+            await flushDraft();
             if (result === STMB_POPUP_RESULTS.RETRY) {
                 return { action: 'retry' };
             }

@@ -517,6 +517,13 @@ export async function withUserRecordLock(handle, operation) {
     }, operation);
 }
 
+/** Reload the account when a background task has no browser session. Call under the user lock. */
+export async function getBackgroundUser(handle) {
+    const profile = ENABLE_ACCOUNTS ? await storage.getItem(toKey(handle)) : DEFAULT_USER;
+    if (!profile?.enabled || profile.handle !== handle) return null;
+    return { profile, directories: getUserDirectories(handle) };
+}
+
 /** Reads, mutates, and atomically replaces one user record across PM2 workers. */
 export async function updateUserRecord(handle, mutation) {
     return await withUserRecordLock(handle, async () => {

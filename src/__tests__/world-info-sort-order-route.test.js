@@ -13,11 +13,29 @@ setConfigFilePath(CONFIG_PATH);
 
 let router;
 let updateWorldInfoSortOrder;
+let saveWorldInfoSnapshot;
 
 beforeAll(async () => {
     const worldInfoEndpoint = await import('../endpoints/worldinfo.js');
     router = worldInfoEndpoint.router;
     updateWorldInfoSortOrder = worldInfoEndpoint.updateWorldInfoSortOrder;
+    saveWorldInfoSnapshot = worldInfoEndpoint.saveWorldInfoSnapshot;
+});
+
+it('rejects an editor snapshot that would erase a concurrent memory under the repository lock', async () => {
+    const { hashStmbRollbackState } = await import('../stmb-rollback.js');
+    const existing = { entries: { 1: { uid: 1 } } };
+    const save = jest.fn(() => ({ storage: 'user' }));
+    const deps = {
+        withLorebookManagementTransaction: callback => callback({ save }),
+        getLorebookForManagement: () => ({ data: existing, metadata: { storage: 'user' } }),
+    };
+    const edit = { name: 'Book', data: { entries: {} }, expectedVersion: hashStmbRollbackState({ entries: {} }) };
+    await expect(saveWorldInfoSnapshot({}, edit, deps)).rejects.toMatchObject({ type: 'LorebookVersionConflict' });
+    expect(save).not.toHaveBeenCalled();
+    edit.expectedVersion = hashStmbRollbackState(existing);
+    expect((await saveWorldInfoSnapshot({}, edit, deps)).version).toBe(hashStmbRollbackState(edit.data));
+    expect(save).toHaveBeenCalledTimes(1);
 });
 
 describe('world info sort order endpoint', () => {

@@ -7177,5 +7177,10 @@
     "STMemoryBooks_Tier_mythos": "Мифология",
     "STMemoryBooks_Tier_canon": "Канон",
     "STMemoryBooks_Tier_pantheon": "Пантеон",
-    "STMemoryBooks_Tier_cosmogony": "Космогония"
+    "STMemoryBooks_Tier_cosmogony": "Космогония",
+    "Keep this tab open until the Memory Books job finishes.": "Оставьте эту вкладку открытой до завершения задания Memory Books.",
+    "Could not save draft.": "Не удалось сохранить черновик.",
+    "The lorebook changed while you were editing. Your draft has been kept.": "Книга знаний изменилась во время редактирования. Ваш черновик сохранён.",
+    "Review": "Проверить",
+    "Paused": "Приостановлено"
 }

@@ -9,9 +9,19 @@ export function stmbOperationConflict(code = 'StmbRecoveryConflict') {
 }
 
 /** Reads internal operation records; callers must hold the logical chat lock. */
-export function readStmbOperations(db) {
-    return (db.exec('SELECT operation_id, kind, state, data_json FROM stmb_operations')[0]?.values || [])
-        .map(([id, kind, state, json]) => ({ id, kind, state, data: JSON.parse(json) }));
+export function readStmbOperations(db, { id, unresolved = false } = {}) {
+    const select = 'SELECT operation_id, kind, state, data_json FROM stmb_operations';
+    let rows;
+    if (id !== undefined) {
+        const statement = db.prepare(select + ' WHERE operation_id = ?');
+        try {
+            statement.bind([id]);
+            rows = statement.step() ? [statement.get()] : [];
+        } finally { statement.free(); }
+    } else {
+        rows = db.exec(select + (unresolved ? " WHERE state NOT IN ('applied', 'discarded')" : ''))[0]?.values || [];
+    }
+    return rows.map(([id, kind, state, json]) => ({ id, kind, state, data: JSON.parse(json) }));
 }
 
 /** Persists a content-free operation record inside the caller's transaction. */
@@ -32,16 +42,16 @@ export function captureStmbOperationSource(db, startUuid, endUuid) {
 }
 
 /** Starts a memory save or validates its stable retry identity. */
-export function beginStmbOperation(db, input, targets) {
+export function beginStmbOperation(db, input, targets, jobId) {
     if (!input || typeof input.id !== 'string' || !/^[\w-]{1,100}$/.test(input.id) || !input.fingerprint) throw stmbOperationConflict();
-    const existing = readStmbOperations(db).find(operation => operation.id === input.id);
+    const [existing] = readStmbOperations(db, { id: input.id });
     if (existing) {
-        if (existing.kind !== 'memory' || existing.data.source.fingerprint !== input.fingerprint
+        if (existing.kind !== 'memory' || existing.data.jobId !== jobId || existing.data.source.fingerprint !== input.fingerprint
             || existing.data.source.startUuid !== input.startUuid || existing.data.source.endUuid !== input.endUuid
             || JSON.stringify(existing.data.targets) !== JSON.stringify(targets)) throw stmbOperationConflict();
         return existing;
     }
-    if (readStmbOperations(db).some(operation => !['applied', 'discarded'].includes(operation.state))) throw stmbOperationConflict();
+    if (readStmbOperations(db, { unresolved: true }).length) throw stmbOperationConflict();
     const source = captureStmbOperationSource(db, input.startUuid, input.endUuid);
     if (source.fingerprint !== input.fingerprint) throw stmbOperationConflict();
     const markers = getChatHeader(db)?.chat_metadata?.STMemoryBooks || {};
@@ -49,7 +59,7 @@ export function beginStmbOperation(db, input, targets) {
     if (!Array.isArray(hideRanges) || hideRanges.length > 1 || hideRanges.some(range => !Number.isInteger(range.start) || !Number.isInteger(range.end) || range.start < 0 || range.end < range.start || range.end > source.end)) throw stmbOperationConflict();
     const operation = {
         id: input.id, kind: 'memory', state: 'prepared',
-        data: { source, targets, attribution: randomUUID(), plannedReceipts: [], hideRanges, clearScene: input.clearScene === true,
+        data: { source, targets, jobId, attribution: randomUUID(), plannedReceipts: [], hideRanges, clearScene: input.clearScene === true,
             sceneStart: markers.sceneStart ?? null, sceneEnd: markers.sceneEnd ?? null,
             effectsPending: false, highest: markers.highestMemoryProcessed ?? null, manuallySet: markers.highestMemoryProcessedManuallySet === true,
             progressRevision: getMetadata(db, 'stmb_progress_revision') || '', markerRevision: getMetadata(db, 'stmb_marker_revision') || '', receipts: [] },

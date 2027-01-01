@@ -603,7 +603,7 @@ export async function updateWorldInfoSortOrder(user, body = {}, dependencies = {
         }
 
         const metadata = await transaction.save(user, loaded.metadata.name, data, loaded.metadata.storage);
-        return { data, metadata, sortOrder };
+        return { data, metadata, sortOrder, version: metadata.storage === 'user' ? hashStmbRollbackState(data) : undefined };
     });
 }
 
@@ -818,7 +818,7 @@ router.post('/get', async (request, response) => {
             return response.send({ data: { entries }, metadata: { storage: 'user', version } });
         }
         const { data, metadata } = await getLorebookForManagement(request.user, request.body.name, true, request.body.storage || null);
-        return response.send({ data, metadata });
+        return response.send({ data, metadata, version: metadata?.storage === 'user' ? hashStmbRollbackState(data) : undefined });
     } catch (error) {
         if (exportChapters) return response.status(404).send({ error: 'Memory book unavailable.' });
         return sendLorebookError(response, error);
@@ -893,6 +893,23 @@ router.post('/import', async (request, response) => {
     }
 });
 
+/** Compare the editor's actual snapshot under the same lock as MemoryBooks writes. */
+export async function saveWorldInfoSnapshot(user, body, dependencies = {}) {
+    const { name, data, storage = 'user', expectedVersion } = body;
+    const transaction = dependencies.withLorebookManagementTransaction || withLorebookManagementTransaction;
+    const load = dependencies.getLorebookForManagement || getLorebookForManagement;
+    return transaction(async repository => {
+        if (storage === 'user' && expectedVersion !== undefined) {
+            const existing = await load(user, name, false, 'user');
+            if (existing.metadata.storage !== 'user' || hashStmbRollbackState(existing.data) !== expectedVersion) {
+                throw new LorebookRepositoryError('LorebookVersionConflict', 'Lorebook changed while editing.', 409);
+            }
+        }
+        const metadata = await repository.save(user, name, data, storage);
+        return { metadata, version: metadata.storage === 'user' ? hashStmbRollbackState(data) : undefined };
+    });
+}
+
 router.post('/edit', async (request, response) => {
     if (!request.body) {
         return response.sendStatus(400);
@@ -911,9 +928,10 @@ router.post('/edit', async (request, response) => {
     }
 
     try {
-        const metadata = await saveLorebookForManagement(request.user, request.body.name, request.body.data, request.body.storage || 'user');
+        const { metadata, version } = await saveWorldInfoSnapshot(request.user, request.body);
         return response.send({
             ok: true,
+            version,
             name: metadata.name,
             storage: metadata.storage,
             ownerHandle: metadata.ownerHandle,

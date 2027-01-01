@@ -52,6 +52,7 @@ test('memory preparation permits owned operations but preserves recovery for uno
                 return stores[key];
             },
             buildStmbSceneContext: () => ({ chatRef: {} }),
+            isSceneContextCurrent: () => true,
             translate: text => text,
             toastr: { info: text => notices.push(text) },
             resolveStmbOperation: () => assert.fail('Recovery must not resolve job-owned work while jobs are active'),

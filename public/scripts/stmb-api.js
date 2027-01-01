@@ -6,6 +6,7 @@ import { parseSummaryJsonResponse } from './stmb-summary.js';
 import { consumeChatCompletionStream } from './chat-completion-stream.js';
 import { applyStmbRequestTransport } from './stmb-request-transport.js';
 import { translate } from './i18n.js';
+import { createAikobotsUuid } from './chat-identities.js';
 
 const STMB_RATE_LIMIT_RETRY_DELAYS_MS = [3000, 8000];
 const stmbGenerationCooldowns = new Map();
@@ -24,6 +25,9 @@ export function localizeSidePromptHistoryError(error) {
 /** Lists content-free durable STMB operations for one chat. */
 export function getStmbOperations(chatRef) { return postStmb('operations', { chatRef }); }
 
+/** Account-scoped job requests. Review content is retrieved separately from the list. */
+export function requestStmbJob(action, payload = {}) { return postStmb('jobs/' + action, payload); }
+
 /** Lists or resolves an accepted ordinary-book consolidation without generating it again. */
 export function resolveStmbConsolidationRecovery(action = 'list', id = null, reviewToken = null) {
     return postStmb('consolidation-recovery', { action, ...(id ? { id } : {}), ...(reviewToken ? { reviewToken } : {}) });
@@ -35,21 +39,18 @@ export function prepareStmbOperation(payload) { return postStmb('operations', { 
 /** Cancels only work the server can prove has not begun writing, including after a chat switch. */
 export function cancelUnstartedStmbOperation(chatRef, id) { return postStmb('operations', { chatRef, id, action: 'cancel-unstarted' }); }
 
+/** Create and bind a book in the original chat, even if navigation wins the race. */
+export async function bindStmbLorebook(payload, isCurrent, onAcknowledged) {
+    const result = await dispatchStmbOperation('operations', { ...payload, action: 'bind' }, { isCurrent, onAcknowledged });
+    if (result.responseData?.operation?.kind !== 'binding' || result.responseData.operation.state !== 'applied') {
+        throw new Error(getStmbRecoveryErrorMessage(result.errorData?.error));
+    }
+    return { ...result.responseData, requiresChatReload: result.outcome === 'saved_requires_sync' };
+}
+
 /** Resolves progress in the same acknowledged revision queue as other chat mutations. */
 export async function resolveStmbOperation(chatRef, id, action = 'retry', isCurrent = () => true, onAcknowledged = null) {
-    const result = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => {
-        if (!isCurrent()) throw new DOMException('Chat changed', 'AbortError');
-        return {
-            url: '/api/stmb/operations',
-            body: { chatRef, id, action, base_revision: baseRevision, operation_id: operationId, save_session_id: saveSessionId },
-            onAcknowledged: (data, { baseRevision }) => {
-                let current = isCurrent() && (data.chat_revision === baseRevision || (data.previous_revision === baseRevision && data.chat_revision === baseRevision + 1));
-                if (current && data.chat_revision !== baseRevision) current = onAcknowledged?.(data) !== false;
-                data.requiresChatReload = !current;
-                return current;
-            },
-        };
-    });
+    const result = await dispatchStmbOperation('operations', { chatRef, id, action }, { isCurrent, onAcknowledged });
     if (result.outcome === 'saved_requires_sync') return { ...result.responseData, requiresChatReload: true };
     if (result.outcome && !['saved', 'failed'].includes(result.outcome)) {
         const code = 'StmbRecoveryRevisionChanged';
@@ -62,6 +63,50 @@ export async function resolveStmbOperation(chatRef, id, action = 'retry', isCurr
         });
     }
     return result.responseData;
+}
+
+/** Only the original view can supply a revision or mirror the acknowledgement. */
+async function dispatchStmbOperation(path, payload, { signal, isCurrent = () => true, onAcknowledged, onSaved }) {
+    const detached = async () => {
+        const operationId = createAikobotsUuid();
+        if (signal?.aborted) throw new DOMException('Generation canceled', 'AbortError');
+        const response = await fetch(`/api/stmb/${path}`, {
+            method: 'POST', headers: getRequestHeaders(),
+            body: JSON.stringify({ ...payload, operation_id: operationId }),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) return { response, errorData: data };
+        if (!Number.isSafeInteger(data?.chat_revision) || (payload.operation && data.operation?.id !== payload.operation.id)) {
+            return { outcome: 'uncertain' };
+        }
+        onSaved?.(data);
+        return { outcome: 'saved_requires_sync', responseData: data };
+    };
+    if (!isCurrent()) return detached();
+    let dispatched = false;
+    let acknowledged = false;
+    const result = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => {
+        if (signal?.aborted) throw new DOMException('Generation canceled', 'AbortError');
+        if (!isCurrent()) return null;
+        dispatched = true;
+        return {
+            url: `/api/stmb/${path}`,
+            body: { ...payload, base_revision: baseRevision, operation_id: operationId, save_session_id: saveSessionId },
+            onAcknowledged: (data, { baseRevision }) => {
+                acknowledged = true;
+                onSaved?.(data);
+                let current = isCurrent() && (data.chat_revision === baseRevision || (data.previous_revision === baseRevision && data.chat_revision === baseRevision + 1));
+                if (current && data.chat_revision !== baseRevision) current = onAcknowledged?.(data) !== false;
+                data.requiresChatReload = !current;
+                return current;
+            },
+        };
+    });
+    if (!acknowledged && result.outcome === 'saved_requires_sync' && result.responseData?.operation?.id === payload.operation?.id) {
+        onSaved?.(result.responseData);
+    }
+    if (!dispatched && result.outcome === 'blocked' && !isCurrent()) return detached();
+    return result;
 }
 
 /** Maps recovery failures to localized guidance without displaying server text or entry metadata. */
@@ -138,21 +183,13 @@ export async function saveStmbGroupMemoryEntries(payload, options = {}) {
 
 /** A dispatched memory write is acknowledged even if generation is canceled while saving. */
 async function saveStmbOperation(path, payload, { signal, isCurrent, onAcknowledged, onSaved } = {}) {
-    const result = await queueAcknowledgedChatRevisionRequest(({ baseRevision, operationId, saveSessionId }) => {
-        if (signal?.aborted || !isCurrent?.()) throw new DOMException('Chat changed or generation canceled', 'AbortError');
-        return {
-            url: `/api/stmb/${path}`,
-            body: { ...payload, base_revision: baseRevision, operation_id: operationId, save_session_id: saveSessionId },
-            onAcknowledged: (data, { baseRevision }) => {
-                onSaved?.(data);
-                let current = isCurrent() && (data.chat_revision === baseRevision || (data.previous_revision === baseRevision && data.chat_revision === baseRevision + 1));
-                if (current && data.chat_revision !== baseRevision) current = onAcknowledged?.(data) !== false;
-                data.requiresChatReload = !current;
-                return current;
-            },
-        };
-    });
-    if (result.outcome === 'saved_requires_sync') return { ...result.responseData, requiresChatReload: true };
+    const result = await dispatchStmbOperation(path, payload, { signal, isCurrent, onAcknowledged, onSaved });
+    if (result.outcome === 'saved_requires_sync') {
+        if (!result.responseData?.operation || result.responseData.operation.id !== payload.operation.id) {
+            throw new Error(getStmbRecoveryErrorMessage({ code: 'StmbRecoveryRevisionChanged' }));
+        }
+        return { ...result.responseData, requiresChatReload: true };
+    }
     if (result.outcome && !['saved', 'failed'].includes(result.outcome)) {
         const code = 'StmbRecoveryRevisionChanged';
         throw Object.assign(new Error(getStmbRecoveryErrorMessage({ code })), { code });

@@ -1817,6 +1817,8 @@ try {
     settings.firstRun = false;
     settings.stmb_settings = normalizeStmbSettings(settings.stmb_settings);
     settings.stmb_settings.profiles[settings.stmb_settings.defaultProfile].modelOverride = 'gpt-4o-mini';
+    // The synthetic provider is intercepted in the browser, so keep Clip requests in this tab.
+    settings.stmb_settings.profiles[settings.stmb_settings.defaultProfile].streaming = true;
     settings.extension_settings.disabledExtensions = ['tts'];
     await fs.writeFile(settingsPath, `${JSON.stringify(settings, null, 4)}\n`);
     if (accountStatsOnly) {

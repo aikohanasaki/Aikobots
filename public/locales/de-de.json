@@ -7102,5 +7102,10 @@
     "STMemoryBooks_Tier_mythos": "Mythos",
     "STMemoryBooks_Tier_canon": "Kanon",
     "STMemoryBooks_Tier_pantheon": "Pantheon",
-    "STMemoryBooks_Tier_cosmogony": "Kosmogonie"
+    "STMemoryBooks_Tier_cosmogony": "Kosmogonie",
+    "Keep this tab open until the Memory Books job finishes.": "Lass diesen Tab geöffnet, bis der Memory-Books-Auftrag abgeschlossen ist.",
+    "Could not save draft.": "Der Entwurf konnte nicht gespeichert werden.",
+    "The lorebook changed while you were editing. Your draft has been kept.": "Das Lorebook wurde während der Bearbeitung geändert. Dein Entwurf bleibt erhalten.",
+    "Review": "Prüfen",
+    "Paused": "Pausiert"
 }

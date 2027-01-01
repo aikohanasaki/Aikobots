@@ -101,7 +101,10 @@ function getSaveWorldDebounced(name) {
         saveWorldDebouncedByName.set(name, debounce(async (data, saveToken) => {
             try {
                 await _save(name, data);
+                if (worldInfoSaveTokens.get(name) === saveToken) pendingWorldInfoEdits.delete(name);
             } catch (error) {
+                if (error.type === 'LorebookVersionConflict') return;
+                if (worldInfoSaveTokens.get(name) === saveToken) pendingWorldInfoEdits.delete(name);
                 rollbackWorldInfoCache(name, saveToken);
                 console.error(`Failed to save lorebook "${name}" in debounced mode.`, error);
             }
@@ -1690,17 +1693,28 @@ function getFloatingBookSettings() {
 export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
 const persistedWorldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
 const worldInfoSaveTokens = new Map();
+const worldInfoVersions = new WeakMap();
+const persistedWorldInfoVersions = new Map();
+const pendingWorldInfoEdits = new Map();
 
-function setPersistedWorldInfoSnapshot(name, data) {
+function setPersistedWorldInfoSnapshot(name, data, version) {
     if (!name || !data) {
         return;
     }
 
     persistedWorldInfoCache.set(name, data);
+    if (version) {
+        worldInfoVersions.set(data, version);
+        persistedWorldInfoVersions.set(name, version);
+    } else {
+        persistedWorldInfoVersions.delete(name);
+    }
 }
 
 function clearPersistedWorldInfoSnapshot(name) {
     persistedWorldInfoCache.delete(name);
+    persistedWorldInfoVersions.delete(name);
+    pendingWorldInfoEdits.delete(name);
     worldInfoSaveTokens.delete(name);
 }
 
@@ -1851,6 +1865,7 @@ export function setWorldInfoSettings(settings, data) {
  * @param {boolean} [loadIfNotSelected=false] - Indicates whether to load the file even if it's not currently selected
  */
 export function reloadEditor(file, loadIfNotSelected = false) {
+    if (pendingWorldInfoEdits.has(file)) return;
     const currentIndex = Number($('#world_editor_select').val());
     const selectedIndex = world_names.indexOf(file);
     if (selectedIndex !== -1 && (loadIfNotSelected || currentIndex === selectedIndex)) {
@@ -4141,8 +4156,12 @@ export async function loadWorldInfo(name, { forceReload = false } = {}) {
         return;
     }
 
+    const draft = pendingWorldInfoEdits.get(name);
+    if (draft && !forceReload) return draft;
     if (!forceReload && worldInfoCache.has(name)) {
-        return worldInfoCache.get(name);
+        const cached = worldInfoCache.get(name);
+        if (persistedWorldInfoVersions.has(name)) worldInfoVersions.set(cached, persistedWorldInfoVersions.get(name));
+        return cached;
     }
 
     const response = await fetch('/api/worldinfo/get', {
@@ -4167,7 +4186,7 @@ export async function loadWorldInfo(name, { forceReload = false } = {}) {
 
         if (data) {
             worldInfoCache.set(name, data);
-            setPersistedWorldInfoSnapshot(name, data);
+            setPersistedWorldInfoSnapshot(name, data, payload.version);
             return data;
         }
     }
@@ -4485,7 +4504,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
             const result = await saveWorldInfoSortOrder(name, sortOrder);
             data = result.data;
             worldInfoCache.set(name, data);
-            setPersistedWorldInfoSnapshot(name, data);
+            setPersistedWorldInfoSnapshot(name, data, result.version);
             if (result.metadata) {
                 upsertWorldInfoItem(result.metadata);
             }
@@ -4759,6 +4778,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         syncWorldInfoBulkMoveUi(name);
         try {
             const updatedData = structuredClone(data);
+            if (worldInfoVersions.has(data)) worldInfoVersions.set(updatedData, worldInfoVersions.get(data));
             for (const entry of selectedEntries) {
                 const deleted = await deleteWorldInfoEntry(updatedData, entry.uid, { silent: true });
                 if (!deleted) {
@@ -6501,19 +6521,22 @@ export function createWorldInfoEntry(_name, data) {
 async function _save(name, data) {
     // Prevent double saving if both immediate and debounced save are called
     cancelDebounce(getSaveWorldDebounced(name));
-    const sanitizedData = stripTransientWorldInfoMetadata(data);
+    const sanitizedData = structuredClone(stripTransientWorldInfoMetadata(data));
+    const expectedVersion = worldInfoVersions.get(data);
 
     const response = await fetch('/api/worldinfo/edit', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name, data: sanitizedData, storage: getLorebookStorageForRequest(name) }),
+        body: JSON.stringify({ name: name, data: sanitizedData, storage: getLorebookStorageForRequest(name), expectedVersion }),
     });
 
     if (!response.ok) {
         const error = await response.json().catch(() => null);
-        const message = error?.error?.message || t`Could not save lorebook.`;
+        const message = error?.error?.type === 'LorebookVersionConflict'
+            ? t`The lorebook changed while you were editing. Your draft has been kept.`
+            : error?.error?.message || t`Could not save lorebook.`;
         toastr.error(message, t`World Info`);
-        throw new Error(message);
+        throw Object.assign(new Error(message), { type: error?.error?.type });
     }
 
     const responseData = await response.json().catch(() => null);
@@ -6521,7 +6544,8 @@ async function _save(name, data) {
         upsertWorldInfoItem(responseData.metadata);
     }
     maybeWarnSecureShadowing(responseData, name);
-    setPersistedWorldInfoSnapshot(name, sanitizedData);
+    setPersistedWorldInfoSnapshot(name, sanitizedData, responseData?.version);
+    if (responseData?.version) worldInfoVersions.set(data, responseData.version);
     await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
 }
 
@@ -6545,14 +6569,19 @@ export async function saveWorldInfo(name, data, immediately = false) {
     }
 
     const saveToken = nextWorldInfoSaveToken(name);
+    pendingWorldInfoEdits.set(name, data);
 
     // Update cache immediately, so any future call can pull from this
     worldInfoCache.set(name, data);
 
     if (immediately) {
         try {
-            return await _save(name, data);
+            await _save(name, data);
+            if (worldInfoSaveTokens.get(name) === saveToken) pendingWorldInfoEdits.delete(name);
+            return;
         } catch (error) {
+            if (error.type === 'LorebookVersionConflict') throw error;
+            if (worldInfoSaveTokens.get(name) === saveToken) pendingWorldInfoEdits.delete(name);
             rollbackWorldInfoCache(name, saveToken);
             throw error;
         }
@@ -6606,7 +6635,7 @@ async function renameWorldInfo(name, data) {
     saveWorldDebouncedByName.delete(oldName);
     worldInfoCache.delete(oldName);
     clearPersistedWorldInfoSnapshot(oldName);
-    setPersistedWorldInfoSnapshot(newName, stripTransientWorldInfoMetadata(data));
+    setPersistedWorldInfoSnapshot(newName, stripTransientWorldInfoMetadata(data), worldInfoVersions.get(data));
     worldInfoCache.set(newName, data);
     await applyLorebookReferenceRuntimeUpdate({ operation: 'rename', oldName, newName });
     await updateWorldInfoList(newName);

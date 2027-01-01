@@ -7163,5 +7163,10 @@
     "STMemoryBooks_Tier_mythos": "Mythe",
     "STMemoryBooks_Tier_canon": "Canon",
     "STMemoryBooks_Tier_pantheon": "Panthéon",
-    "STMemoryBooks_Tier_cosmogony": "Cosmogonie"
+    "STMemoryBooks_Tier_cosmogony": "Cosmogonie",
+    "Keep this tab open until the Memory Books job finishes.": "Gardez cet onglet ouvert jusqu’à la fin de la tâche Memory Books.",
+    "Could not save draft.": "Impossible d’enregistrer le brouillon.",
+    "The lorebook changed while you were editing. Your draft has been kept.": "Le livre de lore a changé pendant la modification. Votre brouillon est conservé.",
+    "Review": "Vérifier",
+    "Paused": "En pause"
 }

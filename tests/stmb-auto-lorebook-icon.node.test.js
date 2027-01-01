@@ -8,55 +8,57 @@ const start = source.indexOf('async function autoCreateAndBindLorebook(');
 const end = source.indexOf('export async function getLorebookStats(', start);
 assert.ok(start >= 0 && end > start);
 
-test('auto-created lorebook icon reflects a saved binding only in its originating chat', async () => {
-    for (const outcome of ['saved', 'failed', 'switched']) {
+test('binding uses the source identity and updates only the originating view', async () => {
+    for (const outcome of ['saved', 'failed', 'switched', 'reselected']) {
         const metadata = {};
         let currentMetadata = metadata;
-        let chatId = 'chat-a';
         let iconUpdates = 0;
         const context = vm.createContext({
-            getCurrentChatId: () => chatId,
-            getContext: () => ({ characterId: 1, groupId: null }),
+            buildStmbSceneContext: () => ({ chatRef: { chatId: currentMetadata === metadata ? 'A' : 'B' } }),
+            getStmbChatKey: source => source.chatRef.chatId,
+            getChatSaveRevision: () => 4,
             generateAutoLorebookName: async () => 'Test Book',
             METADATA_KEY: 'world',
-            createNewWorldInfo: async () => true,
-            saveMetadata: async () => {
-                if (outcome === 'switched') {
-                    chatId = 'chat-b';
-                    currentMetadata = {};
-                }
-                return outcome === 'failed' ? 'failed' : 'saved';
+            bindStmbLorebook: async (payload, current, mirror) => {
+                assert.equal(payload.chatRef.chatId, 'A');
+                assert.equal(payload.expectedRevision, 4);
+                assert.equal(payload.expectedBinding, null);
+                if (outcome === 'failed') throw new Error('Rejected');
+                if (outcome === 'switched') currentMetadata = {};
+                if (outcome === 'reselected') metadata.world = 'Newer';
+                assert.equal(current(), outcome !== 'switched');
+                assert.equal(mirror(), outcome === 'saved');
+                return { chat_revision: 5 };
             },
+            updateWorldInfoList: async () => {},
             document: { querySelectorAll: () => [{ classList: { add: () => { iconUpdates++; } } }] },
-            CHAT_SAVE_RESULT: { SAVED: 'saved' },
         });
         Object.defineProperty(context, 'chat_metadata', { get: () => currentMetadata });
         const create = vm.runInContext(`${source.slice(start, end)}; autoCreateAndBindLorebook`, context);
-        if (outcome === 'failed') await assert.rejects(create('Test Book'), /could not be saved/);
+        if (outcome === 'failed') await assert.rejects(create('Test Book'), /Rejected/);
         else await create('Test Book');
         assert.equal(iconUpdates, outcome === 'saved' ? 1 : 0);
+        assert.equal(metadata.world, outcome === 'saved' ? 'Test Book' : outcome === 'reselected' ? 'Newer' : undefined);
+        if (outcome === 'switched') assert.deepEqual(currentMetadata, {});
     }
 });
 
-test('failed auto-create saves restore only their own binding on the original metadata', async () => {
+test('failed auto-create saves preserve the original binding on the original metadata', async () => {
     for (const initial of [{}, { world: 'Previous Book' }, { world: undefined }]) {
         for (const outcome of ['failed', 'rejected', 'reselected', 'switched']) {
             const metadata = { ...initial };
             let currentMetadata = metadata;
             const context = vm.createContext({
-                getCurrentChatId: () => currentMetadata === metadata ? 'chat-a' : 'chat-b',
-                getContext: () => ({ characterId: 1, groupId: null }),
+                buildStmbSceneContext: () => ({ chatRef: { chatId: 'A' } }),
+                getChatSaveRevision: () => 4,
                 generateAutoLorebookName: async () => 'Test Book',
                 METADATA_KEY: 'world',
-                createNewWorldInfo: async () => true,
-                saveMetadata: async () => {
-                    assert.equal(metadata.world, 'Test Book');
-                    if (outcome === 'rejected') throw new Error('Save rejected');
+                bindStmbLorebook: async payload => {
+                    assert.equal(payload.expectedBinding, initial.world ?? null);
                     if (outcome === 'reselected') metadata.world = 'Newer Book';
                     if (outcome === 'switched') currentMetadata = { world: 'Test Book' };
-                    return 'failed';
+                    throw new Error(outcome === 'rejected' ? 'Save rejected' : 'Binding could not be saved');
                 },
-                CHAT_SAVE_RESULT: { SAVED: 'saved' },
             });
             Object.defineProperty(context, 'chat_metadata', { get: () => currentMetadata });
             const create = vm.runInContext(`${source.slice(start, end)}; autoCreateAndBindLorebook`, context);

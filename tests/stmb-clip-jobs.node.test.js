@@ -102,7 +102,7 @@ test('waiting for a queued utility also settles on pre-execution cancellation', 
     let listener;
     let unsubscribed = false;
     const store = { queue: [{ id: 'one' }], runningJobs: [], recentHistory: [] };
-    const sandbox = load(['queueClipJob'], {
+    const sandbox = load(['queueClipJob', 'waitForClipJob'], {
         enqueueStmbJob: () => ({ id: 'one', chatKey: 'chat' }),
         getStmbJobStoreSnapshot: () => store,
         subscribeToStmbJobs: callback => { listener = callback; return () => { unsubscribed = true; }; },
@@ -115,24 +115,29 @@ test('waiting for a queued utility also settles on pre-execution cancellation', 
     assert.equal(unsubscribed, true);
 });
 
-test('compaction finishes at draft-ready; queue retry opens review without awaiting replacement', async () => {
+test('compaction and retry wait for review before writing', async () => {
     const { ctx } = context();
     let reviews = 0;
+    let writes = 0;
     const sandbox = load(['clipJobGenerationOptions', 'executeCompactionJob'], {
-        requestCompaction: async (_entry, _kind, _template, profile, options) => {
-            assert.equal(profile.name, 'Captured');
-            assert.equal(options.signal, ctx.signal);
-            return 'Short draft';
+        requestCompaction: async () => 'Short draft',
+        awaitStmbJobApproval: async (context, request, options) => {
+            assert.equal(request.kind, 'compactionApproval');
+            assert.equal(writes, reviews);
+            return { editedData: await options.review() };
         },
-        reviewCompactionDraft: () => { reviews++; return new Promise(() => {}); },
+        showCompactionDraftPopup: async () => { reviews++; return 'Edited'; },
+        saveCompactionDraft: async (_, payload, content) => {
+            assert.equal(content, 'Edited');
+            writes++;
+        },
     });
     const job = { type: 'compaction', lorebookName: 'Book', payload: { profile: { name: 'Captured' } } };
     await sandbox.executeCompactionJob(job, ctx);
-    assert.equal(ctx.result.compacted, 'Short draft');
-    assert.equal(ctx.detail, 'Draft ready');
-    assert.equal(reviews, 0);
     await sandbox.executeCompactionJob({ ...job, payload: buildStmbRetryPayload(job) }, ctx);
-    assert.equal(reviews, 1);
+    assert.equal(reviews, 2);
+    assert.equal(writes, 2);
+    assert.equal(ctx.result.saved, true);
 });
 
 test('compaction captures pending input separately from stored hash and returns review outcome', async () => {
@@ -152,16 +157,11 @@ test('compaction captures pending input separately from stored hash and returns 
             return { completion: Promise.resolve({ state: 'completed', lorebookName: 'Book', result: { compacted: 'Draft' } }) };
         },
         notifyCompactionRequestSettled: () => { settled++; },
-        reviewCompactionDraft: async (name, payload, draft, lorebookData) => {
-            assert.equal(name, 'Book');
-            assert.equal(draft, 'Draft');
-            assert.equal(lorebookData, data);
-            assert.equal(settled, 1);
-            assert.equal(payload.expectedContentHash, stableHashString('Stored text'));
-            return false;
-        },
+
     });
     assert.equal(await sandbox.showCompactReviewPopup('Book', data, entry, { skipPromptStep: true, pendingContent: 'Unsaved addition' }), false);
+    assert.equal(captured.payload.expectedContentHash, stableHashString('Stored text'));
+    assert.equal(settled, 1);
     assert.equal(captured.payload.entry.content, 'Unsaved addition');
     assert.equal(captured.sceneContext.chatId, 'Original chat');
     assert.equal(captured.payload.profile.name, 'Captured');
@@ -192,7 +192,7 @@ test('compaction retries a content conflict only after explicit overwrite, never
         let confirmations = 0;
         let errorToast = '';
         const payload = { entry: { uid: 7, content: 'Original' }, expectedContentHash: stableHashString('Original') };
-        const sandbox = load(['showCompactionDraftPopup', 'reviewCompactionDraft'], {
+        const sandbox = load(['showCompactionDraftPopup', 'saveCompactionDraft'], {
             DOMPurify: { sanitize: text => text }, escapeHtml: text => text, estimateTokens: () => 1,
             POPUP_TYPE: { TEXT: 1, CONFIRM: 2 }, POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0 },
             Popup: class {
@@ -220,11 +220,17 @@ test('compaction retries a content conflict only after explicit overwrite, never
             },
             toastr: { success() {}, error: text => { errorToast = text; } },
         });
-        assert.equal(await sandbox.reviewCompactionDraft('Book', payload, 'Generated draft'), ['save', 'overwrite'].includes(outcome));
+        const replacement = await sandbox.showCompactionDraftPopup('Book', payload, 'Generated draft');
+        if (outcome === 'cancel') assert.equal(replacement, false);
+        else {
+            const save = sandbox.saveCompactionDraft('Book', payload, replacement, null, new AbortController().signal);
+            if (['save', 'overwrite'].includes(outcome)) assert.equal(await save, true);
+            else await assert.rejects(save);
+        }
         assert.equal(writes, outcome === 'cancel' ? 0 : outcome === 'overwrite' ? 2 : 1);
         assert.equal(confirmations, ['overwrite', 'decline'].includes(outcome) ? 1 : 0);
         assert.equal(errorToast.includes('SYNTHETIC_PRIVATE_ERROR'), false);
-        if (outcome === 'conflict') assert.match(errorToast, /entry may have changed/);
+
     }
 });
 
@@ -250,7 +256,7 @@ test('utility generation passes cancellation to the shared transport', async () 
     assert.equal(requests, 4);
 });
 
-test('ordinary Generate stays in its editor; Auto-Accept closes only after enqueue and returns save success', async () => {
+test('manual generation queues a review and auto-accept queues a save before closing', async () => {
     const start = source.indexOf('const generateTopicalClipDraft = async');
     const end = source.indexOf('    let activeGenerationTask', start);
     const generateSource = source.slice(start, end).replace('const generateTopicalClipDraft =', 'globalThis.generate =');
@@ -280,10 +286,12 @@ test('ordinary Generate stays in its editor; Auto-Accept closes only after enque
             buildTopicalClipPrompt: () => 'Prompt', estimateTokens: () => 1, getModuleSettings: () => ({}),
             renderDiagnostics() {}, formatTopicalMessage: () => '', saveButton: { disabled: true },
             makeTopicalClipHeadline: () => 'Topic', snapshotTopicalSourceEntries: () => [],
+            getStmbBackgroundProvider: () => null,
             queueClipJob: input => {
                 queued++;
                 assert.equal(closed, 0);
                 assert.equal(input.type, 'topicalClip');
+                assert.equal(input.payload.review, outcome === 'manual');
                 assert.equal(input.payload.saveContext.lorebookData, undefined);
                 assert.equal(input.payload.saveContext.format, 'Synthetic format');
                 assert.equal(input.payload.saveContext.includeHiddenMessages, false);
@@ -300,14 +308,7 @@ test('ordinary Generate stays in its editor; Auto-Accept closes only after enque
         vm.runInContext(generateSource, sandbox);
         const task = sandbox.generate(outcome !== 'manual');
         await setImmediate();
-        if (outcome === 'manual') {
-            await task;
-            assert.equal(queued, 0);
-            assert.equal(closed, 0);
-            assert.equal(directRequests, 1);
-            assert.equal(sandbox.draftTextarea.value, 'Draft');
-            assert.equal(sandbox.saveButton.disabled, false);
-        } else {
+        {
             assert.equal(queued, 1);
             assert.equal(closed, outcome === 'enqueue-failed' ? 0 : 1);
             assert.equal(directRequests, 0);

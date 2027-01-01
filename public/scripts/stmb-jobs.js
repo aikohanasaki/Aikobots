@@ -13,8 +13,12 @@ import {
     isStmbJobRetryable,
 } from './stmb-job-retry-policy.js';
 import { escapeHtml } from './utils.js';
+import { requestStmbJob } from './stmb-api.js';
+import { createAikobotsUuid } from './chat-identities.js';
 
 const jobStores = new Map();
+let durableJobs = [];
+let durableRefresh = 0;
 const jobExecutors = new Map();
 const jobListeners = new Set();
 const ACTIVE_JOB_STATES = new Set([
@@ -25,6 +29,9 @@ const ACTIVE_JOB_STATES = new Set([
     'awaiting_approval',
     'saving',
     'post_save',
+    'paused',
+    'needs_review',
+    'canceling',
 ]);
 const TERMINAL_JOB_STATES = new Set(['completed', 'failed', 'blocked', 'canceled', 'skipped']);
 const RECENT_HISTORY_LIMIT = 20;
@@ -121,8 +128,11 @@ function canStartQueuedJob(store, job) {
     return runningSameType < getSidePromptJobLimit(job);
 }
 
-function cloneJobForView(job = {}) {
+function cloneJobForView(job = {}, includePayload = true) {
     return {
+        durable: Boolean(job.durable),
+        revoked: Boolean(job.revoked),
+        version: job.version,
         id: String(job.id || ''),
         chatKey: String(job.chatKey || ''),
         type: String(job.type || 'memory'),
@@ -144,7 +154,7 @@ function cloneJobForView(job = {}) {
         title: String(job.title || ''),
         chatTitle: String(job.chatTitle || ''),
         characterName: String(job.characterName || ''),
-        payload: job.payload ? structuredClone(job.payload) : {},
+        payload: includePayload && job.payload ? structuredClone(job.payload) : {},
         approvalRequest: job.approvalRequest ? structuredClone(job.approvalRequest) : null,
         sceneContext: job.sceneContext ? structuredClone(job.sceneContext) : null,
     };
@@ -191,7 +201,7 @@ function getJobStateLabel(job = {}) {
     const state = String(job.state || '');
     const type = String(job.type || '');
 
-    if (type === 'compaction' && state === 'completed') return translate('Draft ready');
+    if (!job.durable && type === 'compaction' && state === 'completed') return translate('Draft ready');
     if (state === 'saving') {
         if (type === 'memory') return 'Saving memory';
         if (type === 'sidePrompt') return 'Saving memory';
@@ -204,6 +214,9 @@ function getJobStateLabel(job = {}) {
         case 'assembling_prompt': return 'Assembling prompt';
         case 'generating': return 'Generating';
         case 'awaiting_approval': return 'Awaiting approval';
+        case 'paused': return t`Paused`;
+        case 'needs_review': return t`Review`;
+        case 'canceling': return t`Cancel`;
         case 'saving': return 'Saving memory';
         case 'post_save': return 'Running post-save actions';
         case 'completed': return 'Completed';
@@ -221,6 +234,7 @@ function getJobTypeLabel(type = '') {
         case 'memoryAssistance': return t`Memory Assistance`;
         case 'consolidation': return t`Consolidation`;
         case 'regeneration': return t`Regenerate memory`;
+        case 'combineClips': return t`Combine Clips`;
         case 'topicalClip': return t`Topical Clip`;
         case 'compaction': return t`Compaction`;
         case 'memory':
@@ -338,7 +352,7 @@ function summarizeAllStores() {
         recentHistory: 0,
     };
 
-    for (const store of jobStores.values()) {
+    for (const store of Object.values(getStmbJobStoreSnapshot(null, false))) {
         const storeSummary = summarizeStore(store);
         summary.running += storeSummary.running;
         summary.queued += storeSummary.queued;
@@ -358,7 +372,7 @@ function getActiveJobCount(store) {
 function getJobStoreRecordsForView(currentChatKey = '') {
     const records = [];
 
-    for (const [chatKey, store] of jobStores.entries()) {
+    for (const [chatKey, store] of Object.entries(getStmbJobStoreSnapshot(null, false))) {
         const activeCount = getActiveJobCount(store);
         const recentFailureCount = getRecentFailureCount(store);
         const recentHistoryCount = getRecentHistoryCount(store);
@@ -419,7 +433,7 @@ function findFirstAwaitingApprovalJob() {
 function getAwaitingApprovalCount() {
     let count = 0;
 
-    for (const store of jobStores.values()) {
+    for (const store of Object.values(getStmbJobStoreSnapshot(null, false))) {
         const runningJob = getRunningJobs(store);
         const queuedJobs = Array.isArray(store?.queue) ? store.queue : [];
         count += [...runningJob, ...queuedJobs].filter(isJobAwaitingApproval).length;
@@ -940,7 +954,7 @@ export async function awaitStmbJobApproval(context, approvalRequest = {}, option
             job.detail = options.detail;
         }
         markJobUpdated(job);
-        pendingApprovals.set(jobId, { resolve, cleanup });
+        pendingApprovals.set(jobId, { resolve, cleanup, review: options.review });
         if (signal?.aborted) {
             settle({
                 decision: 'cancel',
@@ -951,6 +965,21 @@ export async function awaitStmbJobApproval(context, approvalRequest = {}, option
         signal?.addEventListener?.('abort', onAbort, { once: true });
         touchStore(store);
     });
+}
+
+/** Open a tab-local review using its original inputs, without cloning callbacks into job history. */
+export async function openStmbJobReview(jobId) {
+    const pending = pendingApprovals.get(jobId);
+    if (!pending?.review || pending.open) return false;
+    pending.open = true;
+    try {
+        const editedData = await pending.review();
+        if (!editedData || pendingApprovals.get(jobId) !== pending) return false;
+        respondToStmbJobApproval({ jobId, decision: 'approve', editedData });
+        return true;
+    } finally {
+        pending.open = false;
+    }
 }
 
 export function respondToStmbJobApproval(input = {}) {
@@ -1037,7 +1066,9 @@ function renderJobRows(records = []) {
             const approvalAttrs = isAwaitingApproval
                 ? ` data-action="open-approval" data-job-id="${esc(job.id)}" role="button" tabindex="0" title="Review approval request"`
                 : '';
-            const retryButton = isStmbJobRetryable(job)
+            const retryButton = job.durable && !job.revoked && ['paused', 'needs_review'].includes(job.state)
+                ? `<button type="button" class="menu_button" data-action="${job.state === 'paused' ? 'continue' : 'retry'}" data-job-id="${esc(job.id)}">${esc(job.state === 'paused' ? t`Continue` : t`Retry`)}</button>`
+                : !job.durable && isStmbJobRetryable(job)
                 ? (job.type === 'memory'
                     ? `<div class="flex-container flexGap5">
                         <button type="button" class="menu_button stmb-jobs-row-action" data-action="retry-all" data-chat-key="${esc(record.chatKey)}" data-job-id="${esc(job.id)}" data-i18n="Retry all">Retry all</button>
@@ -1063,6 +1094,8 @@ function renderJobRows(records = []) {
                         ${job.error?.message ? `<div class="stmb-jobs-row-error">${esc(job.error.message)}</div>` : ''}
                     </div>
                     ${retryButton}
+                    ${(job.durable && ['queued', 'generating', 'awaiting_approval', 'needs_review', 'paused'].includes(job.state)) || isAwaitingApproval
+                        ? `<button type="button" class="menu_button" data-action="cancel" data-job-id="${esc(job.id)}">${esc(t`Cancel`)}</button>` : ''}
                     ${dismissButton}
                 </div>
             `;
@@ -1144,15 +1177,34 @@ function handlePanelClick(event) {
 
     const action = String(actionButton.dataset.action || '');
     const currentChatKey = getCurrentChatKey();
+    const durable = durableJobs.find(job => job.id === actionButton.dataset.jobId);
+    if (durable) {
+        if (action === 'open-approval') dispatchOpenApprovalEvent(durable);
+        else if (['retry', 'continue', 'cancel'].includes(action)) {
+            actOnStmbJob(durable, action).catch(() => toastr.error(t`Memory Books has unresolved work or changed source messages.`, 'STMB'));
+        }
+        return;
+    }
 
     if (action === 'cancel-active') {
         if (!currentChatKey) {
             return;
         }
-        cancelActiveStmbJob(currentChatKey);
+        if (!cancelActiveStmbJob(currentChatKey)) {
+            const active = durableJobs.find(job => job.chatKey === currentChatKey && !TERMINAL_JOB_STATES.has(job.state));
+            if (active) void actOnStmbJob(active, 'cancel').catch(() => toastr.error(t`Memory Books has unresolved work or changed source messages.`, 'STMB'));
+        }
+        return;
+    }
+    if (action === 'cancel') {
+        const record = findMutableJobRecordById(actionButton.dataset.jobId);
+        if (record) cancelActiveStmbJob(record.chatKey, record.job.id);
         return;
     }
     if (action === 'cancel-all-active') {
+        for (const job of durableJobs.filter(job => !TERMINAL_JOB_STATES.has(job.state) && !['saving', 'canceling'].includes(job.state))) {
+            void actOnStmbJob(job, 'cancel').catch(() => toastr.error(t`Memory Books has unresolved work or changed source messages.`, 'STMB'));
+        }
         for (const key of jobStores.keys()) {
             cancelAllStmbJobs(key);
         }
@@ -1266,6 +1318,9 @@ export function enqueueStmbJob(input = {}) {
     if (duplicateJob) {
         return cloneJobForView(duplicateJob);
     }
+    if (!store.queue.length && !getRunningJobs(store).length) {
+        globalThis.toastr?.warning?.(translate('Keep this tab open until the Memory Books job finishes.'), 'STMB');
+    }
     store.queue.push(job);
     touchStore(store);
     syncRenderTimer();
@@ -1275,26 +1330,72 @@ export function enqueueStmbJob(input = {}) {
     return cloneJobForView(job);
 }
 
-export function getStmbJobStoreSnapshot(chatKey = null) {
+export function getStmbJobStoreSnapshot(chatKey = null, includePayload = true) {
     const cloneStore = (store) => ({
-        queue: Array.isArray(store?.queue) ? store.queue.map(job => cloneJobForView(job)) : [],
-        runningJob: getLegacyRunningJob(store) ? cloneJobForView(getLegacyRunningJob(store)) : null,
-        runningJobs: getRunningJobs(store).map(job => cloneJobForView(job)),
-        recentHistory: Array.isArray(store?.recentHistory) ? store.recentHistory.map(job => cloneJobForView(job)) : [],
+        queue: Array.isArray(store?.queue) ? store.queue.map(job => cloneJobForView(job, includePayload)) : [],
+        runningJob: getLegacyRunningJob(store) ? cloneJobForView(getLegacyRunningJob(store), includePayload) : null,
+        runningJobs: getRunningJobs(store).map(job => cloneJobForView(job, includePayload)),
+        recentHistory: Array.isArray(store?.recentHistory) ? store.recentHistory.map(job => cloneJobForView(job, includePayload)) : [],
         lastUpdated: Number(store?.lastUpdated || 0),
     });
 
-    if (chatKey) {
-        return cloneStore(ensureChatStore(chatKey));
-    }
     const snapshot = {};
     for (const [key, store] of jobStores.entries()) {
+        if (chatKey && chatKey !== key) continue;
         snapshot[key] = cloneStore(store);
     }
-    return snapshot;
+    for (const job of durableJobs) {
+        if (chatKey && job.chatKey !== chatKey) continue;
+        const store = snapshot[job.chatKey] ||= cloneStore({});
+        const list = TERMINAL_JOB_STATES.has(job.state) ? store.recentHistory : store.runningJobs;
+        list.push(cloneJobForView(job, includePayload));
+        store.lastUpdated = Math.max(store.lastUpdated, job.updatedAt);
+        store.runningJob ||= store.runningJobs[0] || null;
+    }
+    return chatKey ? snapshot[chatKey] || cloneStore({}) : snapshot;
+}
+
+/** Merge summaries only for display. Server jobs never enter the tab's executor. */
+export async function refreshStmbJobs() {
+    const sequence = ++durableRefresh;
+    const { jobs } = await requestStmbJob('list');
+    if (sequence !== durableRefresh) return;
+    const changed = jobs.length !== durableJobs.length || jobs.some((job, i) => job.id !== durableJobs[i]?.id
+        || job.version !== durableJobs[i].version || job.state !== durableJobs[i].state);
+    if (!changed) return;
+    durableJobs = jobs.map(job => ({ ...job, chatKey: getStmbChatKey(job.sceneContext),
+        payload: { lorebookName: job.lorebookName, operationId: job.id, range: job.range } }));
+    notifyJobListeners();
+}
+
+/** Only send fields supported by the server's private provider path. */
+export function getStmbBackgroundProvider(provider) {
+    const raw = ['custom_api_key', 'custom_include_headers', 'custom_include_body', 'reverse_proxy', 'proxy_password', 'custom_url', 'stream'].some(key => provider[key]);
+    if (raw || !['openai', 'openrouter', 'groq', 'deepseek', 'mistralai', 'claude', 'xai', 'navy'].includes(provider.chat_completion_source)) return null;
+    return Object.fromEntries(['chat_completion_source', 'model', 'temperature', 'max_tokens', 'max_completion_tokens',
+        'max_output_tokens', 'max_new_tokens', 'reasoning_effort', 'openai_cache_mode', 'automatic_prompt_cache_mode',
+        'automatic_prompt_cache_ttl', 'service_tier', 'secret_id'].map(key => [key, provider[key]]));
+}
+
+/** Track a server submission in the same drawer and Planner as local jobs. */
+export async function submitStmbJob(payload) {
+    const { id } = await requestStmbJob('submit', { ...payload, id: createAikobotsUuid() });
+    await refreshStmbJobs();
+    const { pollStmbJobs } = await import('./stmb.js');
+    pollStmbJobs();
+    return durableJobs.find(job => job.id === id);
+}
+
+/** Submit a versioned action and refresh both Jobs views. */
+export async function actOnStmbJob(job, action, memory) {
+    const result = await requestStmbJob('action', { id: job.id, version: job.version, action, memory, actionId: createAikobotsUuid() });
+    await refreshStmbJobs();
+    notifyJobListeners();
+    return result;
 }
 
 export function hasActiveStmbJobs(chatKey = null) {
+    if (durableJobs.some(job => (!chatKey || job.chatKey === chatKey) && !TERMINAL_JOB_STATES.has(job.state))) return true;
     if (chatKey) {
         const store = ensureChatStore(chatKey);
         return Boolean(getRunningJobs(store).length > 0 || store.queue.length > 0);

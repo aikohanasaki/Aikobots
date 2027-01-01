@@ -4,6 +4,7 @@ import { DEFAULT_CLIP_FORMAT, readFormattedClip, renderClipFormat, validateClipF
 import { commitStmbConsolidation, hasValidConsolidationSources, listStmbConsolidationRecoveries, readStmbConsolidationRecovery, writeStmbConsolidationRecovery, reviewStmbConsolidationSources } from '../stmb-consolidation-commit.js';
 import { isSummaryTarget } from '../../public/scripts/stmb-tiers.js';
 import { fingerprintStmbSource } from '../../public/scripts/stmb-source.js';
+import { hashStmbRollbackState } from '../stmb-rollback.js';
 import { withStmbMemoryTransaction, resolveStmbOperations } from '../stmb-operation-service.js';
 import { getStmbSidePromptHistoryGroup, stampStmbSidePromptRollback, updateStmbSidePromptArchiveState } from '../stmb-rollback.js';
 import { SIDE_PROMPT_HISTORY_KEY, formatSidePromptVersionTitle, resolveSidePromptHistory, sidePromptHistoryError, validateSidePromptHistoryRequest } from '../../public/scripts/stmb-sideprompt-history.js';
@@ -64,6 +65,17 @@ import {
 } from '../stmb-side-prompts-repository.js';
 
 export const router = express.Router();
+
+for (const action of ['submit', 'list', 'get', 'action']) {
+    router.post('/jobs/' + action, async (request, response) => {
+        try {
+            const { handleStmbJobs } = await import('../stmb-job-worker.js');
+            return response.send(await handleStmbJobs(request, action));
+        } catch {
+            return response.status(409).send({ error: { type: 'StmbOperationConflict', message: 'Memory Books job unavailable.' } });
+        }
+    });
+}
 
 router.post('/operations', async (request, response) => {
     try {
@@ -324,6 +336,11 @@ async function addAuthoritativeSceneBoundaryUuids(request, sceneContext, chatRef
     return { ...sceneContext, sceneStartUuid, sceneEndUuid };
 }
 
+/** Resolve a captured range from the original chat for a server-owned memory job. */
+export async function captureStmbJobScene(request, scene) {
+    return resolveCapturedScene(request, normalizeSceneEndpointRequest(scene));
+}
+
 async function resolveCapturedScene(request, normalizedRequest) {
     const hasUuidRange = Boolean(normalizedRequest.sceneStartUuid || normalizedRequest.sceneEndUuid);
     if (hasUuidRange && (!isValidAikobotsUuid(normalizedRequest.sceneStartUuid) || !isValidAikobotsUuid(normalizedRequest.sceneEndUuid))) {
@@ -476,14 +493,15 @@ function getFreeWorldEntryUid(lorebookData) {
     throw new Error('Could not allocate a free lorebook entry uid');
 }
 
-function createLorebookEntry(lorebookData) {
+/** Allocate an ordinary entry under the lorebook management lock. */
+export function createLorebookEntry(lorebookData) {
     const uid = getFreeWorldEntryUid(lorebookData);
     const entry = { uid };
     lorebookData.entries[uid] = entry;
     return entry;
 }
 
-const RESERVED_LOREBOOK_ENTRY_UPDATE_FIELDS = new Set(['uid', 'comment', 'content', 'STMB_operationId', 'STMB_sidePromptHistory']);
+const RESERVED_LOREBOOK_ENTRY_UPDATE_FIELDS = new Set(['uid', 'comment', 'content', 'STMB_operationId', 'STMB_clipJobId', 'STMB_compactionId', 'STMB_sidePromptJobId', 'STMB_regenerationJobId', 'STMB_sidePromptHistory']);
 
 function findReservedLorebookEntryUpdateField(updates = {}) {
     for (const key of Object.keys(updates || {})) {
@@ -510,7 +528,8 @@ function getInvalidLorebookEntryUpdate(fieldGroups = {}) {
     return null;
 }
 
-function upsertLorebookEntryByTitleData(lorebookData, {
+/** Apply an ordinary side-prompt entry or version to the locked book. */
+export function upsertLorebookEntryByTitleData(lorebookData, {
     title,
     content = '',
     defaults = {},
@@ -590,7 +609,8 @@ function makeSidePromptHistoryMetadata(history, sequence) {
     return { version: 1, templateKey, chatKey, titleBase, titleSource, sequence };
 }
 
-function initializeLorebookEntryDefaults(entry, defaults = {}) {
+/** Apply the same entry defaults to direct and background STMB writes. */
+export function initializeLorebookEntryDefaults(entry, defaults = {}) {
     entry.vectorized = Boolean(defaults.vectorized);
     entry.selective = Boolean(defaults.selective);
     if (typeof defaults.order === 'number') entry.order = defaults.order;
@@ -684,7 +704,8 @@ function normalizeGroupMemoryWriteTarget(value, label, user) {
     };
 }
 
-function normalizeRegenerationRequest(body, user) {
+/** Apply request limits to both interactive and queued replacements. */
+export function normalizeRegenerationRequest(body, user) {
     const lorebookName = String(body?.lorebookName || '').trim();
     const storage = normalizeStorage(body?.storage);
     const uid = body?.uid === undefined || body?.uid === null ? '' : String(body.uid).trim();
@@ -768,7 +789,8 @@ function normalizeGroupStloTarget(value, label, user) {
     return { lorebookName, storage, characterNames };
 }
 
-function assertRegenerationEntryState(lorebookData, requestData) {
+/** Revalidate entry identity, sequence and consolidation sources before a replacement. */
+export function assertRegenerationEntryState(lorebookData, requestData) {
     const indexes = buildRegenerationIndexes(lorebookData);
     const target = getRegenerationEntryByUid(lorebookData, requestData.uid, indexes);
     if (!target || hashRegenerationEntry(target) !== requestData.expectedTargetHash) {
@@ -1055,59 +1077,58 @@ router.post('/capture-scene', async (request, response) => {
     }
 });
 
-router.post('/save-memory', async (request, response) => {
+/** Run the same attributed memory write for a browser request or a claimed job. */
+export async function saveStmbMemory(request) {
     const lorebookContext = getLorebookContext(request);
     const memoryObject = request.body?.memoryObject;
     const requestedSceneContext = request.body?.sceneContext;
     const profile = request.body?.profile || {};
 
     if (!lorebookContext || !memoryObject || !requestedSceneContext) {
-        return response.status(400).send({
-            error: {
-                type: 'StmbBadRequest',
-                message: 'lorebookName, memoryObject, and sceneContext are required.',
-            },
-        });
+        throw createStmbRequestError(400, 'StmbBadRequest', 'A memory and source are required.');
     }
 
-    try {
-        const sceneContext = await addAuthoritativeSceneBoundaryUuids(request, requestedSceneContext, request.body?.chatRef);
-        const chatState = request.body.operation ? await resolveStmbChatState(request, request.body.chatRef) : null;
-        const result = await withStmbMemoryTransaction(request, chatState?.sqlitePath, async transaction => {
-            const { data: lorebookData, metadata } = await getLorebookForManagement(
-                request.user,
-                lorebookContext.lorebookName,
-                false,
-                lorebookContext.storage,
-            );
-            ensureEntriesObject(lorebookData);
-            const orderClampNotifications = [];
+    const sceneContext = await addAuthoritativeSceneBoundaryUuids(request, requestedSceneContext, request.body?.chatRef);
+    const chatState = request.body.operation ? await resolveStmbChatState(request, request.body.chatRef) : null;
+    return await withStmbMemoryTransaction(request, chatState?.sqlitePath, async transaction => {
+        const { data: lorebookData, metadata } = await getLorebookForManagement(
+            request.user,
+            lorebookContext.lorebookName,
+            false,
+            lorebookContext.storage,
+        );
+        ensureEntriesObject(lorebookData);
+        const orderClampNotifications = [];
 
-            const sequenceNumber = getNextManagedMemorySequenceNumber(
-                lorebookData.entries,
-                profile?.titleFormat || sceneContext?.titleFormat || null,
-            );
-            const entryPayload = createManagedLorebookEntryData(memoryObject, sceneContext, profile, sequenceNumber);
-            const entry = createLorebookEntry(lorebookData);
-            Object.assign(entry, entryPayload);
-            applyLorebookSettings(entry, profile, {
-                orderNumber: parseSequenceFromTitle(entry.comment || entry.title || '') || 1,
-                orderNumberLabel: 'memory',
-                onOrderClamped: notification => orderClampNotifications.push(notification),
-            });
-
-            await request.activeSessionOperation?.assertAllowed();
-            const savedMetadata = await transaction.save(request.user, metadata.name, lorebookData, metadata.storage);
-            return {
-                ok: true,
-                lorebookName: savedMetadata.name,
-                storage: savedMetadata.storage,
-                entry,
-                sequenceNumber,
-                orderClampNotifications,
-            };
+        const sequenceNumber = getNextManagedMemorySequenceNumber(
+            lorebookData.entries,
+            profile?.titleFormat || sceneContext?.titleFormat || null,
+        );
+        const entryPayload = createManagedLorebookEntryData(memoryObject, sceneContext, profile, sequenceNumber);
+        const entry = createLorebookEntry(lorebookData);
+        Object.assign(entry, entryPayload);
+        applyLorebookSettings(entry, profile, {
+            orderNumber: parseSequenceFromTitle(entry.comment || entry.title || '') || 1,
+            orderNumberLabel: 'memory',
+            onOrderClamped: notification => orderClampNotifications.push(notification),
         });
-        return response.send(result);
+
+        await request.activeSessionOperation?.assertAllowed();
+        const savedMetadata = await transaction.save(request.user, metadata.name, lorebookData, metadata.storage);
+        return {
+            ok: true,
+            lorebookName: savedMetadata.name,
+            storage: savedMetadata.storage,
+            entry,
+            sequenceNumber,
+            orderClampNotifications,
+        };
+    });
+}
+
+router.post('/save-memory', async (request, response) => {
+    try {
+        return response.send(await saveStmbMemory(request));
     } catch (error) {
         return sendStmbError(response, error);
     }
@@ -1191,13 +1212,14 @@ router.post('/sync-group-stlo', async (request, response) => {
     }
 });
 
-router.post('/save-group-memory', async (request, response) => {
+/** Apply linked group and Narrator writes through the shared chat operation journal. */
+export async function saveStmbGroupMemory(request) {
     let primary;
     let targets;
     let routingMode;
     let sceneContext = request.body?.sceneContext;
     const profile = request.body?.profile || {};
-    try {
+    {
         const rawTargets = request.body?.targets;
         if (rawTargets !== undefined && !Array.isArray(rawTargets)) {
             throw createStmbRequestError(400, 'StmbBadRequest', 'targets must be an array.');
@@ -1237,11 +1259,9 @@ router.post('/save-group-memory', async (request, response) => {
                 throw createStmbRequestError(400, 'StmbBadRequest', 'Narrator Mode character-copy routing is invalid.');
             }
         }
-    } catch (error) {
-        return sendStmbError(response, error);
     }
 
-    try {
+    {
         sceneContext = await addAuthoritativeSceneBoundaryUuids(request, sceneContext, request.body?.chatRef);
         const chatState = request.body.operation ? await resolveStmbChatState(request, request.body.chatRef) : null;
         const result = await withStmbMemoryTransaction(request, chatState?.sqlitePath, async transaction => {
@@ -1415,8 +1435,15 @@ router.post('/save-group-memory', async (request, response) => {
                 })),
             };
         });
-        return response.send({ ok: true, ...result });
+        return { ok: true, ...result };
+    }
+}
+
+router.post('/save-group-memory', async (request, response) => {
+    try {
+        return response.send(await saveStmbGroupMemory(request));
     } catch (error) {
+        if (error.status === 400 || error.status === 403) return sendStmbError(response, error);
         return sendSanitizedStmbError(response, error, {
             logLabel: '[STMB] Group memory save failed',
             type: 'StmbGroupMemoryWriteFailed',
@@ -1556,7 +1583,7 @@ router.post('/commit-summaries', async (request, response) => {
 });
 
 /** Shares validation, authorization and the exact receipt-backed write with recovery retries. */
-async function commitSummaryBatch(request, transaction, input, ordinaryOnly = false) {
+export async function commitSummaryBatch(request, transaction, input, ordinaryOnly = false) {
     const allowedFields = new Set(['batchId', 'batchCreatedAt', 'lorebookName', 'storage', 'summaryCandidates', 'groupPolicy', 'targetTier', 'titleFormat', 'migrated', 'disableOriginals', 'summaryEntrySettings', 'sourceFingerprints', 'sourceIds', 'recovery']);
     if (!input || Object.keys(input).some(key => !allowedFields.has(key))) throw createStmbRequestError(400, 'StmbBadRequest', 'Invalid consolidation request.');
     const recovery = input.recovery;
@@ -1596,6 +1623,7 @@ async function commitSummaryBatch(request, transaction, input, ordinaryOnly = fa
         lorebookContext.lorebookName,
         false,
         lorebookContext.storage,
+        { rejectSecureShadow: Boolean(request.stmbJobId) },
     );
     if (ordinaryOnly && metadata.storage !== 'user') throw createStmbRequestError(409, 'StmbConsolidationCommitConflict', 'Consolidation recovery requires review. Reload the lorebook and review saved summaries before starting again.');
     ensureEntriesObject(lorebookData);
@@ -1797,76 +1825,89 @@ router.post('/upsert-entry-by-title', async (request, response) => {
     }
 });
 
+/** Validate and save a reviewed combination under the repository lock. */
+export async function combineStmbClipEntries(request) {
+    const input = request.body;
+    // Explicit storage prevents repository fallback to a protected book.
+    if (input?.storage !== 'user' || typeof input.lorebookName !== 'string') {
+        throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
+    }
+    const context = getLorebookContext(request);
+    const headline = typeof input.title === 'string' ? input.title.trim() : '';
+    const draft = typeof input.draft === 'string' ? input.draft.trim() : '';
+    const format = input.format === undefined ? DEFAULT_CLIP_FORMAT : input.format;
+    const placement = input.entrySettings;
+    if (!context || !headline || /[\u0000-\u001F\u007F]/.test(headline)
+        || headline.includes('[STMB Clip]') || headline.includes('===') || !draft
+        || typeof input.disableOriginals !== 'boolean' || !Array.isArray(input.sources)
+        || input.sources.length < 2 || input.sources.some(source => !source || typeof source.uid !== 'string')
+        || new Set(input.sources.map(source => source.uid)).size !== input.sources.length
+        || (placement !== undefined && (placement === null || typeof placement !== 'object' || Array.isArray(placement)
+            || typeof placement.enabled !== 'boolean' || (placement.enabled && (
+            ![0, 1, 2, 3, 5, 6, 7].includes(placement.position)
+            || !['auto', 'manual', 'reverse'].includes(placement.orderMode)
+            || (placement.position === 7 && !String(placement.outletName || '').trim())
+            || (placement.orderMode === 'manual' && (!Number.isInteger(placement.orderValue) || placement.orderValue < 0 || placement.orderValue > 9999))
+        ))))) {
+        throw createStmbRequestError(400, 'StmbBadRequest', 'Invalid Clip combination request.');
+    }
+    try { validateClipFormat(format); }
+    catch { throw createStmbRequestError(400, 'StmbBadRequest', 'Invalid Clip format.'); }
+    return await withLorebookManagementTransaction(async transaction => {
+        // Recheck reserved status under the same lock as the read and save.
+        if (!getLorebookContext(request)) throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
+        const { data, metadata } = request.stmbJobId
+            ? await getLorebookForManagement(request.user, context.lorebookName, false, 'user', { rejectSecureShadow: true })
+            : await getLorebookForManagement(request.user, context.lorebookName, false, 'user');
+        if (metadata.storage !== 'user') throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
+        const entries = Object.values(data.entries || {});
+        if (request.stmbJobId) {
+            const previous = entries.find(item => item.STMB_operationId === request.stmbJobId);
+            if (previous) return { ok: true, entry: previous };
+            if (hashStmbRollbackState(data) !== request.expectedBookVersion) throw new Error('Changed source');
+        }
+        const title = `${headline} [STMB Clip]`;
+        if (entries.some(entry => String(entry.comment || '').trimEnd() === title)) {
+            throw createStmbRequestError(409, 'StmbDuplicateEntryTitle', 'A Clip with this title already exists.');
+        }
+        if (!areCombineSourcesCurrent(input.sources, entries)) {
+            throw createStmbRequestError(409, 'StmbCombineSourcesChanged', 'A selected Clip changed. Generate the draft again.');
+        }
+        const byUid = new Map(entries.map(entry => [String(entry.uid), entry]));
+        const sources = input.sources.map(source => byUid.get(source.uid));
+        const keywords = unionClipKeywords(sources);
+        const entry = createLorebookEntry(data);
+        initializeLorebookEntryDefaults(entry, { vectorized: true, selective: true, order: 100, position: 0 });
+        entry.comment = title;
+        entry.content = renderClipFormat(format, headline, draft);
+        entry.key = keywords;
+        entry.constant = false;
+        if (placement?.enabled) {
+            entry.position = placement.position;
+            entry.outletName = placement.position === 7 ? String(placement.outletName).trim() : '';
+            if (placement.orderMode === 'manual') entry.order = placement.orderValue;
+            if (placement.orderMode === 'reverse') entry.order = 9999;
+        }
+        const now = new Date().toISOString();
+        entry.data = { extensions: { aikobots: {
+            topical_clip: {
+                version: 2, topic: headline, keywords, source_memory_book: metadata.name,
+                last_successful_run_at: now, last_source_snapshot: [], last_message_source: null,
+            },
+            combined_clips: { version: 1, source_uids: input.sources.map(source => source.uid), combined_at: now },
+        } } };
+        if (input.format !== undefined) entry.data = withClipFormatData(entry.data, format, headline);
+        if (request.stmbJobId) entry.STMB_operationId = request.stmbJobId;
+        if (input.disableOriginals) sources.forEach(source => { source.disable = true; });
+        await request.activeSessionOperation?.assertAllowed();
+        await transaction.save(request.user, metadata.name, data, 'user');
+        return { ok: true, lorebookName: metadata.name, storage: 'user', entry };
+    });
+}
+
 router.post('/combine-clips', async (request, response) => {
     try {
-        const input = request.body;
-        // Explicit storage prevents repository fallback to a protected book.
-        if (input?.storage !== 'user' || typeof input.lorebookName !== 'string') {
-            throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
-        }
-        const context = getLorebookContext(request);
-        const headline = typeof input.title === 'string' ? input.title.trim() : '';
-        const draft = typeof input.draft === 'string' ? input.draft.trim() : '';
-        const format = input.format === undefined ? DEFAULT_CLIP_FORMAT : input.format;
-        const placement = input.entrySettings;
-        if (!context || !headline || /[\u0000-\u001F\u007F]/.test(headline)
-            || headline.includes('[STMB Clip]') || headline.includes('===') || !draft
-            || typeof input.disableOriginals !== 'boolean' || !Array.isArray(input.sources)
-            || input.sources.length < 2 || input.sources.some(source => !source || typeof source.uid !== 'string')
-            || new Set(input.sources.map(source => source.uid)).size !== input.sources.length
-            || (placement !== undefined && (placement === null || typeof placement !== 'object' || Array.isArray(placement)
-                || typeof placement.enabled !== 'boolean' || (placement.enabled && (
-                ![0, 1, 2, 3, 5, 6, 7].includes(placement.position)
-                || !['auto', 'manual', 'reverse'].includes(placement.orderMode)
-                || (placement.position === 7 && !String(placement.outletName || '').trim())
-                || (placement.orderMode === 'manual' && (!Number.isInteger(placement.orderValue) || placement.orderValue < 0 || placement.orderValue > 9999))
-            ))))) {
-            throw createStmbRequestError(400, 'StmbBadRequest', 'Invalid Clip combination request.');
-        }
-        try { validateClipFormat(format); }
-        catch { throw createStmbRequestError(400, 'StmbBadRequest', 'Invalid Clip format.'); }
-        return await withLorebookManagementTransaction(async transaction => {
-            // Recheck reserved status under the same lock as the read and save.
-            if (!getLorebookContext(request)) throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
-            const { data, metadata } = await getLorebookForManagement(request.user, context.lorebookName, false, 'user');
-            if (metadata.storage !== 'user') throw createStmbRequestError(400, 'StmbBadRequest', 'An ordinary user lorebook is required.');
-            const entries = Object.values(data.entries || {});
-            const title = `${headline} [STMB Clip]`;
-            if (entries.some(entry => String(entry.comment || '').trimEnd() === title)) {
-                throw createStmbRequestError(409, 'StmbDuplicateEntryTitle', 'A Clip with this title already exists.');
-            }
-            if (!areCombineSourcesCurrent(input.sources, entries)) {
-                throw createStmbRequestError(409, 'StmbCombineSourcesChanged', 'A selected Clip changed. Generate the draft again.');
-            }
-            const byUid = new Map(entries.map(entry => [String(entry.uid), entry]));
-            const sources = input.sources.map(source => byUid.get(source.uid));
-            const keywords = unionClipKeywords(sources);
-            const entry = createLorebookEntry(data);
-            initializeLorebookEntryDefaults(entry, { vectorized: true, selective: true, order: 100, position: 0 });
-            entry.comment = title;
-            entry.content = renderClipFormat(format, headline, draft);
-            entry.key = keywords;
-            entry.constant = false;
-            if (placement?.enabled) {
-                entry.position = placement.position;
-                entry.outletName = placement.position === 7 ? String(placement.outletName).trim() : '';
-                if (placement.orderMode === 'manual') entry.order = placement.orderValue;
-                if (placement.orderMode === 'reverse') entry.order = 9999;
-            }
-            const now = new Date().toISOString();
-            entry.data = { extensions: { aikobots: {
-                topical_clip: {
-                    version: 2, topic: headline, keywords, source_memory_book: metadata.name,
-                    last_successful_run_at: now, last_source_snapshot: [], last_message_source: null,
-                },
-                combined_clips: { version: 1, source_uids: input.sources.map(source => source.uid), combined_at: now },
-            } } };
-            if (input.format !== undefined) entry.data = withClipFormatData(entry.data, format, headline);
-            if (input.disableOriginals) sources.forEach(source => { source.disable = true; });
-            await request.activeSessionOperation?.assertAllowed();
-            await transaction.save(request.user, metadata.name, data, 'user');
-            return response.send({ ok: true, lorebookName: metadata.name, storage: 'user', entry });
-        });
+        return response.send(await combineStmbClipEntries(request));
     } catch (error) {
         return sendSanitizedStmbError(response, error, {
             logLabel: '[STMB] Clip combination failed', type: 'StmbInternalError', message: 'Failed to save combined Clip.',

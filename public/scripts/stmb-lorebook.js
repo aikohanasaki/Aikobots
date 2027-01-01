@@ -1,15 +1,17 @@
 import {
-    CHAT_SAVE_RESULT,
+    getChatSaveRevision,
+    refreshAfterStmbSave,
     chat_metadata,
     getCurrentChatId,
     name1,
     name2,
-    saveMetadata,
 } from '../script.js';
+import { bindStmbLorebook } from './stmb-api.js';
+import { buildStmbSceneContext, getStmbChatKey } from './stmb-scene.js';
 import { getContext } from './extensions.js';
 import {
     assignLorebookToChat,
-    createNewWorldInfo,
+    updateWorldInfoList,
     isReservedTemplateWorldName,
     loadWorldInfo,
     METADATA_KEY,
@@ -17,7 +19,7 @@ import {
 } from './world-info.js';
 import { showLorebookPickerPopup, showLorebookRecoveryPopup } from './stmb-popups.js';
 import { calculateLorebookStats as calculateLorebookStatsCore } from './stmb-core.js';
-import { applyStloDefaultsToLorebook } from './stlo-utils.js';
+
 import { getSanitizedFilename } from './utils.js';
 import { translate } from './i18n.js';
 
@@ -76,43 +78,22 @@ export async function suggestStmbLorebookName(template) {
 }
 
 async function autoCreateAndBindLorebook(lorebookNameTemplate, lorebookOrderDefaults = null) {
-    const originalChatId = getCurrentChatId();
+    const origin = buildStmbSceneContext();
     const originalMetadata = chat_metadata;
-    const originalContext = getContext();
+    const expectedBinding = originalMetadata[METADATA_KEY] ?? null;
+    const expectedRevision = getChatSaveRevision();
+    const current = () => originalMetadata === chat_metadata && getStmbChatKey(origin) === getStmbChatKey(buildStmbSceneContext());
     const generatedName = await generateAutoLorebookName(lorebookNameTemplate);
-    const created = lorebookOrderDefaults
-        ? await createNewWorldInfo(generatedName, { initialData: applyStloDefaultsToLorebook({ entries: {} }, lorebookOrderDefaults) })
-        : await createNewWorldInfo(generatedName);
-    if (!created) {
-        throw new Error(`Failed to create lorebook "${generatedName}"`);
-    }
-
-    const currentBeforeSave = getContext();
-    if (getCurrentChatId() !== originalChatId || chat_metadata !== originalMetadata
-        || currentBeforeSave.characterId !== originalContext.characterId
-        || currentBeforeSave.groupId !== originalContext.groupId) {
-        throw new Error('Chat changed before Memory Book binding could be saved.');
-    }
-
-    const hadBinding = Object.hasOwn(originalMetadata, METADATA_KEY);
-    const previousBinding = originalMetadata[METADATA_KEY];
-    originalMetadata[METADATA_KEY] = generatedName;
-    try {
-        const saved = await saveMetadata();
-        if (saved !== CHAT_SAVE_RESULT.SAVED) throw new Error('Memory Book binding could not be saved.');
-    } catch (error) {
-        // Restore only our pending binding, without touching a newer selection or another chat.
-        if (originalMetadata[METADATA_KEY] === generatedName) {
-            if (hadBinding) originalMetadata[METADATA_KEY] = previousBinding;
-            else delete originalMetadata[METADATA_KEY];
-        }
-        throw error;
-    }
-    const currentContext = getContext();
-    if (getCurrentChatId() === originalChatId && chat_metadata === originalMetadata
-        && currentContext.characterId === originalContext.characterId
-        && currentContext.groupId === originalContext.groupId
-        && chat_metadata[METADATA_KEY] === generatedName) {
+    const result = await bindStmbLorebook({
+        chatRef: origin.chatRef, name: generatedName, expectedBinding, expectedRevision, defaults: lorebookOrderDefaults,
+    }, current, () => {
+        if (!current() || (originalMetadata[METADATA_KEY] ?? null) !== expectedBinding) return false;
+        originalMetadata[METADATA_KEY] = generatedName;
+        return true;
+    });
+    if (current() && result.requiresChatReload) refreshAfterStmbSave(result.chat_revision);
+    await updateWorldInfoList();
+    if (current() && originalMetadata[METADATA_KEY] === generatedName) {
         document.querySelectorAll('.chat_lorebook_button').forEach(button => button.classList.add('world_set'));
     }
     return generatedName;
@@ -152,6 +133,7 @@ export async function ensureResolvedLorebookName({
     const retryText = manualMode
         ? 'After selecting a lorebook, retry memory generation.'
         : 'After selecting a lorebook in SillyTavern, retry memory generation.';
+    const origin = chat_metadata;
     const allowCreate = !manualMode && Boolean(autoCreateLorebook);
     const lockedLorebookName = manualMode ? String(getLockedManualLorebook?.() || '').trim() : '';
     let lorebookName = manualMode
@@ -181,6 +163,7 @@ export async function ensureResolvedLorebookName({
                 reason,
             });
 
+            if (origin !== chat_metadata) throw new StmbLorebookHandledError();
             if (recovery.action === 'create' && allowCreate) {
                 lorebookName = await autoCreateAndBindLorebook(lorebookNameTemplate, lorebookOrderDefaults);
                 continue;
@@ -192,7 +175,7 @@ export async function ensureResolvedLorebookName({
                         title: 'Select Lorebook',
                         emptyMessage: 'No existing lorebooks are available.',
                     });
-                    if (selected) {
+                    if (selected && origin === chat_metadata) {
                         await setManualLorebook(selected, { createContext });
                     }
                 } else {
@@ -221,6 +204,7 @@ export async function ensureResolvedLorebookName({
             reason: 'loadFailed',
         });
 
+        if (origin !== chat_metadata) throw new StmbLorebookHandledError();
         if (recovery.action === 'create' && allowCreate) {
             lorebookName = await autoCreateAndBindLorebook(lorebookNameTemplate, lorebookOrderDefaults);
             continue;
@@ -232,7 +216,7 @@ export async function ensureResolvedLorebookName({
                     title: 'Select Lorebook',
                     emptyMessage: 'No existing lorebooks are available.',
                 });
-                if (selected) {
+                if (selected && origin === chat_metadata) {
                     await setManualLorebook(selected, { createContext });
                 }
             } else {

@@ -6,13 +6,18 @@ import path from 'node:path';
 const books = new Map();
 const save = jest.fn(async (_user, name, data) => { books.set(name, structuredClone(data)); });
 jest.unstable_mockModule('../lorebook-repository.js', () => ({
-    getLorebookForManagement: async (_user, name) => ({ data: structuredClone(books.get(name)), metadata: { name, storage: 'user' } }),
-    withLorebookManagementTransaction: callback => callback({ save }),
+    getLorebookForManagement: async (_user, name) => ({ data: structuredClone(books.get(name) || { entries: {} }), metadata: { name, storage: 'user' } }),
+    withLorebookManagementTransaction: callback => callback({ save, createUser: (_user, name, data, beforeWrite) => {
+        if (books.has(name)) throw new Error('Already exists');
+        beforeWrite();
+        books.set(name, structuredClone(data));
+    } }),
     getCanonicalLorebookName: name => name,
     assertLorebookCheckoutForManagement: () => {},
 }));
 
 let service, sqlite, operations, db, file, directory, messages, input;
+jest.unstable_mockModule('../recommended-chat-template-store.js', () => ({ isReservedRecommendedTemplateSource: () => false }));
 beforeAll(async () => {
     sqlite = await import('../sqlite-manager.js');
     operations = await import('../stmb-operations.js');
@@ -41,6 +46,36 @@ function request(action, extra = {}) {
 function prepare() {
     return operations.beginStmbOperation(db, input, [{ name: 'Book', storage: 'user', count: 1 }]);
 }
+
+it.each(['resume', 'replaced', 'collision', 'reselected'])('handles a first binding with %s', async outcome => {
+    const id = '00000000-0000-4000-8000-000000000123';
+    const before = sqlite.getMessageRange(db, 0, 5);
+    const binding = request('bind', { operation_id: id, name: 'New', expectedRevision: 1, expectedBinding: null });
+    binding.user = { profile: { handle: 'test' } };
+    if (outcome === 'collision') books.set('New', { entries: {} });
+    if (outcome === 'reselected') binding.body.expectedBinding = 'Other';
+    if (outcome === 'collision' || outcome === 'reselected') {
+        await expect(service.resolveStmbOperations(binding, file)).rejects.toMatchObject({ type: 'StmbOperationConflict' });
+        expect(operations.readStmbOperations(db)).toHaveLength(0);
+        return;
+    }
+    binding.activeSessionOperation.assertAllowed = async () => {
+        if (books.has('New')) throw new Error('Interrupted');
+    };
+    await expect(service.resolveStmbOperations(binding, file)).rejects.toThrow('Interrupted');
+    expect(sqlite.getChatHeader(db).chat_metadata.world_info).toBeUndefined();
+    if (outcome === 'replaced') books.set('New', { entries: { 1: { uid: 1 } } });
+    const retry = { ...request('retry', { id }), user: binding.user };
+    if (outcome === 'replaced') {
+        await expect(service.resolveStmbOperations(retry, file)).rejects.toMatchObject({ type: 'StmbOperationConflict' });
+        expect(sqlite.getChatHeader(db).chat_metadata.world_info).toBeUndefined();
+        return;
+    }
+    await service.resolveStmbOperations(retry, file);
+    await service.resolveStmbOperations(retry, file);
+    expect(sqlite.getChatHeader(db)).toMatchObject({ chat_revision: 2, chat_metadata: { world_info: 'New' } });
+    expect(sqlite.getMessageRange(db, 0, 5)).toEqual(before);
+});
 async function commit(callback = async transaction => {
     const data = structuredClone(books.get('Book'));
     data.entries[1] = { uid: 1, content: 'Ordinary generated memory' };

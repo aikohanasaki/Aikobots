@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, it, jest } from '@jest/globals';
 
+jest.unstable_mockModule('../public/scripts/stmb-api.js', () => ({ requestStmbJob: jest.fn() }));
+
 jest.unstable_mockModule('../public/script.js', () => ({
     eventSource: { on: jest.fn() },
     event_types: { CHAT_CHANGED: 'chat_changed' },

@@ -66,7 +66,8 @@ test('memory save acknowledgements update local effects only for a known current
                 return { response: { ok: true }, responseData: data };
             },
         });
-        const save = vm.runInContext(api.slice(start, end) + '; saveStmbOperation', context);
+        const dispatch = api.slice(api.indexOf('async function dispatchStmbOperation('), api.indexOf('/** Maps recovery failures'));
+        const save = vm.runInContext(dispatch + api.slice(start, end) + '; saveStmbOperation', context);
         const result = await save('save-memory', {}, {
             isCurrent: () => dispatching || current,
             onSaved: () => { saved = true; },

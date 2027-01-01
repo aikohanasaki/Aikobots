@@ -1753,6 +1753,22 @@ export function isChatSynchronized() {
     return !recovery || (!recovery.replacement && !recovery.leaving && recovery.key !== getActiveChatRevisionKey());
 }
 
+/** Refresh a reopened source through the validated recovery path once its view is idle. */
+export function refreshAfterStmbSave(revision) {
+    const key = getActiveChatRevisionKey();
+    const check = async () => {
+        await chatRevisionOperationQueue;
+        if (!key || key !== getActiveChatRevisionKey() || revision <= getChatSaveRevision() || !isChatSynchronized()) return;
+        if (hasRecoveryWork({}) || document.querySelector('#send_textarea')?.value || recoveryDrafts({ drafts: new Set() }).length || pendingMessageUpdates
+            || independentWrites.size || reloadChatMutex.isBusy || is_group_generating || messageEditSaveInFlight) {
+            setTimeout(check, 1000);
+            return;
+        }
+        requireChatRecovery('stmb', undefined, revision);
+    };
+    void check();
+}
+
 /** Stop dispatch synchronously. UI recovery runs after the caller settles. */
 function requireChatRecovery(reason, pendingRequest, minimumRevision = 0) {
     if (!isChatSynchronized()) {
@@ -1786,6 +1802,7 @@ export function queueAcknowledgedChatRevisionRequest(requestFactory, retry = nul
         const baseRevision = retry?.baseRevision ?? getChatSaveRevision();
         const saveSessionId = getChatSaveSessionId();
         const request = retry?.request ?? requestFactory({ baseRevision, operationId, saveSessionId, chatKey });
+        if (!request) return blocked;
         if (request.requiresSync || (request.snapshotRevision !== undefined && request.snapshotRevision !== baseRevision)) {
             requireChatRecovery('rejected');
             return { ...blocked, outcome: 'rejected', baseRevision };
@@ -8046,6 +8063,12 @@ async function recoverChat(state, manual = false) {
         const version = state.version;
         const drafts = recoveryDrafts(state);
         const metadataSnapshot = JSON.stringify(chat_metadata);
+        if (!manual && state.reason === 'stmb' && (drafts.length || hasRecoveryWork(state))) {
+            recovery = null;
+            state.banner?.remove();
+            refreshAfterStmbSave(state.minimumRevision);
+            return;
+        }
         const discard = manual || state.reason === 'manual' || hasRecoveryWork(state);
         if (discard && (manual || state.reason !== 'manual')) {
             const choice = await Popup.show.confirm(t`Refresh Chat From Server`,

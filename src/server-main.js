@@ -73,6 +73,7 @@ import { refreshDefaultContentCharacterIndex } from './character-submissions.js'
 import { drainGenerationTasks } from './generation-drain.js';
 import { cleanupPromptInspectionSnapshots, startGoogleRecovery } from './endpoints/backends/chat-completions.js';
 import { cleanupStmbConsolidationReceipts } from './stmb-consolidation-commit.js';
+import { startStmbJobs } from './stmb-job-worker.js';
 import { withLorebookManagementTransaction } from './lorebook-repository.js';
 
 // Work around a node v20.0.0, v20.1.0, and v20.2.0 bug. The issue was fixed in v20.3.0.
@@ -304,6 +305,7 @@ async function preSetupTasks() {
     const pluginsDirectory = path.join(serverDirectory, 'plugins');
     const cleanupPlugins = await loadPlugins(app, pluginsDirectory);
     startGoogleRecovery();
+    startStmbJobs();
     const consoleTitle = process.title;
 
     let isExiting = false;

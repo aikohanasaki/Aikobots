@@ -2809,7 +2809,7 @@ function saveLorebookForManagementUnlocked(user, name, data, storage = 'user') {
     };
 }
 
-function createUserLorebookForManagementUnlocked(user, name, data) {
+function createUserLorebookForManagementUnlocked(user, name, data, beforeWrite = null) {
     assertLorebookSaveNameAllowed(name);
     const canonicalName = assertCanonicalName(name);
     assertLorebookData(data, canonicalName);
@@ -2817,6 +2817,7 @@ function createUserLorebookForManagementUnlocked(user, name, data) {
         throw new LorebookRepositoryError('LorebookAlreadyExists', `Lorebook "${canonicalName}" already exists.`, 409);
     }
     assertUserLorebookNameAvailable(canonicalName);
+    beforeWrite?.();
     writeUserLorebook(user.profile.handle, canonicalName, sanitizeLorebookDataForStorage(data));
     return {
         name: canonicalName,

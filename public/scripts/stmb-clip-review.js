@@ -22,8 +22,9 @@ import {
     rebuildOrdinaryClipAdditions,
     renderClipReviewReport,
 } from './stmb-clip-review-policy.js';
+import { buildReviewPrompt, buildTopicPrompt, buildMessageSource } from './stmb-clip-review-policy.js';
 import { compiledSceneToText } from './stmb-core.js';
-import { awaitStmbJobApproval, registerStmbJobExecutor } from './stmb-jobs.js';
+import { awaitStmbJobApproval, registerStmbJobExecutor, getStmbBackgroundProvider } from './stmb-jobs.js';
 import { getTemplate } from './stmb-sideprompts-manager.js';
 import { escapeHtml, withGoBackButton } from './utils.js';
 import {
@@ -61,42 +62,7 @@ function findReportEntry(lorebookData) {
         || findEntryByTitle(lorebookData, LEGACY_CLIP_REVIEW_ENTRY_TITLE);
 }
 
-function buildReviewPrompt(instructions, compiledScene, records) {
-    const promptRecords = records.map(({ uid, type, title, topic, keywords, content }) => ({ uid, type, title, topic, keywords, content }));
-    return `${instructions}
 
-=== NEW SCENE ===
-${compiledSceneToText(compiledScene)}
-
-=== EXISTING CLIPS ===
-${JSON.stringify(promptRecords, null, 2)}
-
-=== REQUIRED JSON RESPONSE ===
-${tr(`Return one JSON object that maps each Clip UID needing an update to one suggestion string.
-For an ordinary Clip, the string must be one exact excerpt copied from a single message in NEW SCENE.
-For a Topical Clip, the string must be the complete revised Clip body.
-Omit Clips that do not need an update. If no Clips need an update, return {}.
-Return only JSON. Do not return an array, Markdown fence, reason, message ID, or explanation.`, 'STMemoryBooks_ClipReview_ResponseContract')}`;
-}
-
-function buildTopicPrompt(instructions, compiledScene, records) {
-    const existing = records
-        .filter(record => record.type === 'topical')
-        .map(({ title, topic, keywords }) => ({ title, topic, keywords }));
-    return `${instructions}
-
-=== NEW SCENE ===
-${compiledSceneToText(compiledScene)}
-
-=== EXISTING TOPICAL CLIPS ===
-${JSON.stringify(existing, null, 2)}
-
-=== REQUIRED JSON RESPONSE ===
-${tr(`Return one JSON object with a "topics" array containing zero to five new Topical Clip suggestions.
-Each item must contain "topic" as a non-empty string and "keywords" as an array of activation-keyword strings.
-If no new topics are needed, return {"topics":[]}.
-Return only JSON. Do not return Markdown fences, reasons, message IDs, or explanations.`, 'STMemoryBooks_ClipSuggestions_ResponseContract')}`;
-}
 
 async function requestText(prompt, profile, signal) {
     if (typeof runtime.buildGenerateData !== 'function') throw new Error('STMB Memory Assistance generation is not configured.');
@@ -104,15 +70,7 @@ async function requestText(prompt, profile, signal) {
     return String((await generateStmbText({ generateData }, { signal }))?.text || '').trim();
 }
 
-function buildMessageSource(compiledScene) {
-    return {
-        chat_id: String(compiledScene?.metadata?.chatId || ''),
-        start: compiledScene?.metadata?.sceneStart ?? null,
-        end: compiledScene?.metadata?.sceneEnd ?? null,
-        scene_start_uuid: String(compiledScene?.metadata?.sceneStartUuid || ''),
-        scene_end_uuid: String(compiledScene?.metadata?.sceneEndUuid || ''),
-    };
-}
+
 
 async function saveReport(lorebookName, compiledScene, candidates, status, details = {}, options = {}) {
     const sceneStart = compiledScene?.metadata?.sceneStart ?? 0;
@@ -252,7 +210,7 @@ async function executeMemoryAssistanceJob(job, context) {
             context.setState('generating', { detail: tr('Review Topics', 'STMemoryBooks_ClipSuggestions_Review') });
             const topicPrompt = String(template.settings?.suggestionsPrompt || '').trim();
             if (!topicPrompt) throw new Error('The Memory Assistance topic suggestions prompt is missing.');
-            const finalPrompt = buildTopicPrompt(topicPrompt, compiledScene, records);
+            const finalPrompt = buildTopicPrompt(topicPrompt, compiledScene, records, tr);
             const allowed = await allowOversizedBatch(context, Math.ceil(finalPrompt.length / 4) + 400, threshold);
             if (allowed) {
                 topicSuggestions = parseClipSuggestionsResponse(
@@ -278,7 +236,7 @@ async function executeMemoryAssistanceJob(job, context) {
     for (const batch of batches) {
         try {
             context.setState('generating', { detail: tr('Memory Assistance', 'STMemoryBooks_ClipReview_Name') });
-            const finalPrompt = buildReviewPrompt(template.prompt, compiledScene, batch);
+            const finalPrompt = buildReviewPrompt(template.prompt, compiledScene, batch, tr);
             if (mode !== MEMORY_ASSISTANCE_MODE_AUTOMATIC
                 && !await allowOversizedBatch(context, Math.ceil(finalPrompt.length / 4) + 800, threshold)) {
                 declinedBatchCount++;
@@ -381,6 +339,27 @@ async function executeMemoryAssistanceJob(job, context) {
     if (outcome.terminalState === 'failed') {
         throw new Error(tr('A Memory Assistance batch failed.', 'STMemoryBooks_ClipReview_BatchFailed'));
     }
+}
+
+/** Capture the selected template and provider while leaving Clip text in the original book. */
+export async function prepareAssistanceSubmission(job, skipSystemMessages) {
+    const { compiledScene, mode, tokenWarningThreshold, profile } = job.payload;
+    const { sceneStartUuid, sceneEndUuid, sourceFingerprint } = compiledScene.metadata;
+    if (!sourceFingerprint || !job.sceneContext?.chatRef || getLorebookStorageForRequest(job.lorebookName) !== 'user') return null;
+    const template = await getTemplate(CLIP_REVIEW_TEMPLATE_KEY);
+    const selected = template?.settings?.overrideProfileEnabled
+        ? runtime.getProfile?.(Number(template.settings.overrideProfileIndex)) || profile : profile;
+    if (selected?.connection?.apiKey || !template) return null;
+    const provider = getStmbBackgroundProvider(await runtime.buildGenerateData([{ role: 'user', content: '' }], selected));
+    if (!provider) return null;
+    const topicPrompt = String(template.settings?.suggestionsPrompt || '').trim();
+    return {
+        type: 'memoryAssistance', provider, lorebookName: job.lorebookName, range: job.range,
+        scene: { ...job.sceneContext, skipSystemMessages }, summaryCount: 0,
+        operation: { startUuid: sceneStartUuid, endUuid: sceneEndUuid, fingerprint: sourceFingerprint },
+        profile: { name: selected?.name, promptText: mode === MEMORY_ASSISTANCE_MODE_SUGGEST ? topicPrompt : template.prompt },
+        assistance: { mode, topicPrompt, threshold: Math.max(1000, Math.trunc(Number(tokenWarningThreshold) || 50000)) },
+    };
 }
 
 /** Builds dependent Memory Assistance jobs without reading Clip content into the queue payload. */

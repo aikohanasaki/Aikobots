@@ -2563,5 +2563,10 @@
     "STMemoryBooks_Tier_mythos": "Mito",
     "STMemoryBooks_Tier_canon": "Cânone",
     "STMemoryBooks_Tier_pantheon": "Panteão",
-    "STMemoryBooks_Tier_cosmogony": "Cosmogonia"
+    "STMemoryBooks_Tier_cosmogony": "Cosmogonia",
+    "Keep this tab open until the Memory Books job finishes.": "Mantenha este separador aberto até a tarefa do Memory Books terminar.",
+    "Could not save draft.": "Não foi possível guardar o rascunho.",
+    "The lorebook changed while you were editing. Your draft has been kept.": "O livro de lore foi alterado durante a edição. O seu rascunho foi mantido.",
+    "Review": "Rever",
+    "Paused": "Em pausa"
 }

@@ -20,7 +20,7 @@ import {
     getStmbProviderTruncationCode,
     STMB_METADATA_KEY,
 } from './stmb-core.js';
-import { buildStmbSceneContext, captureStmbSceneRange, fetchStmbChatRangeInfo } from './stmb-scene.js';
+import { buildStmbSceneContext, captureStmbSceneRange, fetchStmbChatRangeInfo, getStmbChatKey } from './stmb-scene.js';
 import { resolveManualLorebookForCharacter } from './stmb-character-memory-book-locks.js';
 import { applyStmbIncomingRegex, buildSidePromptText, fetchPreviousMemories, hasCompleteSidePromptFormat } from './stmb-prompt-assembly.js';
 import {
@@ -40,7 +40,7 @@ import {
     upsertTemplate,
 } from './stmb-sideprompts-manager.js';
 import { filterAutomaticSidePromptSetItems } from './stmb-sideprompt-set-policy.js';
-import { awaitStmbJobApproval, enqueueStmbJob, registerStmbJobExecutor } from './stmb-jobs.js';
+import { awaitStmbJobApproval, enqueueStmbJob, registerStmbJobExecutor, getStmbBackgroundProvider, submitStmbJob } from './stmb-jobs.js';
 import { refreshStmbMacroCache } from './stmb-macros.js';
 import { SIDE_PROMPT_SUFFIX, buildSidePromptHistoryRequest, resolveSidePromptHistory as resolveSidePromptHistoryData } from './stmb-sideprompt-history.js';
 import {
@@ -49,6 +49,7 @@ import {
 } from './connection-profile-request.js';
 import {
     resolveAdditionalContextEntriesForKey,
+    getOrdinaryStmbContextKey,
     STMB_CONTEXT_NONE_KEY,
     STMB_CONTEXT_SOURCE_MODES,
 } from './stmb-context-settings.js';
@@ -581,7 +582,7 @@ async function runWithConcurrencyLimit(items, limit, worker) {
     return results;
 }
 
-async function runTextGeneration(prompt, settings, profile = null, signal = null, onRateLimitWait = null) {
+async function buildSidePromptGenerateData(prompt, settings, profile) {
     const { generateData } = await buildOpenAIGenerateData('quiet', [{ role: 'user', content: String(prompt || '') }], {});
     const profiledGenerateData = applyStmbProfileConnection(generateData, profile, {
         applyConnectionProfileSnapshot,
@@ -589,11 +590,12 @@ async function runTextGeneration(prompt, settings, profile = null, signal = null
         providerDefaults: oai_settings,
         translate,
     });
+    return applyStmbMaxTokensToGenerateData(profiledGenerateData, settings?.moduleSettings?.maxTokens);
+}
+
+async function runTextGeneration(prompt, settings, profile = null, signal = null, onRateLimitWait = null) {
     const result = await generateStmbText({
-        generateData: applyStmbMaxTokensToGenerateData(
-            profiledGenerateData,
-            settings?.moduleSettings?.maxTokens,
-        ),
+        generateData: await buildSidePromptGenerateData(prompt, settings, profile),
     }, { signal, onRateLimitWait });
     const truncationCode = getStmbProviderTruncationCode(result?.providerResponse);
     if (truncationCode) {
@@ -715,6 +717,9 @@ function getSidePromptRegenerationMetadata(template, priorContent, compiledScene
 /** Regenerates one persisted side-prompt run with the current template and settings. */
 export async function generateSidePromptFromSnapshot({
     snapshot,
+    sceneContext,
+    profile,
+    contextSettingKey = getChatContextSettingKey(),
     lorebookName,
     lorebookData,
     compiledScene,
@@ -734,7 +739,10 @@ export async function generateSidePromptFromSnapshot({
         compiledScene,
         settings,
         runtimeMacros: snapshot.runtimeMacros,
-        contextSettingKey: getChatContextSettingKey(),
+        contextSettingKey,
+        sceneContext,
+        profile,
+        profileIsSnapshot: Boolean(profile),
         signal,
         priorContentOverride: snapshot.priorContent,
     });
@@ -763,6 +771,40 @@ async function compileRange(sceneStart, sceneEnd, settings = null, options = {})
         },
     );
     return result?.compiledScene;
+}
+
+/** Capture standalone side-prompt instructions before leaving the source chat. */
+export async function prepareSidePromptSubmission(job) {
+    const { template, profile, settings, runtimeMacros, fallbackKinds, compiledScene, contextSettingKey } = job.payload;
+    const { sceneContext, lorebookName } = job;
+    const metadata = compiledScene?.metadata;
+    const contextMode = template?.settings?.additionalContext?.mode;
+    if (!metadata?.sourceFingerprint || settings?.moduleSettings?.useRegex || profile?.connection?.apiKey
+        || getLorebookStorageForRequest(lorebookName) !== 'user'
+        || getStmbChatKey(sceneContext) !== getStmbChatKey(buildStmbSceneContext())) return null;
+    const key = contextMode === STMB_CONTEXT_SOURCE_MODES.FIXED ? template.settings.additionalContext.contextSettingKey
+        : contextMode === STMB_CONTEXT_SOURCE_MODES.FOLLOW_CHAT ? contextSettingKey : '';
+    const ordinaryContextKey = await getOrdinaryStmbContextKey(key);
+    if (ordinaryContextKey === null || getStmbChatKey(sceneContext) !== getStmbChatKey(buildStmbSceneContext())) return null;
+    const title = getUnifiedSidePromptTitle(template, runtimeMacros);
+    const history = getSidePromptHistory(template, runtimeMacros, settings, sceneContext, fallbackKinds);
+    const placement = makeUpsertParamsFromLorebook(getEffectiveLorebookSettingsForTemplate(template), runtimeMacros);
+    const promptText = applySidePromptMacros(template.prompt, runtimeMacros);
+    const responseFormat = template.responseFormat ? applySidePromptMacros(template.responseFormat, runtimeMacros) : '';
+    const provider = getStmbBackgroundProvider(await buildSidePromptGenerateData('', settings, profile));
+    if (!provider) return null;
+    return {
+        type: 'sidePrompt', lorebookName, provider, ordinaryContextKey, scene: { ...sceneContext, skipSystemMessages: !settings.moduleSettings?.unhideBeforeMemory },
+        range: job.range, operation: { startUuid: metadata.sceneStartUuid, endUuid: metadata.sceneEndUuid, fingerprint: metadata.sourceFingerprint },
+        profile: { name: profile?.name, promptText }, preview: settings.moduleSettings?.showMemoryPreviews,
+        order: settings.moduleSettings?.promptBlockOrders?.sidePrompt, summaryCount: Number(template.settings?.previousMemoriesCount ?? 0),
+        sidePrompt: { title, history, placement, runtimeMacros, responseFormat, afterMemory: job.payload.trigger === 'onAfterMemory' },
+    };
+}
+
+async function submitStandaloneSidePrompt(job) {
+    const submission = await prepareSidePromptSubmission(job);
+    return submission ? submitStmbJob(submission) : enqueueStmbJob(job);
 }
 
 export async function buildQueuedSidePromptJob({
@@ -1190,7 +1232,7 @@ export async function evaluateTrackers(settings, options = {}) {
             if (jobs.length > 0) {
                 ensureSidePromptJobExecutorRegistered();
                 for (const job of jobs) {
-                    enqueueStmbJob(job);
+                    await submitStandaloneSidePrompt(job);
                 }
             }
         } catch (error) {
@@ -1352,7 +1394,7 @@ export async function runSidePrompt(rawInput, settings, options = {}) {
         });
         ensureSidePromptJobExecutorRegistered();
         for (const job of jobs) {
-            enqueueStmbJob(job);
+            await submitStandaloneSidePrompt(job);
         }
         return '';
     } catch (error) {
@@ -1497,7 +1539,7 @@ export async function runSidePromptSet(rawInput, settings, options = {}) {
         };
         let queued = 0;
         for (const [targetLorebookName, targetRunItems] of groups.entries()) {
-            enqueueStmbJob(buildQueuedSidePromptBatchJobFromItems({
+            const job = buildQueuedSidePromptBatchJobFromItems({
                 runItems: targetRunItems,
                 set,
                 lorebookName: targetLorebookName,
@@ -1509,7 +1551,15 @@ export async function runSidePromptSet(rawInput, settings, options = {}) {
                 sceneContext,
                 includeLastMsgId: true,
                 contextSettingKey,
-            }));
+            });
+            const items = [];
+            for (const template of job.payload.templates) {
+                const item = await prepareSidePromptSubmission({ ...job, payload: { ...job.payload, ...template } });
+                if (!item) break;
+                items.push(item);
+            }
+            if (items.length && items.length === job.payload.templates.length) await submitStmbJob({ type: 'sidePromptBatch', items });
+            else enqueueStmbJob(job);
             queued++;
         }
 

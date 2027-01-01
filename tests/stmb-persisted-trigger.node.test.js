@@ -70,7 +70,7 @@ test('persisted replies flush automatic checks without a full save and retain gr
         });
         vm.runInContext([
             tasks.slice(tasks.indexOf('const activeTasks')).replace(/^export /gm, ''),
-            'const jobStores = new Map();',
+            'const jobStores = new Map(); const durableJobs = [];',
             extract(jobs, 'function ensureChatStore(', 'function getLegacyRunningJob('),
             extract(jobs, 'export function hasActiveStmbJobs(', 'export function cancelActiveStmbJob('),
             extract(source, 'async function checkAutoSummaryTrigger(', 'function validateSceneMarkers('),
@@ -158,7 +158,7 @@ test('pending checks resume after the last task or job finishes without another 
         });
         vm.runInContext([
             tasks.slice(tasks.indexOf('const activeTasks')).replace(/^export /gm, ''),
-            'const jobStores = new Map(); const jobListeners = new Set(); const pendingApprovals = new Map();',
+            'const jobStores = new Map(); const durableJobs = []; const jobListeners = new Set(); const pendingApprovals = new Map();',
             extract(jobs, 'function ensureChatStore(', 'function getLegacyRunningJob('),
             extract(jobs, 'function notifyJobListeners(', 'function getCurrentChatKey('),
             extract(jobs, 'export function subscribeToStmbJobs(', 'export function enqueueStmbJob('),

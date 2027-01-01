@@ -1,4 +1,52 @@
 import { stableHashString } from './hashing.js';
+import { compiledSceneToText } from './stmb-core.js';
+
+export function buildReviewPrompt(instructions, compiledScene, records, tr = text => text) {
+    const promptRecords = records.map(({ uid, type, title, topic, keywords, content }) => ({ uid, type, title, topic, keywords, content }));
+    return `${instructions}
+
+=== NEW SCENE ===
+${compiledSceneToText(compiledScene)}
+
+=== EXISTING CLIPS ===
+${JSON.stringify(promptRecords, null, 2)}
+
+=== REQUIRED JSON RESPONSE ===
+${tr(`Return one JSON object that maps each Clip UID needing an update to one suggestion string.
+For an ordinary Clip, the string must be one exact excerpt copied from a single message in NEW SCENE.
+For a Topical Clip, the string must be the complete revised Clip body.
+Omit Clips that do not need an update. If no Clips need an update, return {}.
+Return only JSON. Do not return an array, Markdown fence, reason, message ID, or explanation.`, 'STMemoryBooks_ClipReview_ResponseContract')}`;
+}
+
+export function buildTopicPrompt(instructions, compiledScene, records, tr = text => text) {
+    const existing = records
+        .filter(record => record.type === 'topical')
+        .map(({ title, topic, keywords }) => ({ title, topic, keywords }));
+    return `${instructions}
+
+=== NEW SCENE ===
+${compiledSceneToText(compiledScene)}
+
+=== EXISTING TOPICAL CLIPS ===
+${JSON.stringify(existing, null, 2)}
+
+=== REQUIRED JSON RESPONSE ===
+${tr(`Return one JSON object with a "topics" array containing zero to five new Topical Clip suggestions.
+Each item must contain "topic" as a non-empty string and "keywords" as an array of activation-keyword strings.
+If no new topics are needed, return {"topics":[]}.
+Return only JSON. Do not return Markdown fences, reasons, message IDs, or explanations.`, 'STMemoryBooks_ClipSuggestions_ResponseContract')}`;
+}
+
+export function buildMessageSource(compiledScene) {
+    return {
+        chat_id: String(compiledScene?.metadata?.chatId || ''),
+        start: compiledScene?.metadata?.sceneStart ?? null,
+        end: compiledScene?.metadata?.sceneEnd ?? null,
+        scene_start_uuid: String(compiledScene?.metadata?.sceneStartUuid || ''),
+        scene_end_uuid: String(compiledScene?.metadata?.sceneEndUuid || ''),
+    };
+}
 
 export const CLIP_REVIEW_TEMPLATE_KEY = 'clip-review';
 export const CLIP_REVIEW_ENTRY_TITLE = 'Memory Assistance (STMB SidePrompt)';

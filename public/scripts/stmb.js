@@ -5,6 +5,7 @@ import { evaluateStmbAutoSummary } from './stmb-auto-summary-policy.js';
 import { MEMORY_REMINDER_DEFAULTS, normalizeReminderInterval, createMemoryReminderController } from './stmb-memory-reminders.js';
 import { getStmbOperations, resolveStmbOperation, prepareStmbOperation, cancelUnstartedStmbOperation, getStmbRecoveryErrorMessage, resolveStmbConsolidationRecovery } from './stmb-api.js';
 import { CHAT_SAVE_RESULT, saveMetadata, saveSettings } from '../script.js';
+import { requestStmbJob } from './stmb-api.js';
 import {
     applyChunkedChatPayload,
     chat,
@@ -21,6 +22,7 @@ import {
     name1,
     name2,
     reloadCurrentChat,
+    refreshAfterStmbSave,
     renderMessageWindow,
     scrollChatElementIntoView,
     scrollChatToBottom,
@@ -125,6 +127,7 @@ import {
     resolveConsolidationCandidateKeywords,
     resolveSelectedSummarySourceEntries,
 } from './stmb-summary.js';
+import { stableHashString } from './hashing.js';
 import { buildConsolidationWorkItemPrompt } from './stmb-consolidation-work-item-policy.js';
 import { buildStmbGroupStloReconciliationTargets } from './stmb-group-stlo-policy.js';
 import {
@@ -141,6 +144,7 @@ import {
 } from './stmb-regeneration.js';
 import {
     buildQueuedAfterMemorySidePromptJobs,
+    prepareSidePromptSubmission,
     evaluateTrackers,
     firstRunInitSidePrompts,
     generateSidePromptFromSnapshot,
@@ -235,6 +239,7 @@ import {
 } from './connection-profile-request.js';
 import {
     configureStmbClipRuntime,
+    reviewDurableClip,
     compactStmbEntry,
     hideFloatingClipButton,
     initializeFloatingClipButton,
@@ -245,6 +250,7 @@ import {
 } from './stmb-clips.js';
 import {
     buildQueuedMemoryAssistanceJobs,
+    prepareAssistanceSubmission,
     configureStmbClipReviewRuntime,
     showClipReviewSuggestionsPopup,
 } from './stmb-clip-review.js';
@@ -257,6 +263,11 @@ import {
     initStmbJobsUi,
     registerStmbJobExecutor,
     respondToStmbJobApproval,
+    openStmbJobReview,
+    refreshStmbJobs,
+    getStmbBackgroundProvider,
+    submitStmbJob,
+    actOnStmbJob,
     subscribeToStmbJobs,
     updateStmbJobsForLorebookReference,
 } from './stmb-jobs.js';
@@ -264,6 +275,7 @@ import {
     buildAdditionalContextSourceOptionsHtml,
     readAdditionalContextSourceSetting,
     resolveAdditionalContextEntriesForKey,
+    getOrdinaryStmbContextKey,
     showStmbContextSettingsPopup,
     STMB_CONTEXT_NONE_KEY,
 } from './stmb-context-settings.js';
@@ -379,6 +391,7 @@ function getClientPlannerJobKind(job = {}) {
     const approvalKind = String(job?.approvalRequest?.kind || '');
     const state = String(job?.state || '');
 
+    if (['regenerationApproval', 'compactionApproval', 'topicalClipApproval'].includes(approvalKind)) return approvalKind;
     if (approvalKind === 'memoryApproval' || approvalKind === 'sidePromptApproval' || approvalKind === 'consolidationApproval'
         || approvalKind === 'memoryAssistanceSelection' || approvalKind === 'memoryAssistanceTokenWarning') {
         return approvalKind;
@@ -412,6 +425,7 @@ function getClientPlannerJobKind(job = {}) {
             return 'memoryAssistance';
         case 'regeneration':
             return 'regeneration';
+        case 'combineClips':
         case 'topicalClip':
         case 'compaction':
             return type;
@@ -425,6 +439,8 @@ function mapClientJobToPlannerJob(job = {}) {
     const updatedAt = Number(job?.updatedAt || job?.finishedAt || job?.startedAt || job?.createdAt || Date.now());
     return {
         id: String(job?.id || ''),
+        durable: job.durable,
+        version: job.version,
         status: getClientPlannerJobStatus(job),
         kind: getClientPlannerJobKind(job),
         createdAt: Number(job?.createdAt || 0),
@@ -432,10 +448,10 @@ function mapClientJobToPlannerJob(job = {}) {
         updatedAt,
         clientHandledAt: Number(job?.clientHandledAt || 0),
         error: job?.error ? structuredClone(job.error) : null,
-        result: job?.result ? structuredClone(job.result) : null,
-        payload: job?.payload ? structuredClone(job.payload) : {},
-        approvalRequest: job?.approvalRequest ? structuredClone(job.approvalRequest) : null,
-        sceneContext: job?.sceneContext ? structuredClone(job.sceneContext) : null,
+        result: job.result,
+        payload: job.payload,
+        approvalRequest: job.approvalRequest,
+        sceneContext: job.sceneContext,
     };
 }
 
@@ -1173,26 +1189,33 @@ async function applyPlannerReloadPayload(payload = null) {
     return plannerChatReloadPromise;
 }
 
+/** Keep polling while a server-owned Clip is active, including after the source changes. */
+export function pollStmbJobs() {
+    ensurePlannerStatusPolling();
+    void pollCurrentChatPlannerState();
+}
+
 async function pollCurrentChatPlannerState() {
     try {
         const sceneContext = buildStmbSceneContext();
+        await refreshStmbJobs().catch(() => {});
+        if (sceneContext.chatId && !isSceneContextCurrent(sceneContext)) return;
         const plannerState = await listStmbPlannerJobs();
         const jobs = Array.isArray(plannerState?.jobs) ? plannerState.jobs : [];
         latestPlannerJobs = jobs;
         pruneDismissedPlannerNotifications(jobs);
         renderPlannerStatusUi();
-        const handledApproval = await handlePlannerApprovalRequests(jobs);
-        const currentPlannerState = handledApproval ? await listStmbPlannerJobs() : plannerState;
-        const currentJobs = Array.isArray(currentPlannerState?.jobs) ? currentPlannerState.jobs : [];
+        pruneHandledPlannerTerminalJobs();
+        const currentJobs = jobs;
         await refreshPlannerEffectsFromJobs(currentJobs);
         latestPlannerJobs = currentJobs;
         pruneDismissedPlannerNotifications(currentJobs);
         renderPlannerStatusUi();
-        const hasActiveJobs = currentJobs.some(job => ['pending', 'running', 'awaiting_approval'].includes(String(job?.status || '')));
+        const hasActiveJobs = currentJobs.some(isPlannerJobActive);
         const hasRecentTerminal = currentJobs.some(job => ['completed', 'failed', 'canceled', 'rejected', 'skipped'].includes(String(job?.status || '')) && Number(job?.updatedAt || 0) > (Date.now() - 15_000));
         if (hasActiveJobs || hasRecentTerminal) {
             ensurePlannerStatusPolling();
-            await syncCurrentChatPlannerState(sceneContext);
+            if (sceneContext.chatId) await syncCurrentChatPlannerState(sceneContext);
         } else {
             stopPlannerStatusPolling();
         }
@@ -1385,7 +1408,7 @@ function buildMemoryApprovalRequest(memoryObject, compiledScene, range, profile)
 
 function isPlannerApprovalJob(job = {}) {
     return String(job?.status || '') === 'awaiting_approval'
-        && ['memoryApproval', 'sidePromptApproval', 'consolidationApproval', 'memoryAssistanceSelection', 'memoryAssistanceTokenWarning'].includes(String(job?.kind || ''))
+        && ['memoryApproval', 'sidePromptApproval', 'consolidationApproval', 'memoryAssistanceSelection', 'memoryAssistanceTokenWarning', 'regenerationApproval', 'compactionApproval', 'topicalClipApproval'].includes(String(job?.kind || ''))
         && job?.approvalRequest
         && typeof job.approvalRequest === 'object';
 }
@@ -1406,9 +1429,33 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
 
     handledPlannerApprovalPrompts.set(jobId, updatedAt || Date.now());
     activePlannerApprovalPrompts.add(jobId);
-    const approvalRequest = job.approvalRequest;
+    let approvalRequest = job.approvalRequest;
 
     try {
+        if (job.durable) {
+            const review = await requestStmbJob('get', { id: jobId });
+            job.version = review.version;
+            approvalRequest = review;
+            if (job.kind === 'topicalClipApproval') return await reviewDurableClip(job, review);
+            if (job.kind === 'regenerationApproval') {
+                const result = await showRegenerationReviewPopup({
+                    originalEntry: review.entry, generatedTitle: review.memory.title, generatedContent: review.memory.content,
+                    generatedKeywords: review.memory.keywords,
+                    formatTitle: title => formatMemoryTitle(review.titleFormat, { ...review.sceneData, title,
+                        sceneRange: `${review.sceneData.sceneStart}-${review.sceneData.sceneEnd}` }, review.sequenceNumber),
+                    saveDraft: async memory => {
+                        const saved = await actOnStmbJob(job, 'draft', memory);
+                        job.version = saved.version;
+                    },
+                });
+                if (result.action !== 'replace') return false;
+                await actOnStmbJob(job, 'approve', result);
+                return true;
+            }
+        }
+        if (['regenerationApproval', 'compactionApproval', 'topicalClipApproval'].includes(job.kind)) {
+            return await openStmbJobReview(jobId);
+        }
         if (String(job?.kind || '') === 'memoryAssistanceTokenWarning') {
             const estimatedTokens = Math.max(0, Math.trunc(Number(approvalRequest.estimatedTokens) || 0));
             const threshold = Math.max(0, Math.trunc(Number(approvalRequest.threshold) || 0));
@@ -1421,7 +1468,9 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
                 cancelButton: translate('Cancel'),
             });
             const result = await popup.show();
-            await respondStmbPlannerApproval({ jobId, decision: result === POPUP_RESULT.AFFIRMATIVE ? 'approve' : 'reject' });
+            if (result !== POPUP_RESULT.AFFIRMATIVE) return false;
+            if (job.durable) return await actOnStmbJob(job, 'approve');
+            await respondStmbPlannerApproval({ jobId, decision: 'approve' });
             return true;
         }
 
@@ -1450,18 +1499,19 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
             });
             const result = await popup.show();
             if (result === POPUP_RESULT.CUSTOM2) {
+                if (job.durable) return await actOnStmbJob(job, 'approve', { selectAll: true });
                 await respondStmbPlannerApproval({ jobId, decision: 'approve', editedData: { selectAll: true } });
                 return true;
             }
             if (result === POPUP_RESULT.CUSTOM1) {
                 const selectedUids = getSelectedClipReviewUids(popup.dlg?.querySelectorAll('.stmb-memory-assistance-choice') || []);
                 if (selectedUids.length > 0) {
+                    if (job.durable) return await actOnStmbJob(job, 'approve', { selectedUids });
                     await respondStmbPlannerApproval({ jobId, decision: 'approve', editedData: { selectedUids } });
                     return true;
                 }
             }
-            await respondStmbPlannerApproval({ jobId, decision: 'reject' });
-            return true;
+            return false;
         }
 
         if (String(job?.kind || '') === 'consolidationApproval') {
@@ -1473,9 +1523,14 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
                 ambiguousAssignments: Boolean(approvalRequest.ambiguousAssignments),
                 lockedCount: Number(approvalRequest.lockedCount || 0),
                 pendingCount: Number(approvalRequest.pendingCount || 0),
+                saveDraft: job.durable ? async memory => {
+                    const saved = await actOnStmbJob(job, 'draft', memory);
+                    job.version = saved.version;
+                } : undefined,
             });
 
             if (previewResult?.action === 'retryAll') {
+                if (job.durable) return await actOnStmbJob(job, 'retry');
                 await respondStmbPlannerApproval({
                     jobId,
                     decision: 'retry',
@@ -1483,20 +1538,8 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
                 });
                 return true;
             }
-            if (previewResult?.action === 'cancel') {
-                await respondStmbPlannerApproval({
-                    jobId,
-                    decision: 'reject',
-                });
-                return true;
-            }
-            if (previewResult?.action !== 'apply') {
-                await respondStmbPlannerApproval({
-                    jobId,
-                    decision: 'reject',
-                });
-                return true;
-            }
+            if (previewResult?.action !== 'apply') return false;
+            if (job.durable) return await actOnStmbJob(job, 'approve', previewResult);
 
             await respondStmbPlannerApproval({
                 jobId,
@@ -1530,10 +1573,15 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
             {
                 allowRetry: approvalRequest.allowRetry !== false,
                 lockTitle: approvalRequest.lockTitle === true,
+                saveDraft: job.durable ? async memory => {
+                    const result = await actOnStmbJob(job, 'draft', memory);
+                    job.version = result.version;
+                } : undefined,
             },
         );
 
         if (previewResult?.action === 'retry') {
+            if (job.durable) return await actOnStmbJob(job, 'retry');
             await respondStmbPlannerApproval({
                 jobId,
                 decision: 'retry',
@@ -1541,13 +1589,7 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
             return true;
         }
 
-        if (previewResult?.action === 'cancel') {
-            await respondStmbPlannerApproval({
-                jobId,
-                decision: 'reject',
-            });
-            return true;
-        }
+        if (previewResult?.action !== 'edit' || !previewResult.memoryData) return false;
 
         const approvalResponse = {
             jobId,
@@ -1570,7 +1612,8 @@ async function openPlannerApprovalPopup(job = {}, { force = false } = {}) {
                 };
         }
 
-        await respondStmbPlannerApproval(approvalResponse);
+        if (job.durable) await actOnStmbJob(job, 'approve', approvalResponse.editedData);
+        else await respondStmbPlannerApproval(approvalResponse);
         return true;
     } catch (error) {
         handledPlannerApprovalPrompts.delete(jobId);
@@ -1606,25 +1649,7 @@ async function openPlannerApprovalByJobId(jobId) {
     return opened;
 }
 
-async function handlePlannerApprovalRequests(jobs = []) {
-    const now = Date.now();
-    pruneHandledPlannerTerminalJobs(now);
 
-    const pendingApprovals = (Array.isArray(jobs) ? jobs : [])
-        .filter(isPlannerApprovalJob)
-        .sort((left, right) => Number(left?.updatedAt || 0) - Number(right?.updatedAt || 0));
-
-    let handledAny = false;
-    for (const job of pendingApprovals) {
-        try {
-            handledAny = await openPlannerApprovalPopup(job) || handledAny;
-        } catch (error) {
-            console.warn('STMB planner approval response failed', error);
-        }
-    }
-
-    return handledAny;
-}
 
 async function acknowledgePlannerJobHandled(job) {
     const jobId = String(job?.id || '');
@@ -1658,8 +1683,16 @@ async function handlePlannerCompletedJob(job) {
     const result = job?.result && typeof job.result === 'object' ? job.result : {};
     const lorebookName = String(result?.lorebookName || job?.payload?.lorebookName || '').trim();
     const isCurrentChatJob = isPlannerJobForCurrentChat(job);
+    if (job.durable && result.type === 'consolidation') await runPostConsolidationCommitFlow({
+        created: result.created, normalizedTargetTier: result.targetTier, lorebookName, sceneContext: job.sceneContext,
+    });
+    if (job.durable && isCurrentChatJob && result.type === 'memory') refreshAfterStmbSave(result.chat_revision);
+    if (job.durable && result.type === 'memory') await maybePromptAutoConsolidation(1, { sceneContext: job.sceneContext, lorebookName });
     if (lorebookName) {
         await refreshCachedPlannerLorebook(lorebookName);
+        for (const target of new Set(result.lorebookNames || [])) {
+            if (target !== lorebookName) await refreshCachedPlannerLorebook(target);
+        }
     }
 
     if (Array.isArray(result?.orderClampNotifications) && result.orderClampNotifications.length > 0) {
@@ -2221,6 +2254,7 @@ function getStmbSelectableLorebookNames() {
 /** Mirrors acknowledged progress before another queued chat save can run. */
 function applyStmbProgressResult(sceneContext, result) {
     if (!isSceneContextCurrent(sceneContext)) return false;
+    if (result.operation?.kind === 'binding') return false;
     const state = getStmbState(sceneContext);
     if (result.previousProgress && ((state.highestMemoryProcessed ?? null) !== result.previousProgress.highest
         || (state.highestMemoryProcessedManuallySet === true) !== result.previousProgress.manuallySet)) return false;
@@ -2239,14 +2273,13 @@ function applyStmbProgressResult(sceneContext, result) {
 
 /** Finishes UI effects after the server has durably applied the memory and its progress. */
 async function finishStmbSavedProgress(sceneContext, operationId, savedResult = null) {
-    if (!isSceneContextCurrent(sceneContext)) return;
     const result = savedResult || await resolveStmbOperation(sceneContext.chatRef, operationId, 'retry',
         () => isSceneContextCurrent(sceneContext), data => applyStmbProgressResult(sceneContext, data));
-    if (!isSceneContextCurrent(sceneContext)) return;
     if (result.requiresChatReload) {
-        const code = result.memorySaved ? 'StmbRecoveryViewStaleAfterSave' : 'StmbRecoveryRevisionChanged';
-        throw Object.assign(new Error(getStmbRecoveryErrorMessage({ code })), { code });
+        if (isSceneContextCurrent(sceneContext)) refreshAfterStmbSave(result.chat_revision);
+        if (!result.memorySaved && result.operation?.kind !== 'binding') throw Object.assign(new Error(getStmbRecoveryErrorMessage({ code: 'StmbRecoveryRevisionChanged' })), { code: 'StmbRecoveryRevisionChanged' });
     }
+    if (!isSceneContextCurrent(sceneContext) && result.retryRange) return;
     if (result.retryRange) {
         await initiateMemoryCreation({ range: result.retryRange, sceneContext });
         return;
@@ -2255,7 +2288,7 @@ async function finishStmbSavedProgress(sceneContext, operationId, savedResult = 
         await maybePromptAutoConsolidation(1, { sceneContext, lorebookName: result.postSaveLorebook });
         await resolveStmbOperation(sceneContext.chatRef, operationId, 'ack-effects', () => isSceneContextCurrent(sceneContext));
     }
-    refreshMemoryBoundaryUi();
+    if (isSceneContextCurrent(sceneContext)) refreshMemoryBoundaryUi();
 }
 
 /** Shows durable pending work without reading entry content into the recovery UI. */
@@ -2279,7 +2312,7 @@ export async function reviewStmbOperations({ auto = false } = {}) {
     if (!isSceneContextCurrent(origin)) return;
     refreshMemoryBoundaryUi();
     for (const operation of result.operations || []) {
-        if (auto && (['saved', 'applied'].includes(operation.state) || operation.kind === 'rollback')) {
+        if (auto && (['saved', 'applied'].includes(operation.state) || operation.kind === 'rollback' || operation.kind === 'binding')) {
             try { await finishStmbSavedProgress(origin, operation.id); continue; } catch { /* Show the conflict for review. */ }
         }
         const choice = await new Popup(DOMPurify.sanitize(`<h3>${escapeHtml(translate('Pending Memory Books operation'))}</h3><p>${escapeHtml(translate('A saved memory or rollback needs recovery. Retry to finish it, or discard to keep the current state.'))}</p>`), POPUP_TYPE.TEXT, '', {
@@ -7517,8 +7550,9 @@ function migrateVolatileStmbState(persistedState, volatileState) {
 }
 
 function getStmbState(chatScope = null) {
-    const persistedState = getPersistedStmbState();
     const volatileState = getStmbVolatileState(chatScope);
+    if (chatScope && resolveStmbStateChatKey(chatScope) !== getCurrentPlannerChatKey()) return volatileState;
+    const persistedState = getPersistedStmbState();
     if (migrateVolatileStmbState(persistedState, volatileState)) {
         saveMetadataDebounced();
     }
@@ -9025,13 +9059,7 @@ async function requestPlainTextSummaryDetailed(prompt, profile, signal, onRateLi
 
 async function requestStructuredMemory(compiledScene, profile, lorebookName, summaryCount, signal, onRateLimitWait = null, options = {}) {
     await firstRunInitSummaryPromptPresets(stmbSettings);
-    const requestSettings = {
-        ...stmbSettings,
-        moduleSettings: {
-            ...(stmbSettings.moduleSettings || {}),
-            defaultMemoryCount: normalizeMemoryContextCount(summaryCount),
-        },
-    };
+    const requestSettings = buildMemoryRequestSettings(summaryCount, options.moduleSettings);
     const worldInfo = options?.worldInfoOverride && typeof options.worldInfoOverride === 'object'
         ? options.worldInfoOverride
         : await loadWorldInfo(lorebookName) || { entries: {} };
@@ -9043,17 +9071,17 @@ async function requestStructuredMemory(compiledScene, profile, lorebookName, sum
         ? options.additionalContextEntries
         : await resolveAdditionalContextEntriesForKey(contextSettingKey);
     let promptText = buildMemoryPromptText(compiledScene, profile, worldInfo, requestSettings, additionalContextEntries);
-    if (getModuleSettings().useRegex) {
-        promptText = applySelectedRegex(promptText, getModuleSettings().selectedRegexOutgoing);
+    if (requestSettings.moduleSettings.useRegex) {
+        promptText = applySelectedRegex(promptText, requestSettings.moduleSettings.selectedRegexOutgoing);
     }
 
     if (shouldSkipStructuredOutput(profile)) {
         return await requestPlainTextMemory(promptText, profile, signal, onRateLimitWait, {
-            applyIncomingRegex: Boolean(getModuleSettings().useRegex),
+            applyIncomingRegex: Boolean(requestSettings.moduleSettings.useRegex),
         });
     }
 
-    if (!getModuleSettings().useRegex) {
+    if (!requestSettings.moduleSettings.useRegex) {
         const finalGenerateData = await buildStmbGenerateData(
             [{ role: 'user', content: promptText }],
             profile,
@@ -9481,14 +9509,14 @@ function buildMemorySceneData(compiledScene, range, settings = stmbSettings) {
 }
 
 
-function buildPostSaveHideRanges(range) {
-    const autoHideMode = String(getModuleSettings().autoHideMode || 'none').toLowerCase();
+function buildPostSaveHideRanges(range, settings = getModuleSettings()) {
+    const autoHideMode = String(settings.autoHideMode || 'none').toLowerCase();
     if (autoHideMode === 'none') {
         return [];
     }
 
-    const unhiddenCount = Number.isFinite(Number(getModuleSettings().unhiddenEntriesCount))
-        ? Math.max(0, Math.trunc(Number(getModuleSettings().unhiddenEntriesCount)))
+    const unhiddenCount = Number.isFinite(Number(settings.unhiddenEntriesCount))
+        ? Math.max(0, Math.trunc(Number(settings.unhiddenEntriesCount)))
         : 2;
 
     if (autoHideMode === 'all') {
@@ -10154,6 +10182,10 @@ async function maybePromptAutoConsolidation(minTargetTier, options = {}) {
             const eligibleCount = filterStmbMemoryRole(groups.get(sourceTier) || [], 'group', shared).length;
             if (eligibleCount < requiredMin) continue;
 
+            if (sceneContext && !isSceneContextCurrent(sceneContext)) {
+                queueDeferredPostSaveEffects(sceneContext, { autoConsolidationChecks: [{ targetTier: minimum, lorebookName }] });
+                return;
+            }
             const state = getStmbState(sceneContext);
             const promptKey = `${targetTier}:${eligibleCount}`;
             if (state.autoConsolidationLastPromptKey === promptKey) continue;
@@ -10243,13 +10275,12 @@ async function runPostConsolidationCommitFlow({
     lorebookName,
     sceneContext = null,
 } = {}) {
-    if (sceneContext && !isSceneContextCurrent(sceneContext)) return;
     if (Number(created || 0) <= 0) {
         return;
     }
 
     const targetTier = requireSummaryTarget(normalizedTargetTier);
-    clearAutoConsolidationPromptState(targetTier, sceneContext);
+    if (!sceneContext || isSceneContextCurrent(sceneContext)) clearAutoConsolidationPromptState(targetTier, sceneContext);
     if (targetTier < MAX_SUMMARY_TIER) {
         await maybePromptAutoConsolidation(targetTier + 1, {
             sceneContext,
@@ -10268,11 +10299,11 @@ function normalizeMemoryContextCount(value) {
         : 0;
 }
 
-function buildMemoryRequestSettings(summaryCount = 0) {
+function buildMemoryRequestSettings(summaryCount = 0, moduleSettings = stmbSettings.moduleSettings) {
     return {
         ...stmbSettings,
         moduleSettings: {
-            ...(stmbSettings.moduleSettings || {}),
+            ...(moduleSettings || {}),
             defaultMemoryCount: normalizeMemoryContextCount(summaryCount),
         },
     };
@@ -10305,7 +10336,7 @@ async function runMemoryJob(job, context) {
     const payload = job?.payload || {};
     const range = job?.range || payload.range || null;
     const lorebookName = String(job?.lorebookName || payload.lorebookName || '').trim();
-    const requestSettings = buildMemoryRequestSettings(payload.summaryCount);
+    const requestSettings = buildMemoryRequestSettings(payload.summaryCount, payload.moduleSettings);
     const groupPolicy = {
         isGroupChat: job.sceneContext?.isGroupChat,
         ...(payload.groupPolicy || payload.compiledScene?.metadata?.groupPolicy),
@@ -10391,7 +10422,7 @@ async function runMemoryJob(job, context) {
     ];
     const operation = operationTargets.every(target => target.storage === 'user')
         ? { id: payload.operationId, startUuid: compiledScene.metadata.sceneStartUuid, endUuid: compiledScene.metadata.sceneEndUuid, fingerprint: compiledScene.metadata.sourceFingerprint,
-            hideRanges: buildPostSaveHideRanges(range), clearScene: !payload.keepSceneMarkers && requestSettings.moduleSettings.autoClearSceneAfterMemory === true }
+            hideRanges: buildPostSaveHideRanges(range, requestSettings.moduleSettings), clearScene: !payload.keepSceneMarkers && requestSettings.moduleSettings.autoClearSceneAfterMemory === true }
         : undefined;
 
     if (payload.source === 'catchup') {
@@ -10461,6 +10492,7 @@ async function runMemoryJob(job, context) {
             }),
             {
                 additionalContextEntries: payload.additionalContextEntries,
+                moduleSettings: requestSettings.moduleSettings,
                 contextSettingKey: jobContextSettingKey,
             },
         );
@@ -10567,17 +10599,21 @@ function createMemoryJobId() {
 
 async function executeMemoryCreationFromRange(range, options = {}) {
     assertRangeWithinCurrentChat(range);
-    const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), options.sceneContext || buildStmbSceneContext());
-    const lorebookName = await ensureLorebookName();
     const sceneContext = options.sceneContext || buildStmbSceneContext();
+    const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), sceneContext);
+    const contextSettingKey = getChatContextSettingKey();
+    const narratorMode = isCurrentNarratorModeActive(sceneContext);
+    const lorebookName = await ensureLorebookName();
+    if (!isSceneContextCurrent(sceneContext)) return null;
     let sceneCapture;
     try {
         sceneCapture = options.sceneCapture || await captureStmbSceneRange(range, {
             skipSystemMessages: !getModuleSettings().unhideBeforeMemory,
             sceneContext,
-            collectNarratorCast: isCurrentNarratorModeActive(sceneContext),
+            collectNarratorCast: narratorMode,
         });
     } catch (error) {
+        if (!isSceneContextCurrent(sceneContext)) return null;
         const visibilityStats = getSceneMessageVisibilityStats(chat, range.sceneStart, range.sceneEnd);
         const selectedSceneOnlyContainsHiddenMessages = !getModuleSettings().unhideBeforeMemory
             && visibilityStats.hiddenMessageCount > 0
@@ -10614,11 +10650,13 @@ async function executeMemoryCreationFromRange(range, options = {}) {
         }
     }
 
+    if (!isSceneContextCurrent(sceneContext)) return null;
     const effectiveSettings = await showAndGetMemorySettings(compiledScene, range, lorebookName, options.profileIndex ?? null);
     if (!effectiveSettings) {
         return null;
     }
     const queuedProfile = await snapshotStmbProfileConnection(effectiveSettings.profileSettings);
+    if (!isSceneContextCurrent(sceneContext)) return null;
     applyStmbGroupPolicy(queuedProfile, compiledScene, groupPolicy);
     let multiCharacterSnapshot = null;
     if (sceneContext.isGroupChat) {
@@ -10632,8 +10670,8 @@ async function executeMemoryCreationFromRange(range, options = {}) {
         if (!multiCharacterSnapshot) return null;
     }
     ensureStmbJobExecutorsRegistered();
+    if (!isSceneContextCurrent(sceneContext)) return null;
     const memoryJobId = createMemoryJobId();
-    const contextSettingKey = getChatContextSettingKey();
     const requestSettings = buildMemoryRequestSettings(effectiveSettings.summaryCount);
     let afterMemoryJobs = [];
     try {
@@ -10662,6 +10700,57 @@ async function executeMemoryCreationFromRange(range, options = {}) {
         sceneContext,
     });
     const memoryAssistanceLorebookNames = memoryAssistanceJobs.map(job => job.lorebookName);
+    const settings = requestSettings.moduleSettings;
+    const ordinaryContextKey = !settings.useRegex && await getOrdinaryStmbContextKey(contextSettingKey);
+    if (memoryAssistanceLorebookCandidates.every(name => getLorebookStorageForRequest(name) === 'user')
+        && ordinaryContextKey !== null && !settings.useRegex && getLorebookStorageForRequest(lorebookName) === 'user') {
+        const provider = await buildStmbGenerateData([{ role: 'user', content: '' }], queuedProfile);
+        const transport = getStmbBackgroundProvider(provider);
+        if (transport && !queuedProfile.connection?.apiKey) {
+            const id = createAikobotsUuid();
+            const { sceneStartUuid, sceneEndUuid, sourceFingerprint } = compiledScene.metadata;
+            const profile = Object.fromEntries(['name', 'promptText', 'titleFormat', 'constVectMode', 'position', 'outletName', 'orderMode',
+                'orderValue', 'reverseStart', 'preventRecursion', 'delayUntilRecursion', 'ignoreBudget', 'skipStructuredOutput',
+                'useGroupSpecificPrompts', 'characterPromptText', 'groupPromptText'].map(key => [key, queuedProfile[key]]));
+
+            const routing = multiCharacterSnapshot ? {
+                mode: multiCharacterSnapshot.mode,
+                characterFilterNames: multiCharacterSnapshot.characterFilterNames || [],
+                participantIds: multiCharacterSnapshot.participantIds || [],
+                presentCharacterNames: compiledScene.metadata.presentCharacterNames || [],
+                targets: buildManualGroupCopyTargets(multiCharacterSnapshot, lorebookName).map(target => ({
+                    lorebookName: target.lorebookName, characterFilterNames: target.characterFilterNames || [],
+                    narratorOwnerIds: target.ownerIds || [], characterName: target.members.length === 1 ? target.members[0].name : '',
+                })),
+            } : undefined;
+            const submission = {
+                id, profile, provider: transport, range, lorebookName, routing, ordinaryContextKey,
+                characterAware: groupPolicy.characterAware,
+                scene: { ...sceneContext, skipSystemMessages: !settings.unhideBeforeMemory },
+                operation: { startUuid: sceneStartUuid, endUuid: sceneEndUuid, fingerprint: sourceFingerprint,
+                    hideRanges: buildPostSaveHideRanges(range, settings), clearScene: !options.keepSceneMarkers && settings.autoClearSceneAfterMemory === true },
+                preview: settings.showMemoryPreviews, summaryCount: effectiveSettings.summaryCount,
+                order: settings.promptBlockOrders?.summary, allowOverlap: settings.allowSceneOverlap,
+            };
+            const followUps = [];
+            for (const job of afterMemoryJobs) {
+                const next = await prepareSidePromptSubmission(job);
+                if (!next) break;
+                followUps.push({ ...next, id: createAikobotsUuid() });
+            }
+            for (const job of memoryAssistanceJobs) {
+                const next = await prepareAssistanceSubmission(job, !settings.unhideBeforeMemory);
+                if (!next) break;
+                followUps.push({ ...next, id: createAikobotsUuid() });
+            }
+            if (followUps.length === afterMemoryJobs.length + memoryAssistanceJobs.length) {
+                await requestStmbJob('submit', { steps: [submission, ...followUps] });
+                pollStmbJobs();
+                return { queued: true, range, lorebookName };
+            }
+        }
+    }
+
     enqueueStmbJob({
         id: memoryJobId,
         type: 'memory',
@@ -10677,6 +10766,7 @@ async function executeMemoryCreationFromRange(range, options = {}) {
             lorebookName,
             profile: queuedProfile,
             summaryCount: effectiveSettings.summaryCount,
+            moduleSettings: structuredClone(requestSettings.moduleSettings),
             contextSettingKey,
             keepSceneMarkers: Boolean(options.keepSceneMarkers),
             source: options.source || 'memory',
@@ -10723,6 +10813,7 @@ async function initiateMemoryCreation(options = {}) {
     const source = options?.source || 'memory';
     const requiresIdleQueue = Boolean(options?.requiresIdleQueue);
     const pending = await getStmbOperations(sceneContext.chatRef);
+    if (!isSceneContextCurrent(sceneContext)) return null;
     if (pending.operations?.length) {
         const jobs = getStmbJobStoreSnapshot(getStmbChatKey(sceneContext));
         const activeOperationIds = new Set([...jobs.runningJobs, ...jobs.queue].map(job => job.payload?.operationId));
@@ -10855,7 +10946,8 @@ async function buildGroupConsolidationWorkItems(primaryItem, targetTier, require
 }
 
 export async function createSummaryForTier(targetTier, options = {}) {
-    const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), buildStmbSceneContext());
+    const sceneContext = buildStmbSceneContext();
+    const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), sceneContext);
     const normalizedTargetTier = requireSummaryTarget(targetTier);
     if (hasActiveStmbTasks()) {
         throw new Error('STMB generation is already in progress');
@@ -10916,7 +11008,6 @@ export async function createSummaryForTier(targetTier, options = {}) {
     if (workItems.length === 0) return { queued: false, canceled: true };
 
     ensureStmbJobExecutorsRegistered();
-    const sceneContext = buildStmbSceneContext();
     const queuedProfile = await snapshotStmbProfileConnection(profile);
     for (const workItem of workItems) {
         const workItemPrompt = buildConsolidationWorkItemPrompt(
@@ -10926,6 +11017,34 @@ export async function createSummaryForTier(targetTier, options = {}) {
                 ? getRequiredArcPromptText(GROUP_CHAT_CONSOLIDATION_PRESET_KEY)
                 : '',
         );
+        const maxItemsPerPass = Math.max(1, Math.trunc(Number(options.maxItemsPerPass) || 15));
+        const maxPasses = Math.max(1, Math.trunc(Number(options.maxPasses) || 10));
+        const tokenTarget = Math.max(1000, Math.trunc(Number(options.tokenTarget) || (getModuleSettings().tokenWarningThreshold ?? 30000)));
+        const titleFormat = options.titleFormat?.trim() ? options.titleFormat : getDefaultSummaryTitleFormat(normalizedTargetTier);
+        if (workItems.length === 1 && !sharedRoles && !sceneContext.isGroupChat && sceneContext.chatRef?.type === 'character'
+            && !workItem.gapMarkers?.length && !queuedProfile.connection?.apiKey && getLorebookStorageForRequest(lorebookName) === 'user') {
+            const provider = getStmbBackgroundProvider(await buildStmbGenerateData([{ role: 'user', content: '' }], queuedProfile));
+            if (provider) {
+                const order = getModuleSettings().promptBlockOrders?.consolidation;
+                const previous = identifyManagedSummaryEntries(lorebookData.entries, normalizedTargetTier).at(-1);
+                const estimate = await estimateSummaryPromptTokens(buildSummaryAnalysisPrompt({
+                    briefs: buildBriefsFromEntries(sourceEntries, translate), previousSummary: previous?.content,
+                    previousOrder: parseSequenceFromTitle(previous?.comment), targetTier: normalizedTargetTier, promptText: workItemPrompt.promptText, blockOrder: order,
+                }));
+                if (estimate.total <= tokenTarget) {
+                    await submitStmbJob({
+                        type: 'consolidation', lorebookName, scene: sceneContext, provider, preview: getModuleSettings().showConsolidationPreviews,
+                        summary: {
+                            targetTier: normalizedTargetTier, titleFormat, maxItemsPerPass, maxPasses, tokenTarget, requiredMin: requiredMinimum,
+                            sources: sourceEntries.map(entry => ({ uid: entry.uid, hash: stableHashString(fingerprintLorebookEntry(entry)) })),
+                            promptText: workItemPrompt.promptText, order, disableOriginals: Boolean(options.disableOriginals),
+                            summaryEntrySettings: chosenSummaryEntrySettings, skipStructuredOutput: queuedProfile.skipStructuredOutput,
+                        },
+                    });
+                    continue;
+                }
+            }
+        }
         enqueueStmbJob({
             type: 'consolidation',
             lorebookName: workItem.lorebookName,
@@ -10945,14 +11064,10 @@ export async function createSummaryForTier(targetTier, options = {}) {
                 profile: queuedProfile,
                 presetKey: workItemPrompt.presetKey,
                 promptText: workItemPrompt.promptText,
-                maxItemsPerPass: Math.max(1, Math.trunc(Number(options.maxItemsPerPass) || 15)),
-                maxPasses: Math.max(1, Math.trunc(Number(options.maxPasses) || 10)),
-                tokenTarget: Math.max(1000, Math.trunc(Number(options.tokenTarget) || (getModuleSettings().tokenWarningThreshold ?? 30000))),
+                maxItemsPerPass, maxPasses, tokenTarget,
                 disableOriginals: Boolean(options.disableOriginals),
                 summaryEntrySettings: chosenSummaryEntrySettings,
-                titleFormat: typeof options.titleFormat === 'string' && options.titleFormat.trim()
-                    ? options.titleFormat
-                    : getDefaultSummaryTitleFormat(normalizedTargetTier),
+                titleFormat,
             },
         });
     }
@@ -11519,7 +11634,18 @@ async function memoryAssistanceCommand(_, rangeText) {
             toastr.error(translate('No Memory Books were found.', 'STMemoryBooks_Compaction_NoLorebooks'), 'STMB');
             return '';
         }
-        for (const job of jobs) enqueueStmbJob(job);
+        const steps = [];
+        for (const job of jobs) {
+            const next = await prepareAssistanceSubmission(job, !moduleSettings.unhideBeforeMemory);
+            if (!next) break;
+            steps.push({ ...next, id: createAikobotsUuid() });
+        }
+        if (steps.length === jobs.length) {
+            await requestStmbJob('submit', { steps });
+            pollStmbJobs();
+        } else {
+            for (const job of jobs) enqueueStmbJob(job);
+        }
         toastr.info(translate('Memory Assistance queued.', 'STMemoryBooks_ClipReview_CommandQueued'), 'STMB');
     } catch (error) {
         if (!isStmbLorebookHandledError(error)) {
@@ -11580,8 +11706,9 @@ async function stmbCatchupCommand(namedArgs = {}) {
         const groupPolicy = captureStmbGroupPolicy(getModuleSettings(), sceneContext);
         const defaultMemoryCount = normalizeMemoryContextCount(getModuleSettings().defaultMemoryCount);
         const skipSystemMessages = !getModuleSettings().unhideBeforeMemory;
-        const queuedProfile = buildEffectiveMemoryProfile(profile, groupPolicy);
         const contextSettingKey = getChatContextSettingKey();
+        const moduleSettings = structuredClone(getModuleSettings());
+        const queuedProfile = await snapshotStmbProfileConnection(buildEffectiveMemoryProfile(profile, groupPolicy));
 
         ensureStmbJobExecutorsRegistered();
         const queuedJobs = [];
@@ -11622,6 +11749,7 @@ async function stmbCatchupCommand(namedArgs = {}) {
                     lorebookName,
                     profile: queuedProfile,
                     summaryCount: defaultMemoryCount,
+                    moduleSettings,
                     contextSettingKey,
                     keepSceneMarkers: true,
                     source: 'catchup',
@@ -11633,7 +11761,35 @@ async function stmbCatchupCommand(namedArgs = {}) {
                 },
             });
         }
-        queuedJobs.forEach(enqueueStmbJob);
+        if (!isSceneContextCurrent(sceneContext)) return '';
+        const ordinaryContextKey = !moduleSettings.useRegex && await getOrdinaryStmbContextKey(contextSettingKey);
+        const provider = !queuedProfile.connection?.apiKey && !moduleSettings.useRegex && ordinaryContextKey !== null
+            && !sceneContext.isGroupChat && !isCurrentNarratorModeActive(sceneContext)
+            && getLorebookStorageForRequest(lorebookName) === 'user' && queuedJobs.length <= 100
+            && getStmbBackgroundProvider(await buildStmbGenerateData([{ role: 'user', content: '' }], queuedProfile));
+        const steps = [];
+        if (provider) {
+            const profile = Object.fromEntries(['name', 'promptText', 'titleFormat', 'constVectMode', 'position', 'outletName', 'orderMode',
+                'orderValue', 'reverseStart', 'preventRecursion', 'delayUntilRecursion', 'ignoreBudget', 'skipStructuredOutput']
+                .map(key => [key, queuedProfile[key]]));
+            for (const { range } of queuedJobs) {
+                const { compiledScene } = await captureStmbSceneRange(range, { skipSystemMessages, sceneContext, saveFirst: false });
+                const estimated = await estimateAdvancedMemoryTokens(compiledScene, lorebookName, { profile, memoryCount: defaultMemoryCount, contextSettingKey });
+                if (estimated > tokenThreshold) break;
+                const { sceneStartUuid, sceneEndUuid, sourceFingerprint } = compiledScene.metadata;
+                steps.push({
+                    id: createAikobotsUuid(), profile, provider, range, lorebookName, ordinaryContextKey, scene: { ...sceneContext, skipSystemMessages },
+                    operation: { startUuid: sceneStartUuid, endUuid: sceneEndUuid, fingerprint: sourceFingerprint,
+                        hideRanges: buildPostSaveHideRanges(range, moduleSettings) },
+                    preview: moduleSettings.showMemoryPreviews, summaryCount: defaultMemoryCount, characterAware: groupPolicy.characterAware,
+                    order: moduleSettings.promptBlockOrders?.summary, allowOverlap: moduleSettings.allowSceneOverlap,
+                });
+            }
+        }
+        if (steps.length && steps.length === queuedJobs.length) {
+            await requestStmbJob('submit', { steps });
+            pollStmbJobs();
+        } else queuedJobs.forEach(enqueueStmbJob);
 
         toastr.info(t`STMB catch-up queued: ${chunks.length} chunk${chunks.length === 1 ? '' : 's'}.`, 'STMB');
     } catch (error) {
@@ -12085,13 +12241,14 @@ async function showGroupRegenerationScopePopup(linkedEntries) {
     return 'cancel';
 }
 
-async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eligibility, task, options = {}) {
-    const sceneContext = buildStmbSceneContext();
+async function prepareBaseRegeneration(lorebookName, entry, eligibility, task, options = {}) {
+    const sceneContext = task.job.sceneContext;
+    const source = task.job.payload;
     if (!isRegenerationSourceChatCurrent(
         entry,
         lorebookName,
         sceneContext.chatId,
-        getCurrentRegenerationLorebookNames(),
+        new Set(source.sourceBooks),
     )) {
         throw new Error('This memory does not belong to the current chat and lorebook.');
     }
@@ -12099,7 +12256,7 @@ async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eli
     const sceneCapture = await captureStmbSceneRange(range, {
         signal: task.signal,
         saveFirst: true,
-        skipSystemMessages: !getModuleSettings().unhideBeforeMemory,
+        skipSystemMessages: !source.includeHidden,
         sceneContext,
         collectNarratorCast: Boolean(entry?.STMB_narratorOwnerIds || entry?.STMB_narratorParticipantIds),
         sceneStartUuid: entry.STMB_startUuid,
@@ -12107,7 +12264,7 @@ async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eli
     });
     const compiledScene = sceneCapture?.compiledScene;
     if (!compiledScene || !Array.isArray(compiledScene.messages) || compiledScene.messages.length === 0) {
-        if (!getModuleSettings().unhideBeforeMemory) {
+        if (!source.includeHidden) {
             await showRegenerationVisibilityGuidance();
             return null;
         }
@@ -12129,15 +12286,26 @@ async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eli
         narratorParticipantIds,
         ...(entry?.STMB_narratorOwnerIds || entry?.STMB_narratorParticipantIds ? {
             presentCharacterNames: getNarratorParticipantNames(
-                getCurrentNarratorConfig(sceneContext),
+                source.narratorConfig,
                 narratorParticipantIds,
             ),
         } : {}),
     };
     const effectiveSettings = options.effectiveSettings
-        || await showAndGetMemorySettings(compiledScene, range, lorebookName);
+        || (!source.settingsConfirmed && isSceneContextCurrent(sceneContext)
+            ? await showAndGetMemorySettings(compiledScene, range, lorebookName)
+            : source.memorySettings);
     if (!effectiveSettings) return null;
     applyStmbGroupPolicy(effectiveSettings.profileSettings, compiledScene, options.groupPolicy);
+    return { effectiveSettings, sceneCapture, compiledScene };
+}
+
+async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eligibility, task, options = {}) {
+    const source = task.job.payload;
+    const sceneContext = task.job.sceneContext;
+    const prepared = await prepareBaseRegeneration(lorebookName, entry, eligibility, task, options);
+    if (!prepared) return null;
+    const { effectiveSettings, sceneCapture, compiledScene } = prepared;
     task.setState?.('generating', { detail: effectiveSettings.profileSettings?.name || lorebookName });
     const previous = selectPreviousRegenerationMemories(lorebookData, entry.uid, effectiveSettings.summaryCount);
     const previousWorldInfo = {
@@ -12156,7 +12324,7 @@ async function buildBaseRegenerationDraft(lorebookName, lorebookData, entry, eli
         effectiveSettings.summaryCount,
         task.signal,
         null,
-        { worldInfoOverride: previousWorldInfo },
+        { worldInfoOverride: previousWorldInfo, contextSettingKey: source.contextSettingKey },
     );
     throwIfStmbAborted(task.signal);
     const titleFormat = effectiveSettings.profileSettings?.titleFormat || stmbSettings.titleFormat || STMB_DEFAULT_TITLE_FORMAT;
@@ -12215,7 +12383,7 @@ async function buildConsolidationRegenerationDraft(lorebookData, eligibility, ta
         requiredMin: 1,
         tokenTarget: Number.MAX_SAFE_INTEGER,
         targetTier: eligibility.tier,
-    }, getChatMemoryProfile(stmbSettings, null, true), task.signal);
+    }, task.job.payload.consolidationProfile, task.signal);
     const candidates = Array.isArray(analysis?.summaryCandidates) ? analysis.summaryCandidates : [];
     if (candidates.length !== 1) {
         throw new Error('Regeneration must generate exactly one consolidation.');
@@ -12240,7 +12408,8 @@ async function buildConsolidationRegenerationDraft(lorebookData, eligibility, ta
 }
 
 async function buildSidePromptRegenerationDraft(lorebookName, lorebookData, entry, eligibility, task) {
-    const sceneContext = buildStmbSceneContext();
+    const sceneContext = task.job.sceneContext;
+    const source = task.job.payload;
     const snapshot = eligibility.snapshot;
     if (String(snapshot.chatId) !== String(sceneContext.chatId || '')) {
         throw new Error(translate('This side prompt does not belong to the current chat. Open its source chat before regenerating it.'));
@@ -12251,14 +12420,14 @@ async function buildSidePromptRegenerationDraft(lorebookName, lorebookData, entr
     }, {
         signal: task.signal,
         saveFirst: true,
-        skipSystemMessages: !getModuleSettings().unhideBeforeMemory,
+        skipSystemMessages: !source.includeHidden,
         sceneContext,
         sceneStartUuid: snapshot.sceneStartUuid,
         sceneEndUuid: snapshot.sceneEndUuid,
     });
     const compiledScene = sceneCapture?.compiledScene;
     if (!compiledScene || !Array.isArray(compiledScene.messages) || compiledScene.messages.length === 0) {
-        if (!getModuleSettings().unhideBeforeMemory) {
+        if (!source.includeHidden) {
             await showRegenerationVisibilityGuidance();
             return null;
         }
@@ -12267,6 +12436,9 @@ async function buildSidePromptRegenerationDraft(lorebookName, lorebookData, entr
     task.setState?.('generating', { detail: lorebookName });
     const content = await generateSidePromptFromSnapshot({
         snapshot,
+        sceneContext,
+        contextSettingKey: source.contextSettingKey,
+        profile: source.memorySettings.profileSettings,
         lorebookName,
         lorebookData,
         compiledScene,
@@ -12364,24 +12536,28 @@ async function executeRegenerationJob(job, context) {
             }
             effectiveSettings ||= draft.effectiveSettings || null;
             throwIfStmbAborted(context.signal);
-            context.setState('awaiting_approval', { detail: target.lorebookName });
-            const linkedEntries = targetIndex === 0 && targets.length === 1
-                ? await findLinkedManualGroupEntries(target.lorebookName, target.entry)
-                : [];
-            const review = await showRegenerationReviewPopup({
-                originalEntry: target.entry,
-                generatedTitle: draft.generatedTitle,
-                generatedContent: draft.generatedContent,
-                generatedKeywords: draft.generatedKeywords,
-                formatTitle: draft.formatTitle,
-                linkedLorebooks: linkedEntries.length > 0
-                    ? linkedEntries.map(linked => linked.lorebookName)
-                    : hasLinkedManualGroupMetadata(target.entry) && targets.length === 1
-                        ? [translate('other linked group books')]
-                        : [],
-                contentOnly: draft.contentOnly === true,
+            const linkedEntries = targetIndex === 0 && targets.length === 1 ? job.payload.availableLinkedTargets : [];
+            const approval = await awaitStmbJobApproval(context, { kind: 'regenerationApproval' }, {
+                detail: target.lorebookName,
+                review: async () => {
+                    const result = await showRegenerationReviewPopup({
+                        originalEntry: target.entry,
+                        generatedTitle: draft.generatedTitle,
+                        generatedContent: draft.generatedContent,
+                        generatedKeywords: draft.generatedKeywords,
+                        formatTitle: draft.formatTitle,
+                        linkedLorebooks: linkedEntries?.length > 0
+                            ? linkedEntries.map(linked => linked.lorebookName)
+                            : hasLinkedManualGroupMetadata(target.entry) && targets.length === 1
+                                ? [translate('other linked group books')]
+                                : [],
+                        contentOnly: draft.contentOnly === true,
+                    });
+                    return result.action === 'replace' ? result : null;
+                },
             });
-            if (review.action !== 'replace') {
+            const review = approval?.editedData;
+            if (review?.action !== 'replace') {
                 context.patch({ state: 'canceled', detail: 'Canceled in approval' });
                 return;
             }
@@ -12472,7 +12648,50 @@ async function handleLorebookEntryRegeneration(button) {
             sceneContext,
             linkedTargets,
         });
-        input.payload.groupPolicy = captureStmbGroupPolicy(getModuleSettings(), sceneContext);
+        if (!isSceneContextCurrent(sceneContext)) return;
+        const profile = buildEffectiveMemoryProfile(getChatMemoryProfile(stmbSettings));
+        Object.assign(input.payload, {
+            groupPolicy: captureStmbGroupPolicy(getModuleSettings(), sceneContext),
+            sourceBooks: [...getCurrentRegenerationLorebookNames()],
+            availableLinkedTargets: linkedEntries,
+            narratorConfig: structuredClone(getCurrentNarratorConfig(sceneContext)),
+            includeHidden: Boolean(getModuleSettings().unhideBeforeMemory),
+            contextSettingKey: getChatContextSettingKey(),
+            memorySettings: {
+                profileSettings: await snapshotStmbProfileConnection(profile),
+                summaryCount: normalizeMemoryContextCount(getModuleSettings().defaultMemoryCount),
+            },
+            consolidationProfile: await snapshotStmbProfileConnection(getChatMemoryProfile(stmbSettings, null, true)),
+        });
+        input.sceneContext = structuredClone(sceneContext);
+        if (eligibility.kind === 'memory' && !linkedEntries.length && !hasLinkedManualGroupMetadata(entry)
+            && !entry.STMB_narratorOwnerIds && !entry.STMB_narratorParticipantIds && !sceneContext.isGroupChat
+            && (!entry.STMB_chatId || entry.STMB_chatId === sceneContext.chatId) && entry.STMB_startUuid && entry.STMB_endUuid
+            && !getModuleSettings().useRegex && await getOrdinaryStmbContextKey(input.payload.contextSettingKey) !== null) {
+            const prepared = await prepareBaseRegeneration(lorebookName, entry, eligibility, { job: input }, { groupPolicy: input.payload.groupPolicy });
+            if (!prepared) return;
+            const { effectiveSettings, compiledScene, sceneCapture } = prepared;
+            const selected = effectiveSettings.profileSettings;
+            const provider = !selected.connection?.apiKey && getStmbBackgroundProvider(await buildStmbGenerateData([{ role: 'user', content: '' }], selected));
+            if (provider) {
+                const { sceneStartUuid, sceneEndUuid, sourceFingerprint } = compiledScene.metadata;
+                await submitStmbJob({
+                    type: 'regeneration', lorebookName, uid: entryUid, expectedTargetHash: hashRegenerationEntry(entry),
+                    expectedChatRevision: sceneCapture.capture.chatRevision,
+                    ordinaryContextKey: input.payload.contextSettingKey === STMB_CONTEXT_NONE_KEY ? '' : input.payload.contextSettingKey,
+                    range: { sceneStart: eligibility.sceneStart, sceneEnd: eligibility.sceneEnd },
+                    scene: { ...sceneContext, skipSystemMessages: !input.payload.includeHidden },
+                    operation: { startUuid: sceneStartUuid, endUuid: sceneEndUuid, fingerprint: sourceFingerprint },
+                    provider, profile: { name: selected.name, promptText: selected.promptText, skipStructuredOutput: selected.skipStructuredOutput,
+                        titleFormat: selected.titleFormat || stmbSettings.titleFormat || STMB_DEFAULT_TITLE_FORMAT },
+                    summaryCount: effectiveSettings.summaryCount, order: getModuleSettings().promptBlockOrders?.summary,
+                    characterAware: input.payload.groupPolicy.characterAware,
+                });
+                return;
+            }
+            input.payload.memorySettings = effectiveSettings;
+            input.payload.settingsConfirmed = true;
+        }
         enqueueStmbJob(input);
     } catch (error) {
         toastr.error(error?.message || translate('Memory regeneration failed.'), 'STMB');
@@ -12566,13 +12785,12 @@ export function initStmb() {
         refreshChatDefaultsControls(activeSettingsPopupDialog);
         getMemoryReminderController().dismiss();
         narratorGenerationSnapshot = null;
-        void reviewStmbOperations({ auto: true });
         void syncStmbRollbackPolicy().catch(() => toastr.error(translate('Memory Books rollback settings could not be saved.'), 'STMB'));
         narratorGenerationType = null;
         narratorGenerationChatKey = null;
         refreshNarratorCastDrawer();
         hideFloatingClipButton();
-        void pollCurrentChatPlannerState();
+        void pollCurrentChatPlannerState().then(() => reviewStmbOperations({ auto: true }));
         flushDeferredPostSaveEffects().catch(error => {
             console.warn('STMB deferred post-save flush failed', error);
         });
@@ -12583,6 +12801,9 @@ export function initStmb() {
         initStmbJobsUi();
     });
 
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) void pollCurrentChatPlannerState();
+    });
     eventSource.on(event_types.LOREBOOK_REFERENCES_UPDATED, handleLorebookReferencesUpdated);
     eventSource.on(event_types.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
         const renamedCharacter = getContext()?.characters?.find?.(character => character?.avatar === newAvatar);

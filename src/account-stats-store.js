@@ -10,7 +10,7 @@ let sharedStore;
 let sharedPath;
 
 /** Identifies an account across workers while keeping recreated handles separate. */
-function accountKey(profile) {
+export function accountKey(profile) {
     const created = profile.handle === DEFAULT_USER.handle ? null : profile.created;
     return createHash('sha256').update(JSON.stringify([profile.handle, created])).digest('hex');
 }

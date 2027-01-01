@@ -42,12 +42,11 @@ export async function testChatExtractor(page) {
     await page.locator('#stmb-topical-clip-topic').fill('Keep my topic');
     await page.locator('#stmb-topical-clip-keywords').fill('keep, keys');
     await page.locator('#stmb-topical-clip-include-memories').check();
-    await page.locator('#stmb-topical-clip-draft').fill('Old draft');
     await page.locator('#stmb-topical-clip-extract').click();
     assert.equal(await picker.locator('input[type=search]').inputValue(), '');
     await page.keyboard.press('Escape');
     await picker.waitFor({ state: 'detached' });
-    assert.equal(await page.locator('#stmb-topical-clip-draft').inputValue(), 'Old draft');
+    assert.equal(await page.locator('#stmb-topical-clip-topic').inputValue(), 'Keep my topic');
     await page.locator('#stmb-topical-clip-extract').click();
     await picker.locator('input[type=search]').fill('silver');
     await picker.getByText('Loaded messages: 2', { exact: true }).waitFor();
@@ -60,7 +59,6 @@ export async function testChatExtractor(page) {
     assert.equal(await page.locator('#stmb-topical-clip-topic').inputValue(), 'Keep my topic');
     assert.equal(await page.locator('#stmb-topical-clip-keywords').inputValue(), 'keep, keys');
     assert.equal(await page.locator('#stmb-topical-clip-include-memories').isChecked(), true);
-    assert.equal(await page.locator('#stmb-topical-clip-draft').inputValue(), '');
     assert.equal(await page.locator('#stmb-topical-clip-selection-count').textContent(), 'Selected messages: 1');
     assert.equal(await page.locator('#stmb-topical-clip-mode').inputValue(), 'update');
     assert.equal(await page.locator('#stmb-topical-clip-target-select').inputValue(), '0');

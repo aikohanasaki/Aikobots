@@ -83,7 +83,7 @@ test('an ambiguous tracker reports its conflict while an independent tracker is 
         reportSidePromptHistoryConflict: error => { errors.push(error.type); return true; },
         resolveSidePromptCheckpoint: () => ({ lastMsgId: -1, lastRunAt: 0 }),
         compileRange: async () => ({ metadata: { sceneEnd: 60 } }), buildSidePromptCheckpointMetadata: () => ({}),
-        buildQueuedSidePromptJob: async job => job, enqueueStmbJob: job => queued.push(job),
+        buildQueuedSidePromptJob: async job => job, submitStandaloneSidePrompt: async job => queued.push(job),
         ensureSidePromptJobExecutorRegistered() {}, throwIfStmbAborted() {},
         isStmbAbortError: () => false, isStmbLorebookHandledError: () => false,
         console: { warn: (...args) => assert.fail(String(args)) },

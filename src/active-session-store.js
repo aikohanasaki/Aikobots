@@ -91,6 +91,7 @@ function normalizeStore(data) {
     if (data.leases && typeof data.leases === 'object') {
         return {
             leases: data.leases,
+            background: data.background || {},
             operations: data.operations && typeof data.operations === 'object' ? data.operations : {},
         };
     }
@@ -230,6 +231,18 @@ async function withStoreLock(operation) {
 export const activeSessionStore = {
     ttlMs: LEASE_TTL_MS,
 
+    /** Keep unattended authorization independent of tab release and ordinary lease expiry. */
+    async withBackgroundAuthorization(handle, tabId, callback) {
+        return withStoreLock(async store => {
+            const key = getLeaseKey(handle);
+            const lease = store.leases[key];
+            if (tabId !== null && (!tabId || !isLeaseActive(lease, Date.now()) || getStoredTabSessionId(lease) !== tabId)) {
+                throw createActiveSessionError();
+            }
+            return { write: false, value: await callback(store.background?.[key] || { takeover: '', revoked: '' }) };
+        });
+    },
+
     getTabSessionId(request) {
         return normalizeTabSessionId(request.headers[TAB_SESSION_HEADER]);
     },
@@ -312,6 +325,11 @@ export const activeSessionStore = {
         return await withStoreLock(async (store) => {
             const now = Date.now();
             const key = getLeaseKey(userHandle);
+            const previous = store.leases[key];
+            if (isLeaseActive(previous, now) && getStoredTabSessionId(previous) !== normalizedSessionId) {
+                store.background ||= {};
+                store.background[key] = { ...store.background[key], takeover: randomUUID() };
+            }
             store.leases[key] = createLease(userHandle, normalizedSessionId, metadata, now);
             for (const operation of Object.values(store.operations || {})) {
                 if (operation?.userHandle === userHandle && getStoredTabSessionId(operation) !== normalizedSessionId && !operation.cancelledAt) {
@@ -413,6 +431,8 @@ export const activeSessionStore = {
             const now = Date.now();
             const key = getLeaseKey(userHandle);
             const released = Boolean(store.leases[key]);
+            store.background ||= {};
+            store.background[key] = { revoked: randomUUID() };
             let cancelled = 0;
 
             delete store.leases[key];
@@ -425,7 +445,7 @@ export const activeSessionStore = {
             }
 
             return {
-                write: released || cancelled > 0,
+                write: true,
                 value: { released, cancelled },
             };
         });

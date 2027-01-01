@@ -299,7 +299,7 @@ function buildLocalCompiledScene(range, { skipSystemMessages = true, allowPartia
 }
 
 async function saveChatIfNeeded(saveFirst = true, sceneContext = null) {
-    if (saveFirst !== false) {
+    if (saveFirst !== false && isCurrentSceneContext(sceneContext)) {
         const chatKey = incrementSuppressedPassiveFlush(sceneContext || buildStmbSceneContext());
         try {
             const saveResult = await saveChatConditional();

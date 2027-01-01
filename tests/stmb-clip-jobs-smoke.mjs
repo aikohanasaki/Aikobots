@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 /** Exercises clip jobs with a synthetic provider response and the smoke server's disposable book. */
 export async function testStmbClipJobs(page) {
     let requests = 0;
-    let generationGate = null;
+
     const handler = async route => {
         requests++;
-        if (generationGate) await generationGate;
+
         const text = 'Synthetic necklace facts.';
         const streaming = route.request().postDataJSON().stream;
         await route.fulfill({
@@ -33,14 +33,28 @@ export async function testStmbClipJobs(page) {
         await page.locator('#stmb-clip-template-cancel').click();
         await page.locator('#stmb-topical-clip-topic').fill('Queue Smoke');
         await page.locator('#stmb-topical-clip-generate').click();
-        await page.waitForFunction(() => document.querySelector('#stmb-topical-clip-draft')?.value === 'Synthetic necklace facts.');
-        assert.equal(await page.locator('#stmb-topical-clip-save').isEnabled(), true);
-        assert.equal(await page.locator('#stmb-jobs-rows .stmb-jobs-row').count(), 0);
+        const openReview = async () => {
+            await page.locator('#stmb-jobs-rows [data-action="open-approval"]').waitFor({ state: 'attached' });
+            await page.locator('#stmb-jobs-topbar-button').evaluate(element => element.click());
+        };
+        await openReview();
+        assert.equal(await page.locator('#stmb-topical-clip-draft').inputValue(), 'Synthetic necklace facts.');
+        await page.keyboard.press('Escape');
+        await page.locator('#stmb-jobs-rows [data-action="open-approval"]').waitFor({ state: 'attached' });
+        await page.locator('#stmb-jobs-rows [data-action="open-approval"]').evaluate(element => element.querySelector('[data-action="cancel"]')?.click());
+        await page.locator('#stmb-jobs-rows [data-action="open-approval"]').waitFor({ state: 'detached' });
         assert.equal(requests, 1);
+        await page.locator('#top_chat_bar_search').evaluate(element => element.click());
+        await picker.locator('input[type=search]').fill('necklace');
+        await picker.getByText('Loaded messages: 3', { exact: true }).waitFor();
+        await picker.getByRole('button', { name: 'Select loaded results', exact: true }).click();
+        await picker.getByRole('button', { name: 'Topical Clip', exact: true }).click();
+        await page.locator('#stmb-topical-clip-lorebook-select').selectOption({ label: 'Extractor Smoke' }, { force: true });
+        await page.locator('#stmb-topical-clip-topic').fill('Queue Smoke');
 
         const saved = page.waitForResponse(response => response.url().endsWith('/api/stmb/create-entry'));
         await page.locator('#stmb-topical-clip-generate-auto-accept').click();
-        await page.locator('#stmb-topical-clip-draft').waitFor({ state: 'detached' });
+        await page.locator('#stmb-topical-clip-topic').waitFor({ state: 'detached' });
         assert.equal((await saved).ok(), true);
         await page.waitForFunction(() => [...document.querySelectorAll('#stmb-jobs-rows .stmb-jobs-row')].some(row => row.textContent.includes('Topical Clip') && row.textContent.includes('Completed')));
         assert.equal(requests, 2);
@@ -50,9 +64,10 @@ export async function testStmbClipJobs(page) {
         await page.locator('#stmb-compaction-lorebook-select').selectOption({ label: 'Extractor Smoke' }, { force: true });
         const entry = page.locator('tr[data-entry-uid]').filter({ hasText: 'Queue Smoke' });
         await entry.locator('.stmb-review-entry-action').click();
+        await openReview();
         await page.locator('#stmb-compact-content').waitFor();
         assert.equal(await page.locator('#stmb-compact-content').inputValue(), 'Synthetic necklace facts.');
-        await page.waitForFunction(() => [...document.querySelectorAll('#stmb-jobs-rows .stmb-jobs-row')].some(row => row.textContent.includes('Compaction') && row.textContent.includes('Draft ready')));
+        await page.waitForFunction(() => [...document.querySelectorAll('#stmb-jobs-rows .stmb-jobs-row')].some(row => row.textContent.includes('Compaction') && row.textContent.includes('Awaiting approval')));
         await page.locator('#stmb-compact-content').fill('Edited compacted facts.');
         const uid = await entry.getAttribute('data-entry-uid');
         assert.equal(await page.evaluate(async uid => {
@@ -127,30 +142,13 @@ export async function testStmbClipJobs(page) {
         assert.ok(!(await page.locator('#stmb-combine-keywords').textContent()).includes('excluded'));
         await page.locator('#stmb-combine-title').fill('Combined Smoke');
 
-        // A late provider response must not restore a draft invalidated by a title edit.
-        let releaseGeneration;
-        generationGate = new Promise(resolve => { releaseGeneration = resolve; });
-        const generating = page.waitForRequest('**/api/backends/chat-completions/generate');
-        await page.locator('#stmb-combine-generate').click();
-        await generating;
-        assert.equal(await page.locator('#stmb-combine-generate').isDisabled(), true);
-        await page.locator('#stmb-combine-title').fill('Combined Reviewed Smoke');
-        releaseGeneration();
-        generationGate = null;
-        await page.waitForFunction(() => !document.querySelector('#stmb-combine-generate').disabled);
-        assert.equal(await page.locator('#stmb-combine-draft').inputValue(), '');
-        assert.equal(await page.locator('#stmb-combine-save').isDisabled(), true);
-
+        // The queued review owns its selected sources and keeps the replacement choice.
         const generateDraft = async () => {
             await page.locator('#stmb-combine-generate').click();
-            await page.waitForFunction(() => document.querySelector('#stmb-combine-draft')?.value === 'Synthetic necklace facts.');
+            await openReview();
+            await page.locator('#stmb-combine-draft').waitFor();
+            assert.equal(await page.locator('#stmb-combine-draft').inputValue(), 'Synthetic necklace facts.');
         };
-        await generateDraft();
-        await disabledToggle.uncheck();
-        assert.equal(await page.locator('#stmb-combine-draft').inputValue(), '');
-        assert.equal(await page.locator('#stmb-combine-save').isDisabled(), true);
-        await disabledToggle.check();
-        await selectSources();
         await generateDraft();
         await page.locator('#stmb-combine-draft').fill('Reviewed combined synthetic facts.');
         assert.equal(await page.evaluate(async uid => {
@@ -161,20 +159,22 @@ export async function testStmbClipJobs(page) {
             return response.ok;
         }, ordinary.uid), true);
         const combineConflict = page.waitForResponse('**/api/stmb/combine-clips');
-        await page.locator('#stmb-combine-save').click();
+        await page.locator('dialog[open]').filter({ has: page.locator('#stmb-combine-draft') }).locator('.popup-button-ok').click();
         assert.equal((await combineConflict).status(), 409);
-        await page.waitForFunction(() => document.querySelector('#stmb-combine-status')?.textContent.includes('selected Clip changed'));
-        assert.equal(await page.locator('#stmb-combine-draft').inputValue(), 'Reviewed combined synthetic facts.');
-        assert.equal(await page.locator('#stmb-combine-save').isDisabled(), true);
-
-        await page.locator('#stmb-combine-reload').click();
+        await page.locator('#stmb-combine-draft').waitFor({ state: 'detached' });
+        await page.locator('#stmb-combine-clips-open').click();
+        await page.locator('#stmb-combine-show-disabled').check();
+        await page.locator('#stmb-combine-entry-settings-enabled').check();
+        await page.locator('#stmb-combine-entry-position').selectOption('7');
+        await page.locator('#stmb-combine-entry-outlet').fill('Notes');
+        await page.locator('#stmb-combine-entry-order-mode').selectOption('manual');
+        await page.locator('#stmb-combine-entry-order-value').fill('17');
         await selectSources();
+        await page.locator('#stmb-combine-title').fill('Combined Reviewed Smoke');
         await generateDraft();
-        await page.locator('#stmb-combine-draft').fill(' ');
-        assert.equal(await page.locator('#stmb-combine-save').isDisabled(), true);
         await page.locator('#stmb-combine-draft').fill('Reviewed combined synthetic facts.');
         const combined = page.waitForResponse('**/api/stmb/combine-clips');
-        await page.locator('#stmb-combine-save').click();
+        await page.locator('dialog[open]').filter({ has: page.locator('#stmb-combine-draft') }).locator('.popup-button-ok').click();
         const combinedResponse = await combined;
         assert.equal(combinedResponse.ok(), true);
         const output = (await combinedResponse.json()).entry;
@@ -195,7 +195,7 @@ export async function testStmbClipJobs(page) {
         await page.keyboard.press('Escape');
         await page.locator('#stmb-combine-draft').waitFor({ state: 'detached' });
         await page.keyboard.press('Escape');
-        await page.locator('#stmb-topical-clip-draft').waitFor({ state: 'detached' });
+        await page.locator('#stmb-topical-clip-topic').waitFor({ state: 'detached' });
         await page.keyboard.press('Escape');
     } finally {
         await page.unroute('**/api/backends/chat-completions/generate', handler);

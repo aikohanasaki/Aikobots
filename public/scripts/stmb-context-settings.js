@@ -5,6 +5,7 @@ import {
     deleteStmbContextSetting,
     duplicateStmbContextSetting,
     listStmbContextSettings,
+    getStmbContextSetting,
     listStmbContextSourceEntries,
     resolveStmbContextSetting,
     upsertStmbContextSetting,
@@ -166,6 +167,13 @@ function setStatus(dialog, message = '') {
     if (status) {
         status.textContent = message;
     }
+}
+
+/** Only an ordinary context reference can be attached to a server job. */
+export async function getOrdinaryStmbContextKey(key) {
+    if (!key || key === STMB_CONTEXT_NONE_KEY) return '';
+    const { setting } = await getStmbContextSetting(key);
+    return setting?.entries?.every(entry => entry.storage === 'user') ? key : null;
 }
 
 export async function resolveAdditionalContextEntriesForKey(key, options = {}) {

@@ -3,6 +3,11 @@ import { withChatSaveLock } from './chat-storage.js';
 import { getLorebookForManagement, withLorebookManagementTransaction } from './lorebook-repository.js';
 import { beginStmbOperation, readStmbOperations, writeStmbOperation, applyStmbProgress, validateStmbOperationSource, stmbOperationConflict } from './stmb-operations.js';
 import { executeStmbRollback, hashStmbRollbackState } from './stmb-rollback.js';
+import { advanceStmbRevision } from './stmb-operations.js';
+import { isValidAikobotsUuid } from '../public/scripts/chat-identities.js';
+import { applyStloDefaultsToLorebook } from '../public/scripts/stlo-utils.js';
+import { isReservedRecommendedTemplateSource } from './recommended-chat-template-store.js';
+import { randomUUID } from 'node:crypto';
 
 /** Returns the public status of an operation without exposing its internal targets. */
 export function publicStmbOperation(operation) {
@@ -14,7 +19,7 @@ export async function recoverStmbRollback(user, sqlitePath) {
     return withLorebookManagementTransaction(transaction => withChatSaveLock(sqlitePath, async () => {
         const db = await loadDb(sqlitePath);
         try {
-            for (const operation of readStmbOperations(db).filter(item => item.kind === 'rollback' && !['applied', 'discarded'].includes(item.state))) {
+            for (const operation of readStmbOperations(db, { unresolved: true }).filter(item => item.kind === 'rollback')) {
                 try { await executeStmbRollback(user, db, operation, transaction); }
                 catch {
                     operation.state = 'conflict';
@@ -32,7 +37,7 @@ export async function reconcileStmbMemory(user, db, operation) {
     let matches = true;
     let hasAttributedEntries = false;
     for (const target of operation.data.targets) {
-        const loaded = await getLorebookForManagement(user, target.name, false, target.storage);
+        const loaded = await getLorebookForManagement(user, target.name, false, target.storage, { rejectSecureShadow: Boolean(operation.data.jobId) });
         const entries = Object.values(loaded.data?.entries || {}).filter(entry => entry.STMB_operationId === operation.data.attribution);
         hasAttributedEntries ||= entries.length > 0;
         const previous = operation.data.plannedReceipts.find(receipt => receipt.name === loaded.metadata.name && receipt.storage === loaded.metadata.storage);
@@ -63,14 +68,15 @@ export async function withStmbMemoryTransaction(request, sqlitePath, callback) {
             const unique = new Map();
             const before = new Map();
             for (const target of raw) {
-                const book = await getLorebookForManagement(request.user, target.lorebookName, false, target.storage || 'user');
+                if (target.storage && target.storage !== 'user') throw stmbOperationConflict();
+                const book = await getLorebookForManagement(request.user, target.lorebookName, false, 'user', { rejectSecureShadow: Boolean(request.stmbJobId) });
                 if (book.metadata.storage !== 'user') throw stmbOperationConflict();
                 const key = `${book.metadata.storage}:${book.metadata.name}`;
                 const existing = unique.get(key);
                 unique.set(key, { name: book.metadata.name, storage: book.metadata.storage, count: (existing?.count || 0) + 1 });
                 before.set(key, new Set(Object.keys(book.data.entries || {})));
             }
-            const operation = beginStmbOperation(db, request.body.operation, [...unique.values()]);
+            const operation = beginStmbOperation(db, request.body.operation, [...unique.values()], request.stmbJobId);
             if (operation.state === 'discarded') throw stmbOperationConflict();
             if (operation.data.started || operation.state !== 'prepared') {
                 await reconcileStmbMemory(request.user, db, operation);
@@ -82,6 +88,16 @@ export async function withStmbMemoryTransaction(request, sqlitePath, callback) {
                 if (operation.state !== 'prepared') throw stmbOperationConflict();
             }
             validateStmbOperationSource(db, operation);
+            if (request.expectedBookVersions) {
+                for (const target of unique.values()) {
+                    const book = await getLorebookForManagement(request.user, target.name, false, 'user', { rejectSecureShadow: true });
+                    if (hashStmbRollbackState(book.data) !== request.expectedBookVersions[target.name]) throw stmbOperationConflict();
+                }
+            }
+            if (request.expectedBookVersion) {
+                const book = await getLorebookForManagement(request.user, request.body.lorebookName, false, 'user', { rejectSecureShadow: true });
+                if (hashStmbRollbackState(book.data) !== request.expectedBookVersion) throw stmbOperationConflict();
+            }
             const result = await callback({ ...transaction, save: async (user, name, data, storage) => {
                 const previous = before.get(`${storage}:${name}`);
                 for (const [uid, entry] of Object.entries(data.entries || {})) {
@@ -117,7 +133,7 @@ function buildStmbOperationResult(db, operation, retryRange = null) {
         clearScene: operation?.state === 'applied' && operation.data.clearSceneApplied === true,
         sceneStartBefore: operation?.data.sceneStart ?? null, sceneEndBefore: operation?.data.sceneEnd ?? null,
         postSaveLorebook: operation?.state === 'applied' && operation.data.effectsPending ? operation.data.targets?.[0]?.name : null,
-        operations: readStmbOperations(db).filter(item => !['applied', 'discarded'].includes(item.state)).map(publicStmbOperation),
+        operations: readStmbOperations(db, { unresolved: true }).map(publicStmbOperation),
     };
 }
 
@@ -128,6 +144,53 @@ function acknowledgeStmbOperation(db, request, operation, retryRange = null) {
         writeStmbOperation(db, operation);
         const result = buildStmbOperationResult(db, operation, retryRange);
         recordOperationReceipt(db, request.body.operation_id, request.body, result);
+        db.run('COMMIT');
+        return result;
+    } catch (error) { db.run('ROLLBACK'); throw error; }
+}
+
+/** Create an ordinary book and bind only the captured header. The journal proves ownership after interruption. */
+async function bindStmbLorebook(request, db, transaction, operation) {
+    const { name, expectedBinding, expectedRevision, defaults, operation_id: id } = request.body;
+    const header = getChatHeader(db);
+    if (!header || !header.chat_metadata) throw stmbOperationConflict();
+    const revision = header.chat_revision ?? 0;
+    if (!operation) {
+        if (!isValidAikobotsUuid(id) || typeof name !== 'string' || !name.trim() || name.trim() !== name
+            || !Number.isSafeInteger(expectedRevision) || expectedRevision !== revision
+            || (header.chat_metadata.world_info ?? null) !== expectedBinding
+            || readStmbOperations(db, { unresolved: true }).length) throw stmbOperationConflict();
+        const initial = applyStloDefaultsToLorebook({ entries: {}, STMB_bindingId: randomUUID() }, defaults);
+        operation = { id, kind: 'binding', state: 'prepared', data: {
+            name, expectedBinding, expectedRevision, initial, fingerprint: hashStmbRollbackState(request.body),
+        } };
+    }
+    const data = operation.data;
+    if (operation.kind !== 'binding' || operation.state !== 'prepared'
+        || revision !== data.expectedRevision || (header.chat_metadata.world_info ?? null) !== data.expectedBinding
+        || isReservedRecommendedTemplateSource(request.user.profile.handle, data.name)) throw stmbOperationConflict();
+    try {
+        const existing = await getLorebookForManagement(request.user, data.name, true, 'user', { rejectSecureShadow: true });
+        if (existing.metadata.name !== data.name) throw stmbOperationConflict();
+        if (hashStmbRollbackState(existing.data) !== hashStmbRollbackState(data.initial)) {
+            // createUser checks availability before recording intent, including for existing empty books.
+            await request.activeSessionOperation?.assertAllowed();
+            await transaction.createUser(request.user, data.name, data.initial, () => writeStmbOperation(db, operation));
+        }
+    } catch { throw stmbOperationConflict(); }
+    await request.activeSessionOperation?.assertAllowed();
+    header.chat_metadata.world_info = data.name;
+    advanceStmbRevision(header, request.body.save_session_id);
+    delete header.id;
+    delete header.order_index;
+    operation.state = 'applied';
+    operation.data.appliedRevision = header.chat_revision;
+    db.run('BEGIN IMMEDIATE');
+    try {
+        db.run('UPDATE messages SET content = ? WHERE order_index = 0', [JSON.stringify(header)]);
+        writeStmbOperation(db, operation);
+        const result = { ok: true, chat_revision: header.chat_revision, previous_revision: revision, operation: publicStmbOperation(operation) };
+        recordOperationReceipt(db, id, request.body, result);
         db.run('COMMIT');
         return result;
     } catch (error) { db.run('ROLLBACK'); throw error; }
@@ -145,20 +208,24 @@ export async function resolveStmbOperations(request, sqlitePath) {
                 if (!Array.isArray(targets) || targets.length === 0 || targets.length > 101) throw stmbOperationConflict();
                 const normalized = new Map();
                 for (const target of targets) {
-                    const book = await getLorebookForManagement(request.user, target.name, false, target.storage || 'user');
+                    if (target.storage && target.storage !== 'user') throw stmbOperationConflict();
+                    const book = await getLorebookForManagement(request.user, target.name, false, 'user', { rejectSecureShadow: Boolean(request.stmbJobId) });
                     if (book.metadata.storage !== 'user') throw stmbOperationConflict();
                     const key = `${book.metadata.storage}:${book.metadata.name}`;
                     const previous = normalized.get(key);
                     normalized.set(key, { name: book.metadata.name, storage: book.metadata.storage, count: (previous?.count || 0) + 1 });
                 }
-                const operation = beginStmbOperation(db, request.body.operation, [...normalized.values()]);
+                const operation = beginStmbOperation(db, request.body.operation, [...normalized.values()], request.stmbJobId);
                 if (operation.data.started) await reconcileStmbMemory(request.user, db, operation);
                 if (operation.state === 'conflict' || operation.state === 'discarded') throw stmbOperationConflict();
                 return { ok: true, operation: publicStmbOperation(operation) };
             }
-            const operation = readStmbOperations(db).find(item => item.id === request.body.id);
+            const lookupId = action === 'bind' ? request.body.operation_id : request.body.id;
+            const operation = lookupId ? readStmbOperations(db, { id: lookupId })[0] : null;
+            if (operation?.data.jobId && operation.data.jobId !== request.stmbJobId) throw stmbOperationConflict();
             if (action === 'cancel-unstarted') {
                 // Cancellation never removes evidence of a possible write or revives a discarded operation.
+                if (operation && operation.kind !== 'memory') throw stmbOperationConflict();
                 if (operation?.data.started) await reconcileStmbMemory(request.user, db, operation);
                 if (operation?.state === 'prepared' && !operation.data.started && operation.data.plannedReceipts.length === 0) {
                     operation.state = 'discarded';
@@ -177,9 +244,14 @@ export async function resolveStmbOperations(request, sqlitePath) {
                     throw error;
                 }
                 if (receipt) return receipt;
+                if (action === 'bind') {
+                    if (operation && operation.data.fingerprint !== hashStmbRollbackState(request.body)) throw stmbOperationConflict();
+                    return await bindStmbLorebook(request, db, transaction, operation);
+                }
                 if (!operation) throw stmbOperationConflict('StmbRecoveryOperationMissing');
             }
             if (action === 'retry') {
+                if (operation.kind === 'binding') return await bindStmbLorebook(request, db, transaction, operation);
                 if (operation.kind === 'rollback') {
                     // Rollbacks retain their broader deletion and book preconditions.
                     await executeStmbRollback(request.user, db, operation, transaction, request.body.save_session_id);

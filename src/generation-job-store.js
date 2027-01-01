@@ -85,6 +85,21 @@ function openDatabase() {
             created_at INTEGER NOT NULL,
             PRIMARY KEY (id, user_key)
         );
+        CREATE TABLE IF NOT EXISTS stmb_jobs (
+            id TEXT PRIMARY KEY, owner TEXT NOT NULL, user_key TEXT NOT NULL, handle TEXT NOT NULL,
+            chat_key TEXT NOT NULL, fingerprint TEXT NOT NULL, authorization TEXT NOT NULL,
+            input TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, lease_until INTEGER, token TEXT,
+            draft TEXT, result TEXT, resume_state TEXT, slot_type TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_stmb_owner ON stmb_jobs(owner, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_stmb_queue ON stmb_jobs(state, created_at);
+        CREATE INDEX IF NOT EXISTS idx_stmb_chat ON stmb_jobs(owner, chat_key, created_at);
+        CREATE TABLE IF NOT EXISTS stmb_job_actions (
+            job_id TEXT NOT NULL REFERENCES stmb_jobs(id) ON DELETE CASCADE,
+            action_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+            PRIMARY KEY (job_id, action_id)
+        );
     `);
     const migrate = database.transaction(() => {
         ensureGenerationJobColumn(database, 'recovery_json', 'recovery_json TEXT');
@@ -108,6 +123,11 @@ function openDatabase() {
             ON generation_jobs(state, created_at);
     `);
     return database;
+}
+
+/** Share the generation database and its WAL transaction boundaries with private MemoryBooks jobs. */
+export function openStmbJobDatabase() {
+    return openDatabase();
 }
 
 function parseJson(value, fallback = null) {
@@ -408,7 +428,7 @@ export function markGenerationJobRunning(id, userHandle) {
 /**
  * Atomically selects the next fair job and claims the requested job only when it wins.
  */
-export function claimScheduledGenerationJob(id, userHandle, limits) {
+export function claimScheduledGenerationJob(id, userHandle, limits, stmbToken = null) {
     const db = openDatabase();
     const now = Date.now();
     const userKey = getUserKey(userHandle);
@@ -424,17 +444,20 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
 
     const claim = db.transaction(() => {
         finalizeStaleGenerationJobsInTransaction(db, now - staleOwnerMs);
-        const requested = db.prepare(`
+        const requested = stmbToken ? db.prepare("SELECT id, state FROM stmb_jobs WHERE id = ? AND user_key = ? AND token = ? AND lease_until > ?")
+            .get(id, userKey, stmbToken, now) : db.prepare(`
             SELECT * FROM generation_jobs WHERE id = ? AND user_key = ?
         `).get(id, userKey);
         if (!requested || requested.state !== 'queued') {
-            return { claimed: false, job: serializeJob(requested) };
+            return { claimed: false, job: stmbToken ? null : serializeJob(requested) };
         }
 
         const runningRows = db.prepare(`
             SELECT user_key, slot_type FROM generation_jobs
             WHERE ${OCCUPIED_SLOTS}
-        `).all();
+            UNION ALL SELECT user_key, slot_type FROM stmb_jobs
+            WHERE state = 'generating' AND lease_until > ?
+        `).all(now);
         if (runningRows.length >= maxConcurrentGlobal) {
             return { claimed: false, job: serializeJob(requested) };
         }
@@ -458,8 +481,15 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
         const queuedRows = db.prepare(`
             SELECT id, user_key, created_at FROM generation_jobs
             WHERE state = 'queued'
+            UNION ALL SELECT id, user_key, created_at FROM stmb_jobs
+            WHERE state = 'queued' AND lease_until > ?
             ORDER BY created_at, id
-        `).all();
+        `).all(now);
+        const takeSlot = slot => {
+            const updated = db.prepare("UPDATE stmb_jobs SET state = 'generating', slot_type = ?, updated_at = ?, version = version + 1 WHERE id = ? AND token = ? AND state = 'queued'")
+                .run(slot, now, id, stmbToken);
+            return { claimed: updated.changes === 1 };
+        };
         const oldestQueuedByUser = new Map();
         for (const row of queuedRows) {
             if (!oldestQueuedByUser.has(row.user_key)) {
@@ -479,6 +509,7 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
             reservedWinner = candidates.find(candidate => candidate.first) || null;
         }
         if (reservedWinner?.id === id) {
+            if (stmbToken) return takeSlot('reserved');
             const updated = db.prepare(`
                 UPDATE generation_jobs SET state = 'running', slot_type = 'reserved', updated_at = ?
                 WHERE id = ? AND user_key = ? AND state = 'queued'
@@ -500,6 +531,7 @@ export function claimScheduledGenerationJob(id, userHandle, limits) {
             return { claimed: false, job: serializeJob(requested) };
         }
 
+        if (stmbToken) return takeSlot('general');
         const updated = db.prepare(`
             UPDATE generation_jobs SET state = 'running', slot_type = 'general', updated_at = ?
             WHERE id = ? AND user_key = ? AND state = 'queued'

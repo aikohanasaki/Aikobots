@@ -1,13 +1,22 @@
 import { CHAT_SAVE_RESULT, chat_metadata, flushDebouncedChatSave, getRequestHeaders, saveSettingsDebounced } from '../script.js';
 import { DOMPurify } from '../lib.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
+import { trackStmbDraft } from './stmb-popups.js';
 import { stableHashString } from './hashing.js';
 import { getCurrentLocale, translate } from './i18n.js';
+import { getStmbBackgroundProvider, submitStmbJob, actOnStmbJob } from './stmb-jobs.js';
+import { getEntryKeys, stableHashTopicalSourceEntry, snapshotTopicalSourceEntries, buildEntryDataWithTopicalMetadata,
+    extractClipInnerContent, renderTopicalClipPrompt, getClipHeadlineFromTitle, createTopicalClipRunMetadata } from './stmb-clip-prompt.js';
+export { getClipHeadlineFromTitle };
+import { buildCompactionPrompt, makeClipStartMarker, makeClipEndMarker, stripWrapperMarkerLines, normalizeTopicalClipDraftBody } from './stmb-clip-prompt.js';
+export { makeClipStartMarker, makeClipEndMarker, createClipEntryContent };
+import { appendClipBullet, createClipEntryContent, hasDuplicateBullet, appendBulletBeforeEndMarker, analyzeClipWrapper, replaceSingleWrapperHeadline,
+    convertExistingContentToWrappedContent, formatClipBullet } from './stmb-clip-prompt.js';
 import { combineStmbClips, createStmbEntry, generateStmbText, updateStmbEntryByUid } from './stmb-api.js';
 import { areCombineSourcesCurrent, buildCombineClipsPrompt, DEFAULT_COMBINE_CLIPS_PROMPT, isClipEntryTitle, isClipForCombination, snapshotCombineSource, unionClipKeywords, validateCombineClipsPrompt, visibleCombineClipSelection } from './stmb-combine-clips-policy.js';
 import { DEFAULT_CLIP_FORMAT, getClipFormatKind, readFormattedClip, renderClipFormat, validateClipFormat, withClipFormatData } from './stmb-clip-format-policy.js';
 export { isClipEntryTitle } from './stmb-combine-clips-policy.js';
-import { buildTopicalClipEntryOverrides, getTopicalClipDefaultRange, normalizeLorebookEntrySettings, compileScene, compiledSceneToText, STMB_DEFAULT_COMPACTION_PROMPT_TEMPLATE } from './stmb-core.js';
+import { buildTopicalClipEntryOverrides, getTopicalClipDefaultRange, normalizeLorebookEntrySettings, compileScene, STMB_DEFAULT_COMPACTION_PROMPT_TEMPLATE } from './stmb-core.js';
 import { buildStmbSceneContext, captureStmbSceneRange, fetchStmbChatRangeInfo, getStmbChatKey } from './stmb-scene.js';
 import { readSelectedChatMessages, showChatMessagePicker } from './chat-search.js';
 import { eventSource, event_types } from './events.js';
@@ -23,7 +32,7 @@ import { isSidePromptEntryTitle } from './stmb-sideprompts.js';
 import { escapeHtml, withGoBackButton } from './utils.js';
 import { getLorebookStorageForRequest, isReservedTemplateWorldName, loadWorldInfo, METADATA_KEY, reloadEditor, world_names, worldInfoCache } from './world-info.js';
 import { refreshStmbMacroCache } from './stmb-macros.js';
-import { enqueueStmbJob, getStmbJobStoreSnapshot, registerStmbJobExecutor, subscribeToStmbJobs } from './stmb-jobs.js';
+import { awaitStmbJobApproval, enqueueStmbJob, getStmbJobStoreSnapshot, registerStmbJobExecutor, subscribeToStmbJobs } from './stmb-jobs.js';
 
 const MODULE_NAME = 'STMB Clips';
 const CREATE_NEW_VALUE = '__stmb_create_new_clip_entry__';
@@ -95,9 +104,28 @@ let floatingClipListenersBound = false;
 let floatingClipUpdateTimer = null;
 let runtime = {};
 
+/** Review an ordinary Clip restored from the server, including from a different chat. */
+export async function reviewDurableClip(job, review) {
+    const { draft, entry, title } = review;
+    const saveDraft = async memory => {
+        const result = await actOnStmbJob(job, 'draft', memory);
+        job.version = result.version;
+    };
+    const edited = entry
+        ? await showCompactionDraftPopup(job.payload.lorebookName, { entry, saveDraft }, draft.content)
+        : await reviewClipText(job.payload.lorebookName, title, draft.content, draft.disableOriginals, saveDraft);
+    if (!edited) return false;
+    await actOnStmbJob(job, 'approve', entry ? { content: edited } : { content: edited.draft, disableOriginals: edited.disableOriginals });
+    return true;
+}
+
 /** Waits for a submitted job, including cancellation before its executor starts. */
 function queueClipJob(input) {
     const job = enqueueStmbJob(input);
+    return { job, completion: waitForClipJob(job) };
+}
+
+function waitForClipJob(job) {
     const completion = new Promise(resolve => {
         const check = () => {
             const store = getStmbJobStoreSnapshot(job.chatKey);
@@ -109,7 +137,7 @@ function queueClipJob(input) {
         const unsubscribe = subscribeToStmbJobs(check);
         check();
     });
-    return { job, completion };
+    return completion;
 }
 
 /** Uses content-free progress text and the queue's cancellation signal. */
@@ -135,9 +163,26 @@ async function executeTopicalClipJob(job, context) {
         context.signal.throwIfAborted();
         normalizedDraft = normalizeTopicalClipDraftBody(draft, payload.headline);
         if (!normalizedDraft) throw new Error();
+        const captured = { ...payload.saveContext, lorebookName: job.lorebookName };
+        if (payload.review) {
+            const approval = await awaitStmbJobApproval(context, { kind: 'topicalClipApproval' }, {
+                detail: job.lorebookName,
+                review: () => reviewClipText(job.lorebookName, payload.headline, normalizedDraft),
+            });
+            if (!approval?.editedData) return;
+            normalizedDraft = approval.editedData.draft;
+        }
+        context.signal.throwIfAborted();
         saving = true;
         context.setState('saving', { detail: '' });
-        const result = await saveTopicalClipDraft({ ...payload.saveContext, lorebookName: job.lorebookName }, normalizedDraft, { signal: context.signal });
+        let result;
+        try {
+            result = await saveTopicalClipDraft(captured, normalizedDraft, { signal: context.signal });
+        } catch (error) {
+            if (!payload.review || !['TOPICAL_CLIP_TARGET_CHANGED', 'StmbEntryContentChanged'].includes(error?.code || error?.type)) throw error;
+            if (!await confirmTopicalClipTargetChangedCreateNew()) throw error;
+            result = await saveTopicalClipDraft(captured, normalizedDraft, { forceCreateNew: true, signal: context.signal });
+        }
         context.setResult({ saved: true });
         toastr.success(result.mode === 'update' ? tr('Topical Clip entry updated.') : tr('Topical Clip saved to Memory Book.'), 'STMB');
     } catch (error) {
@@ -150,7 +195,28 @@ async function executeTopicalClipJob(job, context) {
     }
 }
 
-/** Queues only generation; review and replacement do not occupy a queue slot. */
+/** Review a generated Clip using the original destination and headline. */
+async function reviewClipText(lorebookName, headline, draft, disableOriginals, saveDraft) {
+    const popup = new Popup(DOMPurify.sanitize(`
+        <h3>${escapeHtml(lorebookName)} · ${escapeHtml(headline)}</h3>
+        <label>${escapeHtml(tr('Draft'))}<textarea id="${disableOriginals === undefined ? 'stmb-topical-clip-draft' : 'stmb-combine-draft'}" class="text_pole" rows="12">${escapeHtml(draft)}</textarea></label>
+        ${disableOriginals === undefined ? '' : `<label><input type="checkbox" ${disableOriginals ? 'checked' : ''}>${escapeHtml(tr('Disable original clips after saving'))}</label>`}
+    `), POPUP_TYPE.TEXT, '', {
+        wide: true, large: true, okButton: tr('Save'), cancelButton: tr('Close'),
+        onClosing: dialog => dialog.result !== POPUP_RESULT.AFFIRMATIVE || Boolean(dialog.dlg.querySelector('textarea')?.value.trim()),
+    });
+    const shown = popup.show();
+    const flushDraft = saveDraft && trackStmbDraft(popup, () => ({
+        content: popup.dlg.querySelector('textarea').value,
+        disableOriginals: popup.dlg.querySelector('input')?.checked,
+    }), saveDraft);
+    const result = await shown;
+    await flushDraft?.();
+    const text = popup.dlg.querySelector('textarea').value.trim();
+    return result === POPUP_RESULT.AFFIRMATIVE && text ? { draft: text, disableOriginals: popup.dlg.querySelector('input')?.checked } : null;
+}
+
+/** Generate the compacted entry and wait for an explicit review from Jobs. */
 async function executeCompactionJob(job, context) {
     const payload = job.payload;
     try {
@@ -161,15 +227,51 @@ async function executeCompactionJob(job, context) {
         context.signal.throwIfAborted();
         context.setResult({ compacted });
         context.setDetail(tr('Draft ready'));
-        // Initial callers open review after settling their loading state. Retries have no caller.
-        if (payload.reviewOnCompletion) {
-            void reviewCompactionDraft(job.lorebookName, payload, compacted);
-        }
+        const approval = await awaitStmbJobApproval(context, { kind: 'compactionApproval' }, {
+            detail: job.lorebookName,
+            review: async () => {
+                const content = await showCompactionDraftPopup(job.lorebookName, payload, compacted);
+                return content ? { content } : null;
+            },
+        });
+        if (!approval?.editedData) return;
+        context.signal.throwIfAborted();
+        await saveCompactionDraft(job.lorebookName, payload, approval.editedData.content, null, context.signal);
+        context.setResult({ saved: true });
     } catch {
         throw new Error(tr('Compaction failed.'));
     }
 }
 
+/** Keep the selected sources and replacement decision with the submitted job. */
+async function executeCombineClipsJob(job, context) {
+    const { generateData, combined, disableOriginals } = job.payload;
+    const lorebookName = job.lorebookName;
+    if (getLorebookStorageForRequest(lorebookName) !== 'user') throw new Error(tr('Failed to load lorebook'));
+    context.setState('generating');
+    const result = await requestTopicalClipDraft(null, null, { ...clipJobGenerationOptions(context), generateData });
+    const draft = normalizeTopicalClipDraftBody(result, combined.title);
+    if (!draft) throw new Error(tr('Generated draft is empty.'));
+    const approval = await awaitStmbJobApproval(context, { kind: 'topicalClipApproval' }, {
+        detail: lorebookName,
+        review: () => reviewClipText(lorebookName, combined.title, draft, disableOriginals),
+    });
+    if (!approval?.editedData) return;
+    context.signal.throwIfAborted();
+    const body = normalizeTopicalClipDraftBody(approval.editedData.draft, combined.title);
+    context.setResult({ draft: body });
+    const saved = await combineStmbClips({ ...combined, lorebookName, draft: body, disableOriginals: approval.editedData.disableOriginals });
+    if (!saved?.ok || !saved.entry) throw new Error(tr('The save could not be confirmed. Reload and review the Memory Book before trying again.'));
+    context.setResult({ saved: true });
+    try {
+        worldInfoCache.delete(lorebookName);
+        await afterLorebookWrite(lorebookName, await loadWorldInfo(lorebookName), saved.entry);
+    } catch {
+        toastr.warning(tr('The Clip was saved, but the view could not be refreshed. Reopen the Memory Book.'), 'STMB');
+    }
+}
+
+registerStmbJobExecutor('combineClips', executeCombineClipsJob);
 registerStmbJobExecutor('topicalClip', executeTopicalClipJob);
 registerStmbJobExecutor('compaction', executeCompactionJob);
 
@@ -227,12 +329,13 @@ export async function openChatMessageExtractor({ query = '', initialSelection = 
 }
 
 /** Captures exactly the selected identities, rejecting changed sources before generation. */
-async function captureExtractedMessages(selection, includeHiddenMessages = false) {
+async function captureExtractedMessages(selection, includeHiddenMessages = false, submitted = false) {
     if (!selection?.messages?.length) throw new Error('No selected messages');
     const sceneContext = selection.sceneContext;
-    await prepareChatExtraction(sceneContext);
+    const current = () => getStmbChatKey(sceneContext) === getStmbChatKey(buildStmbSceneContext());
+    if (!submitted || current()) await prepareChatExtraction(sceneContext);
     const messages = await readSelectedChatMessages((endpoint, payload, signal) => requestExtractionMessages(sceneContext, endpoint, payload, signal), selection);
-    if (getStmbChatKey(sceneContext) !== getStmbChatKey(buildStmbSceneContext())) throw new Error('Chat changed');
+    if (!submitted && !current()) throw new Error('Chat changed');
     const sparse = [];
     for (const message of messages) sparse[message.index] = message;
     const compiledScene = compileScene(sparse, {
@@ -381,11 +484,7 @@ function estimateTokens(content) {
     return Math.ceil(String(content || '').length / 4);
 }
 
-export function getClipHeadlineFromTitle(title) {
-    const raw = String(title || '').trimEnd();
-    if (!isClipEntryTitle(raw)) return raw.trim();
-    return raw.slice(0, raw.length - '[STMB Clip]'.length).trim();
-}
+
 
 function validateClipHeadline(headline) {
     const raw = String(headline || '').trim();
@@ -410,125 +509,9 @@ export function makeClipEntryTitle(headline) {
     return `${clean}${STMB_CLIP_TITLE_SUFFIX}`;
 }
 
-export function makeClipStartMarker(headline) {
-    return `=== ${headline} ===`;
-}
 
-export function makeClipEndMarker(headline) {
-    return `=== END ${headline} ===`;
-}
 
-function stripLeadingBulletMarker(line) {
-    return String(line || '').replace(/^\s*(?:[-*\u2022]\s+|\d+[.)]\s+)/, '');
-}
 
-function formatClipBullet(text) {
-    const lines = String(text || '')
-        .replace(/\r\n?/g, '\n')
-        .split('\n')
-        .map(line => stripLeadingBulletMarker(line).trim())
-        .filter(Boolean);
-
-    if (lines.length === 0) {
-        throw new Error(tr('Selected text cannot be empty.'));
-    }
-
-    const [first, ...rest] = lines;
-    return [`- ${first}`, ...rest.map(line => `  ${line}`)].join('\n');
-}
-
-export function createClipEntryContent(headline, bulletText) {
-    return `${makeClipStartMarker(headline)}\n\n${formatClipBullet(bulletText)}\n\n${makeClipEndMarker(headline)}`;
-}
-
-function normalizeBulletForDuplicate(text) {
-    return stripLeadingBulletMarker(String(text || ''))
-        .trim()
-        .replace(/\s+/g, ' ');
-}
-
-function collectBulletBlocks(content) {
-    const blocks = [];
-    let current = null;
-    const lines = String(content || '').replace(/\r\n?/g, '\n').split('\n');
-
-    for (const line of lines) {
-        if (/^\s*-\s+/.test(line)) {
-            if (current) blocks.push(current.join('\n'));
-            current = [line];
-        } else if (current && /^\s{2,}\S/.test(line)) {
-            current.push(line);
-        } else if (current) {
-            blocks.push(current.join('\n'));
-            current = null;
-        }
-    }
-
-    if (current) blocks.push(current.join('\n'));
-    return blocks;
-}
-
-function hasDuplicateBullet(content, bulletText) {
-    const target = normalizeBulletForDuplicate(bulletText);
-    return collectBulletBlocks(content).some(block => normalizeBulletForDuplicate(block) === target);
-}
-
-function appendBulletBeforeEndMarker(content, headline, bulletText) {
-    const endMarker = makeClipEndMarker(headline);
-    const endIndex = String(content || '').indexOf(endMarker);
-    if (endIndex < 0) {
-        throw new Error(tr('Expected clip end marker was not found.'));
-    }
-
-    const before = String(content || '').slice(0, endIndex).replace(/[ \t]*$/g, '');
-    const after = String(content || '').slice(endIndex);
-    const separator = before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
-    return `${before}${separator}${formatClipBullet(bulletText)}\n\n${after}`;
-}
-
-function getWrapperMarkerHeadlines(content, kind) {
-    const pattern = kind === 'end'
-        ? /^=== END (.+) ===$/gm
-        : /^=== (?!END )(.+) ===$/gm;
-    return Array.from(String(content || '').matchAll(pattern), match => match[1]);
-}
-
-function analyzeClipWrapper(content, headline) {
-    const text = String(content || '');
-    const startMarker = makeClipStartMarker(headline);
-    const endMarker = makeClipEndMarker(headline);
-    const startIndex = text.indexOf(startMarker);
-    const endIndex = text.indexOf(endMarker);
-    const startHeadlines = getWrapperMarkerHeadlines(text, 'start');
-    const endHeadlines = getWrapperMarkerHeadlines(text, 'end');
-
-    if (startIndex >= 0 && endIndex > startIndex) return { type: 'valid' };
-    if (startHeadlines.length > 1 || endHeadlines.length > 1) return { type: 'multiple' };
-    if (startHeadlines.length === 1 && endHeadlines.length === 1) {
-        return { type: 'mismatch', wrapperHeadline: startHeadlines[0], wrapperEndHeadline: endHeadlines[0] };
-    }
-    return { type: 'none' };
-}
-
-function replaceSingleWrapperHeadline(content, fromHeadline, toHeadline, fromEndHeadline = fromHeadline) {
-    return String(content || '')
-        .replace(makeClipStartMarker(fromHeadline), makeClipStartMarker(toHeadline))
-        .replace(makeClipEndMarker(fromEndHeadline), makeClipEndMarker(toHeadline));
-}
-
-function stripWrapperMarkerLines(content) {
-    return String(content || '')
-        .replace(/^=== (?!END ).+ ===\s*$/gm, '')
-        .replace(/^=== END .+ ===\s*$/gm, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-}
-
-function convertExistingContentToWrappedContent(content, headline, bulletText) {
-    const existing = String(content || '').trim();
-    if (!existing) return createClipEntryContent(headline, bulletText);
-    return `${makeClipStartMarker(headline)}\n\n${existing}\n\n${formatClipBullet(bulletText)}\n\n${makeClipEndMarker(headline)}`;
-}
 
 function normalizeSelectedText(text) {
     return String(text || '')
@@ -753,17 +736,7 @@ async function confirmMultipleWrapperConversion() {
 }
 
 function buildUpdatedExistingContent(entry, bulletText, editedHeadline) {
-    const headline = validateClipHeadline(editedHeadline ?? getClipHeadlineFromTitle(entry.comment || ''));
-    const formatted = readFormattedClip(entry);
-    if (formatted) return renderClipFormat(formatted.template, headline, `${formatted.body.trim()}\n\n${formatClipBullet(bulletText)}`.trim());
-    const analysis = analyzeClipWrapper(entry.content || '', headline);
-    if (analysis.type === 'valid') return appendBulletBeforeEndMarker(entry.content || '', headline, bulletText);
-    if (analysis.type === 'multiple') return convertExistingContentToWrappedContent(stripWrapperMarkerLines(entry.content || ''), headline, bulletText);
-    if (analysis.type === 'mismatch') {
-        const repairedContent = replaceSingleWrapperHeadline(entry.content || '', analysis.wrapperHeadline, headline, analysis.wrapperEndHeadline);
-        return appendBulletBeforeEndMarker(repairedContent, headline, bulletText);
-    }
-    return convertExistingContentToWrappedContent(entry.content || '', headline, bulletText);
+    return appendClipBullet(entry, bulletText, validateClipHeadline(editedHeadline ?? getClipHeadlineFromTitle(entry.comment || '')));
 }
 
 async function buildExistingContentForSave(entry, bulletText, headline) {
@@ -1305,18 +1278,7 @@ function validateCompactionPromptTemplate(template) {
     return null;
 }
 
-function buildCompactionPrompt(entry, entryKind, template = getCompactionPromptTemplate()) {
-    const replacements = {
-        ENTRY_CONTENT: String(entry?.content || ''),
-        ENTRY_KIND: String(entryKind || ''),
-        ENTRY_TITLE: String(entry?.comment || ''),
-    };
 
-    return String(template || getLocalizedCompactionPromptTemplate()).replace(
-        /\{\{(ENTRY_CONTENT|ENTRY_KIND|ENTRY_TITLE)\}\}/g,
-        (_match, token) => replacements[token] ?? '',
-    );
-}
 
 export function isReviewableCompactionEntry(entry) {
     const title = String(entry?.comment || entry?.title || '');
@@ -1493,30 +1455,26 @@ export async function showCompactReviewPopup(lorebookName, lorebookData, entry, 
         const templateError = validateCompactionPromptTemplate(payload.template);
         if (templateError) throw new Error(templateError);
         payload.generateData = await runtime.buildGenerateData([{ role: 'user', content: buildCompactionPrompt(payload.entry, entryKind, payload.template) }], payload.profile);
-        settled = await queueClipJob({ type: 'compaction', lorebookName, profileIndex, sceneContext, payload }).completion;
+        const provider = options.pendingContent == null && !payload.profile?.connection?.apiKey && getStmbBackgroundProvider(payload.generateData);
+        if (provider) {
+            const job = await submitStmbJob({ type: 'compaction', scene: sceneContext, lorebookName, provider,
+                uid: entry.uid, entryKind, expectedContentHash, template: payload.template });
+            settled = await waitForClipJob(job);
+        } else {
+            settled = await queueClipJob({ type: 'compaction', lorebookName, profileIndex, sceneContext, payload }).completion;
+        }
     } catch {
         toastr.error(tr('Compaction failed.'), 'STMB');
         return false;
     } finally {
         notifyCompactionRequestSettled(options);
     }
-    if (settled.state !== 'completed') return false;
-    return reviewCompactionDraft(settled.lorebookName, payload, settled.result.compacted, lorebookData);
-}
-
-/** Keeps the existing editable comparison and reports save failures without source data. */
-async function reviewCompactionDraft(lorebookName, payload, compacted, lorebookData = null) {
-    try {
-        return await showCompactionDraftPopup(lorebookName, payload, compacted, lorebookData);
-    } catch {
-        toastr.error(tr('Compaction could not be saved. The entry may have changed. Review the current entry before trying again.'), 'STMB');
-        return false;
-    }
+    return settled.state === 'completed' && settled.result?.saved === true;
 }
 
 /** Displays a generated draft; only explicit confirmation replaces the original entry. */
-async function showCompactionDraftPopup(lorebookName, payload, compacted, lorebookData = null) {
-    const { entry, expectedContentHash } = payload;
+async function showCompactionDraftPopup(lorebookName, payload, compacted) {
+    const { entry } = payload;
     const originalContent = String(entry.content || '');
 
     const content = DOMPurify.sanitize(`
@@ -1553,7 +1511,11 @@ async function showCompactionDraftPopup(lorebookName, payload, compacted, lorebo
             toastr.error(tr('Copy failed'), 'STMB');
         }
     });
+    const flushDraft = payload.saveDraft && trackStmbDraft(popup, () => ({
+        content: popup.dlg.querySelector('#stmb-compact-content').value,
+    }), payload.saveDraft);
     const result = await showPromise;
+    await flushDraft?.();
     if (result !== POPUP_RESULT.AFFIRMATIVE) return false;
 
     const replacement = popup.dlg?.querySelector('#stmb-compact-content')?.value?.trim() || '';
@@ -1562,7 +1524,14 @@ async function showCompactionDraftPopup(lorebookName, payload, compacted, lorebo
         return false;
     }
 
+    return replacement;
+}
+
+/** Revalidate the original entry on save, including after an explicit overwrite decision. */
+async function saveCompactionDraft(lorebookName, payload, replacement, lorebookData, signal) {
+    const { entry, expectedContentHash } = payload;
     lorebookData ||= await loadWorldInfo(lorebookName);
+    signal?.throwIfAborted();
     if (!lorebookData || getLorebookStorageForRequest(lorebookName) !== 'user') throw new Error();
     try {
         await updateLorebookEntryByUid(lorebookName, lorebookData, entry, { content: replacement, expectedContentHash });
@@ -1574,7 +1543,8 @@ async function showCompactionDraftPopup(lorebookName, payload, compacted, lorebo
                 okButton: tr('Overwrite anyway'), cancelButton: tr('Cancel'), defaultResult: POPUP_RESULT.NEGATIVE,
             },
         );
-        if (await confirmation.show() !== POPUP_RESULT.AFFIRMATIVE) return false;
+        if (await confirmation.show() !== POPUP_RESULT.AFFIRMATIVE) throw error;
+        signal?.throwIfAborted();
         if (getLorebookStorageForRequest(lorebookName) !== 'user') throw new Error();
         // Explicit overwrite waives only the content comparison; the server still checks access and UID existence under its lock.
         await updateLorebookEntryByUid(lorebookName, lorebookData, entry, { content: replacement });
@@ -1702,43 +1672,7 @@ function makeTopicalClipHeadline(topic) {
     return `About ${validateClipHeadline(topic)}`;
 }
 
-function stripTopicalClipDraftFence(body) {
-    const raw = String(body || '').trim();
-    const fullFence = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-    if (fullFence) return fullFence[1].trim();
 
-    const jsonFence = raw.match(/```json\s*([\s\S]*?)\s*```/i);
-    return jsonFence ? jsonFence[1].trim() : raw;
-}
-
-function extractTopicalClipDraftContent(body) {
-    const raw = stripTopicalClipDraftFence(body);
-    if (!raw) return '';
-
-    try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.content === 'string') {
-            return parsed.content.trim();
-        }
-    } catch {
-        // Non-JSON drafts are expected; use the raw model text.
-    }
-
-    return raw;
-}
-
-function normalizeTopicalClipDraftBody(body, headline) {
-    const raw = extractTopicalClipDraftContent(body);
-    if (!raw) return '';
-    const startMarker = makeClipStartMarker(headline);
-    const endMarker = makeClipEndMarker(headline);
-    const startIndex = raw.indexOf(startMarker);
-    const endIndex = raw.indexOf(endMarker);
-    if (startIndex >= 0 && endIndex > startIndex) {
-        return raw.slice(startIndex + startMarker.length, endIndex).trim();
-    }
-    return stripWrapperMarkerLines(raw);
-}
 
 export function createTopicalClipEntryContent(headline, body, template = DEFAULT_CLIP_FORMAT) {
     const cleanHeadline = validateClipHeadline(headline);
@@ -1763,32 +1697,14 @@ function getEntrySortValue(entry) {
     return Number.isFinite(uid) ? uid : 0;
 }
 
-function getEntryKeys(entry) {
-    return Array.isArray(entry?.key) ? entry.key.map(key => String(key || '').trim()).filter(Boolean) : [];
-}
+
 
 function getTopicalSourceSelectionKey(entry) {
     const stableId = getEntryStableId(entry);
     return stableId || stableHashTopicalSourceEntry(entry);
 }
 
-function stableHashTopicalSourceEntry(entry) {
-    return stableHashString(JSON.stringify({
-        uid: entry?.uid ?? null,
-        id: entry?.id ?? null,
-        title: entry?.comment ?? entry?.title ?? '',
-        keys: getEntryKeys(entry),
-        content: entry?.content ?? '',
-    }));
-}
 
-function snapshotTopicalSourceEntries(entries) {
-    return (entries || []).map(entry => ({
-        uid: entry?.uid ?? entry?.id ?? null,
-        hash: stableHashTopicalSourceEntry(entry),
-        title: String(entry?.comment ?? entry?.title ?? ''),
-    }));
-}
 
 function buildTopicalSnapshotMap(snapshot) {
     const map = new Map();
@@ -1829,19 +1745,7 @@ function getTopicalClipMetadata(entry) {
     return entry?.data?.extensions?.aikobots?.topical_clip || null;
 }
 
-function buildEntryDataWithTopicalMetadata(entry, metadata) {
-    const data = entry?.data && typeof entry.data === 'object' && !Array.isArray(entry.data)
-        ? structuredClone(entry.data)
-        : {};
-    data.extensions = data.extensions && typeof data.extensions === 'object' && !Array.isArray(data.extensions)
-        ? data.extensions
-        : {};
-    data.extensions.aikobots = data.extensions.aikobots && typeof data.extensions.aikobots === 'object' && !Array.isArray(data.extensions.aikobots)
-        ? data.extensions.aikobots
-        : {};
-    data.extensions.aikobots.topical_clip = metadata;
-    return data;
-}
+
 
 function isSameEntry(left, right) {
     const leftId = getEntryStableId(left);
@@ -1882,53 +1786,8 @@ function getTopicalChangedSourceEntries(allEligibleEntries, targetEntry, rebuild
     });
 }
 
-function formatSourceMemoriesForPrompt(entries) {
-    return (entries || []).map((entry, index) => {
-        const number = String(index + 1).padStart(3, '0');
-        const title = String(entry?.comment || entry?.title || tr('Untitled'));
-        const keys = getEntryKeys(entry).join(', ');
-        const content = String(entry?.content || '').trim();
-        return [
-            `=== SOURCE MEMORY ${number} ===`,
-            `UID: ${entry?.uid ?? entry?.id ?? ''}`,
-            `Title: ${title}`,
-            `Keywords: ${keys}`,
-            'Content:',
-            content,
-            `=== END SOURCE MEMORY ${number} ===`,
-        ].join('\n');
-    }).join('\n\n');
-}
-
-function extractClipInnerContent(entry) {
-    const formatted = readFormattedClip(entry);
-    if (formatted) return formatted.body.trim();
-    const content = String(entry?.content || '');
-    const headline = getClipHeadlineFromTitle(entry?.comment || '');
-    const startMarker = makeClipStartMarker(headline);
-    const endMarker = makeClipEndMarker(headline);
-    const startIndex = content.indexOf(startMarker);
-    const endIndex = content.indexOf(endMarker);
-    if (startIndex >= 0 && endIndex > startIndex) {
-        return content.slice(startIndex + startMarker.length, endIndex).trim();
-    }
-    return stripWrapperMarkerLines(content);
-}
-
-function buildTopicalClipPrompt({ mode, topic, keywords, sourceEntries, sourceMessages = null, existingClip, template = getTopicalClipPromptTemplate() }) {
-    const replacements = {
-        MODE: String(mode || ''),
-        TOPIC: String(topic || ''),
-        KEYWORDS: (keywords || []).join(', '),
-        SOURCE_MEMORIES: formatSourceMemoriesForPrompt(sourceEntries),
-        SOURCE_MESSAGES: sourceMessages ? compiledSceneToText(sourceMessages) : '',
-        EXISTING_CLIP: String(existingClip || ''),
-        EXISTING_ENTRY_CONTENT: String(existingClip || ''),
-    };
-    return String(template || getLocalizedTopicalClipPromptTemplate()).replace(
-        /\{\{(MODE|TOPIC|KEYWORDS|SOURCE_MEMORIES|SOURCE_MESSAGES|EXISTING_CLIP|EXISTING_ENTRY_CONTENT)\}\}/g,
-        (_match, token) => replacements[token] ?? '',
-    );
+function buildTopicalClipPrompt(options) {
+    return renderTopicalClipPrompt({ ...options, template: options.template || getTopicalClipPromptTemplate() });
 }
 
 async function requestTopicalClipDraft(prompt, profile, options = {}) {
@@ -2121,17 +1980,7 @@ function makeDuplicateSafeTopicalFallbackHeadline(lorebookData, topic) {
     return headline;
 }
 
-function createTopicalClipRunMetadata({ topic, keywords, lorebookName, sourceSnapshot, messageSource = null }) {
-    return {
-        version: 2,
-        topic,
-        keywords,
-        source_memory_book: lorebookName,
-        last_successful_run_at: new Date().toISOString(),
-        last_source_snapshot: sourceSnapshot,
-        last_message_source: messageSource,
-    };
-}
+
 
 async function saveTopicalClipDraft(context, draft, options = {}) {
     const {
@@ -2157,7 +2006,7 @@ async function saveTopicalClipDraft(context, draft, options = {}) {
 
     if (context.messageSelection) {
         try {
-            await captureExtractedMessages(context.messageSelection, context.includeHiddenMessages === true);
+            await captureExtractedMessages(context.messageSelection, context.includeHiddenMessages === true, true);
         } catch {
             throw Object.assign(new Error(tr('Selected messages are unavailable or changed. Extract them again before generating.', 'ChatExtract_CaptureFailed')), { code: 'STMB_CLIP_SOURCE_CHANGED' });
         }
@@ -2353,11 +2202,11 @@ export async function showCombineClipsPopup(options = {}) {
     let revision = 0;
     let loadRevision = 0;
     let closed = false;
-    let saving = false;
+    const sceneContext = buildStmbSceneContext();
     let generating = false;
-    let context = null;
+    let submitted = null;
     let entries = [];
-    const controller = new AbortController();
+
     const popup = new Popup(DOMPurify.sanitize(`
         <h3>${escapeHtml(tr('Combine Clips'))}</h3>
         <label class="world_entry_form_control">${escapeHtml(tr('Source Memory Book'))}
@@ -2376,16 +2225,11 @@ export async function showCombineClipsPopup(options = {}) {
         <div class="buttons_block gap10px"><button id="stmb-combine-edit-prompt" type="button" class="menu_button">${escapeHtml(tr('Edit Combine Clips Prompt', 'STMemoryBooks_CombineClips_EditPrompt'))}</button>
         <button id="stmb-combine-edit-format" type="button" class="menu_button">${escapeHtml(tr('Edit Combined Format', 'STMemoryBooks_CombineClips_EditFormat'))}</button></div>
         <button id="stmb-combine-generate" type="button" class="menu_button">${escapeHtml(tr('Generate Draft'))}</button>
-        <label class="world_entry_form_control">${escapeHtml(tr('Generated draft'))}
-            <textarea id="stmb-combine-draft" class="text_pole stmb-clip-preview" rows="14"></textarea>
-        </label>
         <label class="checkbox_label"><input id="stmb-combine-disable" type="checkbox" checked />${escapeHtml(tr('Disable original clips after saving'))}</label>
         <div id="stmb-combine-status" role="status" class="opacity70p"></div>
-        <button id="stmb-combine-save" type="button" class="menu_button" disabled>${escapeHtml(tr('Save Topical Clip'))}</button>
     `), POPUP_TYPE.TEXT, '', {
         wide: true, large: true, allowVerticalScrolling: true, okButton: false, cancelButton: tr('Close'),
-        onClosing: () => !saving,
-        onClose: () => { closed = true; revision++; controller.abort(); },
+        onClose: () => { closed = true; revision++; },
     });
     const showPromise = popup.show();
     const find = id => popup.dlg.querySelector(`#stmb-combine-${id}`);
@@ -2393,9 +2237,7 @@ export async function showCombineClipsPopup(options = {}) {
     const sourceList = find('sources');
     const title = find('title');
     const keywords = find('keywords');
-    const draft = find('draft');
     const generate = find('generate');
-    const save = find('save');
     const disable = find('disable');
     const showDisabled = find('show-disabled');
     const placementEnabled = find('entry-settings-enabled');
@@ -2420,10 +2262,7 @@ export async function showCombineClipsPopup(options = {}) {
     };
     const clearDraft = () => {
         revision++;
-        context = null;
-        draft.value = '';
         status.textContent = '';
-        save.disabled = true;
     };
     placementPanel.addEventListener('input', clearDraft);
     placementPanel.addEventListener('change', clearDraft);
@@ -2459,9 +2298,8 @@ export async function showCombineClipsPopup(options = {}) {
     showDisabled.addEventListener('change', () => { clearDraft(); renderSources(); });
     sourceList.addEventListener('change', () => { clearDraft(); keywords.textContent = unionClipKeywords(selected()).join(', '); });
     title.addEventListener('input', clearDraft);
-    draft.addEventListener('input', () => { save.disabled = saving || !context || !draft.value.trim(); });
     generate.addEventListener('click', async () => {
-        if (generating || saving) return;
+        if (generating || submitted) return;
         const sources = selected();
         if (sources.length < 2) {
             status.textContent = tr('Select at least two Clips.');
@@ -2497,7 +2335,8 @@ export async function showCombineClipsPopup(options = {}) {
                 return;
             }
             const format = getClipFormat('combined');
-            const prompt = buildCombineClipsPrompt(sources, headline, getModuleSettings().combineClipsPromptTemplate || DEFAULT_COMBINE_CLIPS_PROMPT);
+            const template = getModuleSettings().combineClipsPromptTemplate || DEFAULT_COMBINE_CLIPS_PROMPT;
+            const prompt = buildCombineClipsPrompt(sources, headline, template);
             const tokenCount = estimateTokens(prompt) + 500;
             const threshold = Number.parseInt(getModuleSettings().tokenWarningThreshold, 10) || 50000;
             if (tokenCount > threshold && !await confirmTopicalClipTokenException({ estimatedTokens: tokenCount, threshold, eligibleCount: entries.length, usedCount: sources.length })) return;
@@ -2505,14 +2344,21 @@ export async function showCombineClipsPopup(options = {}) {
             const profileIndex = getCompactionProfileIndexFromSelect(popup, 'stmb-combine-profile');
             setCompactionProfileIndex(profileIndex);
             const profile = structuredClone(runtime.getProfile?.(profileIndex) || {});
-            const result = await requestTopicalClipDraft(prompt, profile, { signal: controller.signal });
+            const generateData = await runtime.buildGenerateData([{ role: 'user', content: prompt }], profile);
             if (closed || requested !== revision) return;
-            const body = normalizeTopicalClipDraftBody(result, headline);
-            if (!body) throw new Error('Empty draft');
-            context = { lorebookName: name, storage: 'user', title: headline, sources: snapshots, format, entrySettings };
-            draft.value = body;
-            save.disabled = false;
-            status.textContent = tr('Draft generated. Review and edit before saving.');
+            const provider = !profile.connection?.apiKey && getStmbBackgroundProvider(generateData);
+            const combined = { storage: 'user', title: headline, sources: snapshots, format, entrySettings };
+            if (provider) {
+                const job = await submitStmbJob({
+                    type: 'combineClips', scene: sceneContext, lorebookName: name, provider, template, disableOriginals: disable.checked,
+                    combined: { ...combined, sources: snapshots.map(source => ({ uid: source.uid, hash: stableHashString(JSON.stringify(source)) })) },
+                });
+                submitted = waitForClipJob(job);
+            } else {
+                submitted = queueClipJob({ type: 'combineClips', sceneContext, lorebookName: name, profileIndex,
+                    payload: { generateData, disableOriginals: disable.checked, combined } }).completion;
+            }
+            await popup.completeCancelled();
         } catch {
             if (!closed && requested === revision) status.textContent = tr('Topical Clip generation failed.');
         } finally {
@@ -2520,43 +2366,9 @@ export async function showCombineClipsPopup(options = {}) {
             generate.disabled = false;
         }
     });
-    save.addEventListener('click', async () => {
-        if (saving || generating || !context || !draft.value.trim()) return;
-        const body = normalizeTopicalClipDraftBody(draft.value, context.title);
-        if (!body) { status.textContent = tr('Generated draft is empty.'); return; }
-        saving = true;
-        const controls = Array.from(popup.dlg.querySelectorAll('input, select, textarea, button'));
-        const disabledStates = controls.map(control => control.disabled);
-        controls.forEach(control => { control.disabled = true; });
-        let saved = false;
-        try {
-            const result = await combineStmbClips({ ...context, draft: body, disableOriginals: disable.checked });
-            if (!result?.ok || !result.entry) throw new Error('Uncertain save');
-            saved = true;
-            try {
-                worldInfoCache.delete(context.lorebookName);
-                const fresh = await loadWorldInfo(context.lorebookName);
-                await afterLorebookWrite(context.lorebookName, fresh, result.entry);
-            } catch {
-                toastr.warning(tr('The Clip was saved, but the view could not be refreshed. Reopen the Memory Book.'), 'STMB');
-            }
-        } catch (error) {
-            status.textContent = error?.type === 'StmbCombineSourcesChanged'
-                ? tr('A selected Clip changed. Reload the Memory Book and generate the draft again.')
-                : error?.type === 'StmbDuplicateEntryTitle'
-                    ? tr('A clip entry with this title already exists.')
-                    : tr('The save could not be confirmed. Reload and review the Memory Book before trying again.');
-            // Keep the text for review, but require a fresh generation after any uncertain save.
-            context = null;
-        } finally {
-            saving = false;
-            controls.forEach((control, index) => { control.disabled = disabledStates[index]; });
-            save.disabled = !context;
-        }
-        if (saved) await popup.completeAffirmative();
-    });
     await loadSources();
-    return await showPromise === POPUP_RESULT.AFFIRMATIVE;
+    await showPromise;
+    return (await submitted)?.result?.saved === true;
 }
 
 function buildTopicalClipPopupHtml(defaultLorebookName) {
@@ -2641,13 +2453,7 @@ function buildTopicalClipPopupHtml(defaultLorebookName) {
                 <button id="stmb-topical-clip-generate" type="button" class="menu_button whitespacenowrap">${escapeHtml(tr('Generate Draft'))}</button>
                 <button id="stmb-topical-clip-generate-auto-accept" type="button" class="menu_button whitespacenowrap">${escapeHtml(tr('Generate and Auto-Accept', 'STMemoryBooks_TopicalClip_GenerateAutoAccept'))}</button>
             </div>
-            <label class="world_entry_form_control">
-                <h4>${escapeHtml(tr('Generated draft'))}</h4>
-                <textarea id="stmb-topical-clip-draft" class="text_pole stmb-clip-preview" rows="14"></textarea>
-            </label>
-            <div class="buttons_block justifyCenter gap10px whitespacenowrap">
-                <button id="stmb-topical-clip-save" type="button" class="menu_button whitespacenowrap" disabled>${escapeHtml(tr('Save Topical Clip'))}</button>
-            </div>
+
         </div>
     `);
 }
@@ -2678,7 +2484,7 @@ export async function showTopicalClipPopup(options = {}) {
 
     let currentLorebookName = '';
     let currentLorebookData = null;
-    let generationContext = null;
+
     let selectedSourceMemoryKeys = null;
     let selectedMessages = options.messageSelection || null;
     let draftRevision = 0;
@@ -2718,8 +2524,7 @@ export async function showTopicalClipPopup(options = {}) {
     const messageEndInput = dlg?.querySelector('#stmb-topical-clip-message-end');
     const selectMemoriesButton = dlg?.querySelector('#stmb-topical-clip-select-memories');
     const diagnostics = dlg?.querySelector('#stmb-topical-clip-diagnostics');
-    const draftTextarea = dlg?.querySelector('#stmb-topical-clip-draft');
-    const saveButton = dlg?.querySelector('#stmb-topical-clip-save');
+
     const generateButton = dlg?.querySelector('#stmb-topical-clip-generate');
     const generateAutoAcceptButton = dlg?.querySelector('#stmb-topical-clip-generate-auto-accept');
     const entrySettingsEnabled = dlg?.querySelector('#stmb-topical-clip-entry-settings-enabled');
@@ -2778,9 +2583,7 @@ export async function showTopicalClipPopup(options = {}) {
     const getSelectedTargetEntry = () => findEntryByStableId(currentLorebookData, targetSelect?.value || '');
     const clearDraft = () => {
         draftRevision++;
-        generationContext = null;
-        if (draftTextarea) draftTextarea.value = '';
-        if (saveButton) saveButton.disabled = true;
+
     };
     const clearSourceSelection = () => {
         selectedSourceMemoryKeys = null;
@@ -2928,9 +2731,7 @@ export async function showTopicalClipPopup(options = {}) {
     messageEndInput?.addEventListener('input', clearDraft);
     topicInput?.addEventListener('input', clearDraft);
     keywordsInput?.addEventListener('input', clearDraft);
-    draftTextarea?.addEventListener('input', () => {
-        if (saveButton) saveButton.disabled = !String(draftTextarea.value || '').trim() || !generationContext;
-    });
+
     dlg?.querySelector('#stmb-topical-clip-profile-select')?.addEventListener('change', event => {
         setCompactionProfileIndex(readIntInput(event.target, getCompactionProfileIndex()));
         clearDraft();
@@ -3126,7 +2927,6 @@ export async function showTopicalClipPopup(options = {}) {
             if (!allowed) return;
         }
 
-        if (saveButton) saveButton.disabled = true;
         try {
             const draftHeadline = mode === 'update'
                 ? getClipHeadlineFromTitle(target.comment || makeTopicalClipHeadline(topic))
@@ -3150,31 +2950,35 @@ export async function showTopicalClipPopup(options = {}) {
                 includeHiddenMessages,
                 profileOverrides,
             };
-            if (autoAccept) {
-                const generateData = await runtime.buildGenerateData([{ role: 'user', content: prompt }], profile);
-                if (requestedDraftRevision !== draftRevision) return false;
-                const queued = queueClipJob({
-                    type: 'topicalClip',
-                    lorebookName: capturedContext.lorebookName,
-                    profileIndex,
-                    sceneContext: messageSelection?.sceneContext || sceneContext,
-                    payload: { generateData, headline: draftHeadline, saveContext: capturedContext },
+            const generateData = await runtime.buildGenerateData([{ role: 'user', content: prompt }], profile);
+            if (requestedDraftRevision !== draftRevision) return false;
+            const provider = getStmbBackgroundProvider(generateData);
+            const sourceScene = messageSelection?.sceneContext || sceneContext;
+            if (provider && sourceScene.chatRef && !profile.connection?.apiKey
+                && getLorebookStorageForRequest(capturedContext.lorebookName) === 'user') {
+                const job = await submitStmbJob({
+                    ...capturedContext, messageSelection: undefined,
+                    type: 'topicalClip', scene: sourceScene, provider, title: draftHeadline,
+                    template: getTopicalClipPromptTemplate(), preview: !autoAccept,
+                    sources: snapshotTopicalSourceEntries(sourceEntries),
                 });
-                toastr.info(tr('Topical Clip queued. It will be saved automatically.'), 'STMB');
+                if (autoAccept) toastr.info(tr('Topical Clip queued. It will be saved automatically.'), 'STMB');
                 void popup.completeCancelled();
-                const settled = await queued.completion;
+                const settled = await waitForClipJob(job);
                 return settled.state === 'completed' && settled.result?.saved === true;
             }
-            const draft = await requestTopicalClipDraft(prompt, profile);
-            if (requestedDraftRevision !== draftRevision) return;
-            const normalizedDraft = normalizeTopicalClipDraftBody(draft, draftHeadline);
-            if (!normalizedDraft) throw new Error(tr('Generated draft is empty.'));
-            generationContext = { ...capturedContext, lorebookData: currentLorebookData };
-            if (draftTextarea) draftTextarea.value = normalizedDraft;
-            if (saveButton) saveButton.disabled = false;
-            renderDiagnostics(tr('Draft generated. Review and edit before saving.'));
+            const queued = queueClipJob({
+                type: 'topicalClip',
+                lorebookName: capturedContext.lorebookName,
+                profileIndex,
+                sceneContext: sourceScene,
+                payload: { generateData, headline: draftHeadline, saveContext: capturedContext, review: !autoAccept },
+            });
+            if (autoAccept) toastr.info(tr('Topical Clip queued. It will be saved automatically.'), 'STMB');
+            void popup.completeCancelled();
+            const settled = await queued.completion;
+            return settled.state === 'completed' && settled.result?.saved === true;
         } catch (error) {
-            generationContext = null;
             if (autoAccept) {
                 toastr.error(tr('Topical Clip generation failed.'), 'STMB');
                 return false;
@@ -3185,7 +2989,7 @@ export async function showTopicalClipPopup(options = {}) {
         return false;
     };
     let activeGenerationTask = null;
-    let autoAcceptTask = null;
+    let submittedTask = null;
     const startGeneration = autoAccept => {
         if (activeGenerationTask) return activeGenerationTask;
         if (generateButton) {
@@ -3204,50 +3008,12 @@ export async function showTopicalClipPopup(options = {}) {
                 if (activeGenerationTask === task) activeGenerationTask = null;
             });
         activeGenerationTask = task;
-        if (autoAccept) autoAcceptTask = task;
+        submittedTask = task;
         return task;
     };
     generateButton?.addEventListener('click', () => { void startGeneration(false); });
     generateAutoAcceptButton?.addEventListener('click', () => { void startGeneration(true); });
-    saveButton?.addEventListener('click', async () => {
-        const draft = String(draftTextarea?.value || '').trim();
-        if (!generationContext) return;
-        if (!draft) {
-            toastr.error(tr('Generated draft is empty.'), 'STMB');
-            return;
-        }
-        saveButton.disabled = true;
-        try {
-            const result = await saveTopicalClipDraft(generationContext, draft);
-            const message = result?.mode === 'update'
-                ? tr('Topical Clip entry updated.')
-                : tr('Topical Clip saved to Memory Book.');
-            toastr.success(message, 'STMB');
-            popup.completeAffirmative();
-        } catch (error) {
-            if (error?.code === 'TOPICAL_CLIP_TARGET_CHANGED' || error?.type === 'StmbEntryContentChanged') {
-                const createNew = await confirmTopicalClipTargetChangedCreateNew();
-                if (createNew) {
-                    try {
-                        const result = await saveTopicalClipDraft(generationContext, draft, { forceCreateNew: true });
-                        const message = result?.mode === 'create'
-                            ? tr('Topical Clip saved to Memory Book.')
-                            : tr('Topical Clip entry updated.');
-                        toastr.success(message, 'STMB');
-                        popup.completeAffirmative();
-                        return;
-                    } catch (fallbackError) {
-                        console.error(`${MODULE_NAME}: Failed to save stale Topical Clip as a new entry:`, fallbackError);
-                        toastr.error(fallbackError?.message || tr('Failed to save Topical Clip.'), 'STMB');
-                    }
-                }
-            } else {
-                console.error(`${MODULE_NAME}: Failed to save Topical Clip:`, error);
-                toastr.error(error?.message || tr('Failed to save Topical Clip.'), 'STMB');
-            }
-            saveButton.disabled = false;
-        }
-    });
+
 
     try {
         // An extracted selection already has authoritative identities; don't flush a separate range capture.
@@ -3266,7 +3032,7 @@ export async function showTopicalClipPopup(options = {}) {
     renderMode();
     await loadSelectedLorebook(getSelectedLorebookName() || defaultLorebookName);
     const manuallySaved = (await showPromise) === POPUP_RESULT.AFFIRMATIVE;
-    return resolveTopicalClipSaveResult(manuallySaved, autoAcceptTask);
+    return resolveTopicalClipSaveResult(manuallySaved, submittedTask);
 }
 
 export async function showStmbEntryReviewPopup(options = {}) {

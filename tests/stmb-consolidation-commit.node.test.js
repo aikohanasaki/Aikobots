@@ -60,7 +60,7 @@ test('commit route checks access on replay and acknowledges before testing stale
     let saves = 0;
     let failNextSave = false;
     let locked = false;
-    vm.runInNewContext(endpoint.slice(start, end), {
+    vm.runInNewContext(endpoint.slice(start, end).replace('export async function commitSummaryBatch', 'async function commitSummaryBatch'), {
         router: { post: (route, callback) => { handlers.set(route, callback); } },
         getLorebookContext: () => ({ lorebookName: 'Book', storage: 'user' }),
         withLorebookManagementTransaction: async callback => {

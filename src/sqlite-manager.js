@@ -110,6 +110,7 @@ class NativeDatabaseAdapter {
             state TEXT NOT NULL,
             data_json TEXT NOT NULL
         );
+        CREATE INDEX idx_stmb_unresolved ON stmb_operations(state) WHERE state NOT IN ('applied', 'discarded');
         INSERT INTO metadata (key, value) VALUES ('storage_version', '${SQLITE_STORAGE_VERSION}');
             `);
         } else if (!readonly) {
@@ -132,7 +133,8 @@ class NativeDatabaseAdapter {
             SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operation_receipts'
         `).pluck().get());
         const hasStmbOperationsTable = Boolean(this.database.prepare('SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'stmb_operations\'').pluck().get());
-        if (initialVersion === SQLITE_STORAGE_VERSION && hasMessageUuidColumn && hasMessageUuidIndex && hasOperationReceiptsTable && hasStmbOperationsTable) {
+        const hasStmbIndex = this.database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_stmb_unresolved'").get();
+        if (initialVersion === SQLITE_STORAGE_VERSION && hasMessageUuidColumn && hasMessageUuidIndex && hasOperationReceiptsTable && hasStmbOperationsTable && hasStmbIndex) {
             return;
         }
 
@@ -151,6 +153,7 @@ class NativeDatabaseAdapter {
                 state TEXT NOT NULL,
                 data_json TEXT NOT NULL
             )`);
+            this.database.exec("CREATE INDEX IF NOT EXISTS idx_stmb_unresolved ON stmb_operations(state) WHERE state NOT IN ('applied', 'discarded')");
             this.database.exec(`
                 CREATE TABLE IF NOT EXISTS operation_receipts (
                     operation_id TEXT PRIMARY KEY,

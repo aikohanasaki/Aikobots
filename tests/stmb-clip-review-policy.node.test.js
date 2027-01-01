@@ -49,7 +49,7 @@ test('normalizes Memory Assistance modes and migrates the legacy checkbox', () =
 test('Suggest generates topics without selecting or updating existing Clips', async () => {
     const source = fs.readFileSync(new URL('../public/scripts/stmb-clip-review.js', import.meta.url), 'utf8');
     const start = source.indexOf('async function executeMemoryAssistanceJob(');
-    const end = source.indexOf('/** Builds dependent Memory Assistance jobs', start);
+    const end = source.indexOf('/** Capture the selected template', start);
     for (const clipCount of [0, 6]) {
         let requests = 0;
         let saved;

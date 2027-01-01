@@ -7105,5 +7105,10 @@
     "STMemoryBooks_Tier_mythos": "神話",
     "STMemoryBooks_Tier_canon": "正典",
     "STMemoryBooks_Tier_pantheon": "パンテオン",
-    "STMemoryBooks_Tier_cosmogony": "宇宙創成神話"
+    "STMemoryBooks_Tier_cosmogony": "宇宙創成神話",
+    "Keep this tab open until the Memory Books job finishes.": "Memory Books のジョブが完了するまで、このタブを開いたままにしてください。",
+    "Could not save draft.": "下書きを保存できませんでした。",
+    "The lorebook changed while you were editing. Your draft has been kept.": "編集中にロアブックが変更されました。下書きは保持されています。",
+    "Review": "確認",
+    "Paused": "一時停止中"
 }
