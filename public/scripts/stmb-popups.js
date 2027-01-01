@@ -174,6 +174,8 @@ export async function showRegenerationReviewPopup({
     });
     const titleInput = popup.dlg?.querySelector('#stmb-regeneration-title');
     const finalTitleInput = popup.dlg?.querySelector('#stmb-regeneration-final-title');
+    const originalTitle = String(originalEntry?.comment || '').trim();
+    const originalKeywords = () => Array.isArray(originalEntry?.key) ? [...originalEntry.key] : [];
     titleInput?.addEventListener('input', () => {
         if (finalTitleInput) finalTitleInput.value = formatTitle?.(titleInput.value) || titleInput.value;
     });
@@ -181,18 +183,18 @@ export async function showRegenerationReviewPopup({
     activePreviewPopups.add(popup);
     try {
         const flushDraft = trackStmbDraft(popup, () => ({
-            title: titleInput.value,
+            title: contentOnly ? originalTitle : titleInput.value,
             content: popup.dlg.querySelector('#stmb-regeneration-content').value,
-            keywords: parseKeywords(popup.dlg.querySelector('#stmb-regeneration-keywords').value),
+            keywords: contentOnly
+                ? originalKeywords()
+                : parseKeywords(popup.dlg.querySelector('#stmb-regeneration-keywords').value),
         }), saveDraft);
         const result = await popup.show();
         await flushDraft();
         if (result !== POPUP_RESULT.AFFIRMATIVE) {
             return { action: 'cancel' };
         }
-        const title = contentOnly
-            ? String(originalEntry?.comment || '').trim()
-            : String(finalTitleInput?.value || '').trim();
+        const title = contentOnly ? originalTitle : String(finalTitleInput?.value || '').trim();
         const content = String(popup.dlg?.querySelector('#stmb-regeneration-content')?.value || '').trim();
         if (!title || !content) {
             toastr.error(translate('Title and content are required.'), 'STMB');
@@ -203,7 +205,7 @@ export async function showRegenerationReviewPopup({
             title,
             content,
             keywords: contentOnly
-                ? (Array.isArray(originalEntry?.key) ? [...originalEntry.key] : [])
+                ? originalKeywords()
                 : parseKeywords(popup.dlg?.querySelector('#stmb-regeneration-keywords')?.value),
         };
     } finally {
