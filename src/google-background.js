@@ -273,13 +273,12 @@ export async function runGoogleJob({ id, handle, key, version, body, headers, se
                     continue;
                 }
                 if (!job.interactionId && (event.event_type === 'error' || event.event_type === 'interaction.failed')) {
-                    if (event.interaction?.id) accept(event.interaction, mode);
-                    else if (isGoogleUnavailable(event.error ?? event.interaction?.error)) return 'unavailable';
-                    return false;
+                    if (!event.interaction?.id) return isGoogleUnavailable(event.error ?? event.interaction?.error) ? 'unavailable' : false;
+                    accept(event.interaction, mode);
                 }
                 if (!job.interactionId) throw new Error('Missing interaction ID.');
                 if (event.event_type === 'interaction.completed') return finish(event.interaction, true);
-                if (event.event_type === 'interaction.failed' && event.interaction?.status === 'failed' && owner()?.stop) {
+                if (event.event_type === 'interaction.failed' && event.interaction?.id && event.interaction.status === 'failed') {
                     return finish(event.interaction, true);
                 }
                 if (event.event_type === 'error' || event.event_type === 'interaction.failed') return false;

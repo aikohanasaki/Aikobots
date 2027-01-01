@@ -186,33 +186,46 @@ it('rejects changed or misplaced signatures and accepts a previously combined si
 });
 
 it.each([
-    ['failed', 'model_output', 'unfinished', true],
-    ['failed', 'model_output', '   ', undefined],
-    ['failed', 'thought', 'reasoning', undefined],
-    ['cancelled', 'model_output', 'unfinished', undefined],
-])('classifies saved %s stream parts when the terminal event omits steps (case %#)', async (status, type, text, expected) => {
+    ['interaction.failed', 'failed', 'model_output', 'unfinished', true],
+    ['interaction.completed', 'failed', 'model_output', 'unfinished', true],
+    ['interaction.completed', 'failed', 'model_output', '   ', undefined],
+    ['interaction.completed', 'failed', 'thought', 'reasoning', undefined],
+    ['interaction.completed', 'cancelled', 'model_output', 'unfinished', undefined],
+])('classifies saved parts when %s with status %s omits steps (case %#)', async (eventType, status, type, text, expected) => {
     const streamId = 'stream-job';
     createGenerationJob({ id: streamId, userHandle: handle, requestFingerprint: 'stream', recovery: {
         type: 'normal', chatIdentity: { chatId: 'synthetic' }, stream: true, createdAt: Date.now(), startedAt: Date.now(),
         anchorMessageUuid: '11111111-1111-4111-8111-111111111111', outputMessageUuid: '22222222-2222-4222-8222-222222222222',
     } });
     markGenerationJobRunning(streamId, handle);
-    await runGoogleJob({ ...options, id: streamId, body: { ...options.body, stream: true }, fetchImpl: async () => stream(
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream(
         { event_type: 'interaction.created', interaction: created },
         { event_type: 'step.start', step: { type }, index: 0 },
         { event_type: 'step.delta', index: 0, delta: { text } },
-        { event_type: 'interaction.completed', interaction: { ...created, status } },
-    ) });
+        { event_type: eventType, interaction: { ...created, status } },
+    ));
+    await runGoogleJob({ ...options, id: streamId, body: { ...options.body, stream: true }, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     closeGenerationJobStore();
     const job = getGenerationJob(streamId, handle);
     expect(job).toMatchObject({ state: 'failed', result: null, google: { status } });
     expect(job.recovery.hasPartialReply).toBe(expected);
+    expect(getGenerationEventsAfter(streamId, handle, 0).events.filter(e => e.eventBlock.includes(JSON.stringify(text)))).toHaveLength(1);
     expect(job.google).not.toHaveProperty('hasPartialReply');
     expect(listActiveGenerationJobs(handle).find(row => row.id === streamId)).toMatchObject({
         state: 'failed', google: { holdsSlot: false, canRelease: false, releaseAt: null },
     });
     requestGenerationCancellation(streamId, handle, 'discard');
     expect(listActiveGenerationJobs(handle).map(row => row.id)).toEqual([id]);
+});
+
+it('finalizes a failed stream carrying the first interaction ID without a lookup or retry', async () => {
+    const fetchImpl = jest.fn().mockResolvedValueOnce(stream({
+        event_type: 'interaction.failed', interaction: { ...created, status: 'failed', error: { status: 'UNAVAILABLE' } },
+    }));
+    await runGoogleJob({ ...options, body: { ...options.body, stream: true }, retryLimit: 1, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(current()).toMatchObject({ state: 'failed', google: { mode: 'background', status: 'failed', holdsSlot: false } });
 });
 
 it.each([false, true])('reconciles paused output across restart and manual checks (stream %s)', async streaming => {
@@ -473,8 +486,11 @@ it('retains the remaining lookup retry budget across worker takeover', async () 
     expect(current()).toMatchObject({ state: 'completed', googleRetry: { attempt: 2, limit: 2 } });
 });
 
-it('shares submission retries with explicit 503 stream failures before acceptance', async () => {
-    const failure = stream({ event_type: 'error', error: { code: 'service_unavailable' } });
+it.each([
+    { event_type: 'error', error: { code: 'service_unavailable' } },
+    { event_type: 'interaction.failed', interaction: { status: 'failed', error: { status: 'UNAVAILABLE' } } },
+])('shares submission retries with an ID-less $event_type reporting unavailability', async event => {
+    const failure = stream(event);
     const fetchImpl = jest.fn().mockResolvedValueOnce(unavailable()).mockResolvedValueOnce(failure);
     await runGoogleJob({ ...options, body: { ...options.body, stream: true }, retryLimit: 1, fetchImpl });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
