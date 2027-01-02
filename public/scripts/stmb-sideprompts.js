@@ -530,7 +530,7 @@ async function upsertLorebookEntriesBatch(lorebookName, lorebookData, items, opt
 }
 
 /** Capture the chosen profile and connection before work enters the queue. */
-function snapshotSidePromptProfile(settings, template, profile = null) {
+export function snapshotSidePromptProfile(settings, template, profile = null) {
     const overrideIndex = template?.settings?.overrideProfileEnabled
         ? Number(template?.settings?.overrideProfileIndex)
         : null;

@@ -97,8 +97,18 @@ test('legacy type-only summaries retain tier numbering and protect their childre
     assert.throws(() => summaries.verifySummarySourceFingerprints(data, { 1: summaries.fingerprintLorebookEntry(child) }), { type: 'StmbSourceChanged' });
 });
 
-test('auto prompts skip unready and previously offered tiers, count group entries once and stop after Cosmogony', async () => {
+function createAutoPromptFlow(settings, hooks) {
     const state = {};
+    const code = ['maybePromptAutoConsolidation', 'clearAutoConsolidationPromptState', 'runPostConsolidationCommitFlow'].map(stmbFunction).join('\n');
+    return vm.runInNewContext(code + '\n;({check: maybePromptAutoConsolidation, after: runPostConsolidationCommitFlow})', {
+        ...tiers, ...summaries, hasStmbSharedRoles, filterStmbMemoryRole,
+        getModuleSettings: () => settings, getStmbState: () => state,
+        console: { error: () => assert.fail('Prompt failed') },
+        ...hooks,
+    });
+}
+
+test('auto prompts skip unready and previously offered tiers, count group entries once and stop after Cosmogony', async () => {
     const settings = { autoConsolidationPromptEnabled: true, autoConsolidationTargetTiers: [17, 7, 1], summaryTierMinimums: { 7: 2, 17: 1 } };
     const entries = [
         { stmemorybooks: true, type: 'epic', STMB_memoryRole: 'group' },
@@ -108,14 +118,10 @@ test('auto prompts skip unready and previously offered tiers, count group entrie
     ];
     let reads = 0;
     const opened = [];
-    const code = ['maybePromptAutoConsolidation', 'clearAutoConsolidationPromptState', 'runPostConsolidationCommitFlow'].map(stmbFunction).join('\n');
-    const { check, after } = vm.runInNewContext(code + '\n;({check: maybePromptAutoConsolidation, after: runPostConsolidationCommitFlow})', {
-        ...tiers, ...summaries, hasStmbSharedRoles, filterStmbMemoryRole,
-        getModuleSettings: () => settings, getStmbState: () => state,
+    const { check, after } = createAutoPromptFlow(settings, {
         loadWorldInfo: async () => { reads++; return { entries }; },
         showAutoConsolidationPromptPopup: async () => true,
         showSummaryConsolidationPopup: async options => opened.push([options.initialTargetTier, options.initialLorebookName]),
-        console: { error: () => assert.fail('Prompt failed') },
     });
     await check(1, { lorebookName: 'Selected' });
     assert.deepEqual(opened, [[17, 'Selected']]);
@@ -129,14 +135,41 @@ test('auto prompts skip unready and previously offered tiers, count group entrie
     assert.deepEqual(opened[1], [7, 'Selected']);
 
     settings.autoConsolidationTargetTiers = [1, 2];
-    state.autoConsolidationLastPromptKey = '1:5';
     for (let i = 0; i < 5; i++) {
         entries.push({ stmemorybooks: true, type: 'memory', STMB_memoryRole: 'group' });
         entries.push({ stmemorybooks: true, type: 'arc', STMB_memoryRole: 'group' });
     }
     await check(1, { lorebookName: 'Selected' });
-    assert.deepEqual(opened.slice(2), [[2, 'Selected']]);
-    assert.equal(state.autoConsolidationLastPromptKey, '2:5');
+    await check(1, { lorebookName: 'Selected' });
+    assert.deepEqual(opened.slice(2), [[1, 'Selected'], [2, 'Selected']]);
+});
+
+test('declined consolidation prompts stay suppressed independently until the count changes or that tier commits', async () => {
+    const settings = { autoConsolidationPromptEnabled: true, autoConsolidationTargetTiers: [2, 3], summaryTierMinimums: { 2: 1, 3: 1 } };
+    const entries = ['arc', 'chapter'].map(type => ({ stmemorybooks: true, type }));
+    const prompts = [];
+    const { check, after } = createAutoPromptFlow(settings, {
+        loadWorldInfo: async () => ({ entries }),
+        showAutoConsolidationPromptPopup: async ({ targetLabel, eligibleCount }) => {
+            prompts.push([targetLabel, eligibleCount]);
+            return false;
+        },
+    });
+    const options = { lorebookName: 'Selected' };
+    for (let i = 0; i < 3; i++) {
+        entries.push({ stmemorybooks: true, type: 'memory' });
+        await check(1, options);
+    }
+    assert.deepEqual(prompts, [['chapter', 1], ['book', 1]]);
+
+    entries.push({ stmemorybooks: true, type: 'arc' });
+    await check(1, options);
+    await check(1, options);
+    assert.deepEqual(prompts.slice(2), [['chapter', 2]]);
+
+    await after({ ...options, created: 1, normalizedTargetTier: 2 });
+    await check(1, options);
+    assert.deepEqual(prompts.slice(3), [['chapter', 2]]);
 });
 
 test('manual repair sends canonical group source UIDs and fingerprints, then releases the task before follow-up', async () => {

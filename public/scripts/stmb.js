@@ -150,6 +150,7 @@ import {
     generateSidePromptFromSnapshot,
     runSidePrompt,
     runSidePromptSet,
+    snapshotSidePromptProfile,
     toggleSidePromptEnabled,
 } from './stmb-sideprompts.js';
 import {
@@ -361,7 +362,7 @@ const DURABLE_SYNC_STATE_KEYS = [
     'manualCharacterLorebooks',
     'narratorMode',
     'contextSettingKey',
-    'autoConsolidationLastPromptKey',
+    'autoConsolidationLastPromptCounts',
     'autoRollbackPolicy',
 ];
 
@@ -1901,7 +1902,8 @@ async function refreshPlannerEffectsFromJobs(jobs = []) {
 let stmbJobExecutorsRegistered = false;
 const STMB_VOLATILE_STATE_KEYS = new Set([
     'autoSummaryNextPromptAt',
-    'autoConsolidationLastPromptKey',
+    'autoConsolidationLastPromptCounts',
+    'autoConsolidationLastPromptKey', // Keep removing the old single prompt key from chat metadata.
 ]);
 const stmbVolatileStateByChat = new Map();
 
@@ -9970,10 +9972,8 @@ async function saveMemoryObjectToLorebook(memoryObject, { lorebookName, range, c
 
 function clearAutoConsolidationPromptState(targetTier, sceneContext = null) {
     const state = getStmbState(sceneContext);
-    const prefix = `${requireSummaryTarget(targetTier)}:`;
-    if (typeof state.autoConsolidationLastPromptKey === 'string' && state.autoConsolidationLastPromptKey.startsWith(prefix)) {
-        delete state.autoConsolidationLastPromptKey;
-    }
+    const tier = requireSummaryTarget(targetTier);
+    delete state.autoConsolidationLastPromptCounts?.[tier];
 }
 
 function listSummaryConsolidationPresets() {
@@ -10179,9 +10179,9 @@ async function maybePromptAutoConsolidation(minTargetTier, options = {}) {
                 return;
             }
             const state = getStmbState(sceneContext);
-            const promptKey = `${targetTier}:${eligibleCount}`;
-            if (state.autoConsolidationLastPromptKey === promptKey) continue;
-            state.autoConsolidationLastPromptKey = promptKey;
+            state.autoConsolidationLastPromptCounts ??= {};
+            if (state.autoConsolidationLastPromptCounts[targetTier] === eligibleCount) continue;
+            state.autoConsolidationLastPromptCounts[targetTier] = eligibleCount;
 
             const shouldOpen = await showAutoConsolidationPromptPopup({
                 eligibleCount,
@@ -12430,7 +12430,7 @@ async function buildSidePromptRegenerationDraft(lorebookName, lorebookData, entr
         snapshot,
         sceneContext,
         contextSettingKey: source.contextSettingKey,
-        profile: source.memorySettings.profileSettings,
+        profile: source.sidePrompt.profile,
         lorebookName,
         lorebookData,
         compiledScene,
@@ -12481,7 +12481,8 @@ async function executeRegenerationJob(job, context) {
             const lorebookData = await loadWorldInfo(lorebookName);
             const entry = getRegenerationEntryByUid(lorebookData, entryUid);
             const eligibility = getRegenerationEligibility(entry, lorebookData);
-            if (!eligibility.eligible || (targetIndex > 0 && eligibility.kind !== 'memory')) {
+            const templateChanged = targetIndex === 0 && eligibility.snapshot?.templateKey !== job.payload.sidePrompt?.templateKey;
+            if (!eligibility.eligible || templateChanged || (targetIndex > 0 && eligibility.kind !== 'memory')) {
                 throw new Error(getRegenerationDisabledMessage(eligibility));
             }
             if (targetIndex === 0) {
@@ -12640,7 +12641,10 @@ async function handleLorebookEntryRegeneration(button) {
             sceneContext,
             linkedTargets,
         });
+        const templateKey = eligibility.snapshot?.templateKey;
+        const template = templateKey ? await getTemplate(templateKey) : null;
         if (!isSceneContextCurrent(sceneContext)) return;
+        if (templateKey && !template) throw new Error(translate('The side-prompt template used for this run no longer exists.'));
         const profile = buildEffectiveMemoryProfile(getChatMemoryProfile(stmbSettings));
         Object.assign(input.payload, {
             groupPolicy: captureStmbGroupPolicy(getModuleSettings(), sceneContext),
@@ -12649,12 +12653,16 @@ async function handleLorebookEntryRegeneration(button) {
             narratorConfig: structuredClone(getCurrentNarratorConfig(sceneContext)),
             includeHidden: Boolean(getModuleSettings().unhideBeforeMemory),
             contextSettingKey: getChatContextSettingKey(),
-            memorySettings: {
+        });
+        if (template) {
+            input.payload.sidePrompt = { templateKey, profile: snapshotSidePromptProfile(stmbSettings, template, profile) };
+        } else {
+            input.payload.memorySettings = {
                 profileSettings: await snapshotStmbProfileConnection(profile),
                 summaryCount: normalizeMemoryContextCount(getModuleSettings().defaultMemoryCount),
-            },
-            consolidationProfile: await snapshotStmbProfileConnection(getChatMemoryProfile(stmbSettings, null, true)),
-        });
+            };
+            input.payload.consolidationProfile = await snapshotStmbProfileConnection(getChatMemoryProfile(stmbSettings, null, true));
+        }
         input.sceneContext = structuredClone(sceneContext);
         if (eligibility.kind === 'memory' && !linkedEntries.length && !hasLinkedManualGroupMetadata(entry)
             && !entry.STMB_narratorOwnerIds && !entry.STMB_narratorParticipantIds && !sceneContext.isGroupChat

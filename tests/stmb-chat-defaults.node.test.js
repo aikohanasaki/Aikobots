@@ -143,11 +143,12 @@ test('settings selectors distinguish inheritance, missing selections and the eff
     assert.match(render(), /value="inherit" selected/);
 });
 
+const sideSource = readFileSync(new URL('../public/scripts/stmb-sideprompts.js', import.meta.url), 'utf8');
+const profileHelpers = sideSource.slice(sideSource.indexOf('function snapshotSidePromptProfile('), sideSource.indexOf('function formatRateLimitDelay('));
+
 test('Side Prompt snapshots inherit the chat profile and retain explicit overrides', () => {
-    const sideSource = readFileSync(new URL('../public/scripts/stmb-sideprompts.js', import.meta.url), 'utf8');
-    const helpers = sideSource.slice(sideSource.indexOf('function snapshotSidePromptProfile('), sideSource.indexOf('function formatRateLimitDelay('));
     const state = { memoryProfileKey: 'chat' };
-    const api = vm.runInNewContext(helpers + '; ({ snapshotSidePromptProfile })', {
+    const api = vm.runInNewContext(profileHelpers + '; ({ snapshotSidePromptProfile })', {
         getActiveStmbProfile, getContext: () => ({ chatMetadata: { STMemoryBooks: state } }), STMB_METADATA_KEY: 'STMemoryBooks', structuredClone,
     });
     const config = settings();
@@ -158,4 +159,42 @@ test('Side Prompt snapshots inherit the chat profile and retain explicit overrid
     config.profiles[2].name = 'Later edit';
     assert.equal(queued.profileKey, 'chat');
     assert.equal(queued.name, 'Chat');
+});
+
+test('Side Prompt regeneration uses the connection selected at enqueue and rejects a different template', async () => {
+    const regeneration = source.slice(source.indexOf('async function buildSidePromptRegenerationDraft('), source.indexOf('async function handleLorebookEntryCompaction('));
+    for (const overrideProfileEnabled of [true, false]) {
+        const config = settings();
+        config.profiles[1].connectionProfileId = 'override';
+        config.profiles[2].connectionProfileId = 'inherited';
+        const template = { settings: { overrideProfileEnabled, overrideProfileIndex: 1 } };
+        const snapshot = { templateKey: 'tracker', chatId: 'chat' };
+        const requests = [];
+        let job;
+        const api = vm.runInNewContext(profileHelpers + regeneration + '; ({ handleLorebookEntryRegeneration, executeRegenerationJob })', {
+            structuredClone, getActiveStmbProfile, stmbSettings: config, getModuleSettings: () => config.moduleSettings,
+            buildStmbSceneContext: () => ({ chatId: 'chat' }), getStmbChatKey: () => 'chat', isSceneContextCurrent: () => true,
+            hasActiveStmbTasks: () => false, hasActiveStmbJobs: () => false, getLorebookStorageForRequest: () => 'user',
+            loadWorldInfo: async () => ({}), getRegenerationEntryByUid: () => ({}), hashRegenerationEntry: () => 'hash',
+            getRegenerationEligibility: () => ({ eligible: true, kind: 'sidePrompt', snapshot }),
+            getRegenerationDisabledMessage: () => 'target changed', findLinkedManualGroupEntries: async () => [],
+            buildRegenerationJobInput: ({ lorebookName, entryUid }) => ({ lorebookName, payload: { entryUid } }),
+            getTemplate: async key => key === 'tracker' ? template : null, getChatMemoryProfile: () => config.profiles[2],
+            buildEffectiveMemoryProfile: structuredClone, createConnectionProfileRequestSnapshot: profileId => ({ profileId }),
+            captureStmbGroupPolicy: () => ({}), getCurrentRegenerationLorebookNames: () => [],
+            getCurrentNarratorConfig: () => ({}), getChatContextSettingKey: () => '', enqueueStmbJob: input => { job = input; },
+            captureStmbSceneRange: async () => ({ compiledScene: { messages: [{}] } }),
+            generateSidePromptFromSnapshot: async ({ profile }) => { requests.push(profile.connectionSnapshot.profileId); return 'draft'; },
+            throwIfStmbAborted: () => {}, awaitStmbJobApproval: async () => null, isStmbAbortError: () => false,
+            translate: value => value, toastr: { error: message => { if (!job) assert.fail(message); } },
+        });
+        await api.handleLorebookEntryRegeneration({ dataset: { lorebookName: 'book', entryUid: '1' } });
+        template.settings.overrideProfileEnabled = !overrideProfileEnabled;
+        config.profiles[1].connectionProfileId = config.profiles[2].connectionProfileId = 'later';
+        const context = { job, setState() {}, patch() {} };
+        await api.executeRegenerationJob(job, context);
+        snapshot.templateKey = 'different';
+        await assert.rejects(api.executeRegenerationJob(job, context), /target changed/);
+        assert.deepEqual(requests, [overrideProfileEnabled ? 'override' : 'inherited']);
+    }
 });
