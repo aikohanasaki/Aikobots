@@ -17900,7 +17900,11 @@ async function displayUnmigratedChats(details, orphanKey = null) {
         });
         if (!response.ok) throw new Error('migration_list_unavailable');
         const entries = await response.json();
-        if (!section[0].isConnected || !entries.length) return;
+        if (!section[0].isConnected) return;
+        if (!entries.length) {
+            section.remove();
+            return;
+        }
         section.append($('<div class="manage_chats_section_title"></div>').text(t`Unmigrated chats`));
         for (const entry of entries) {
             const row = $('<div class="flex-container alignitemscenter gap5px"></div>').appendTo(section);
@@ -23205,6 +23209,11 @@ jQuery(async function () {
     const chatElementScroll = document.getElementById('chat');
     const chatScrollHandler = async function () {
         if (!hasActiveChatSelection() || power_user.waifuMode || isRunningHistoryWindowNavigation || isHistoryWindowNavigationQueued || isChatSaving) {
+            return;
+        }
+
+        // Clearing the DOM can fire a scroll while clearChat still awaits prompt storage for the old chat.
+        if (!chatElementScroll.querySelector(':scope > .mes')) {
             return;
         }
 

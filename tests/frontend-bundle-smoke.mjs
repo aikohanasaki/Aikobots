@@ -702,6 +702,45 @@ async function testChatMigration(page, dataRoot, avatar) {
     await page.unroute('**/api/translate/**');
 }
 
+/** Check welcome ordering when a scroll fires while the previous chat is being cleared. */
+async function testChatClose(page) {
+    await page.evaluate(async () => {
+        const context = globalThis.SillyTavern.getContext();
+        context.chat.push({ name: 'User', is_user: true, mes: 'Synthetic reply.' });
+        await context.saveChat();
+        await context.reloadCurrentChat();
+    });
+    assert.equal(await page.locator('#chat > .mes').count(), 2);
+    const scrollOnClear = () => page.locator('#chat').evaluate(chat => {
+        // Deliver the scroll caused by removing the messages while clearChat awaits prompt storage.
+        const observer = new MutationObserver(() => {
+            if (chat.childElementCount) return;
+            observer.disconnect();
+            chat.dispatchEvent(new Event('scroll'));
+        });
+        observer.observe(chat, { childList: true });
+    });
+    const checkWelcome = async () => {
+        await page.locator('#chat > .welcomePanel').waitFor();
+        await page.locator('#chat > .mes[mesid="0"]').waitFor();
+        assert.deepEqual(await page.locator('#chat > .welcomePanel, #chat > .mes').evaluateAll(elements =>
+            elements.map(element => element.getAttribute('mesid') ?? 'panel')), ['panel', '0']);
+        await page.locator('#chat > .mes .character_catalog_button').waitFor();
+    };
+
+    await scrollOnClear();
+    await page.locator('#top_chat_bar_close_chat').click();
+    await checkWelcome();
+
+    await page.locator('#chat .recentChat .characterName').filter({ hasText: 'Revision Smoke' }).click();
+    await page.locator('#chat > .mes[mesid="1"]').waitFor();
+    await page.evaluate(() => { globalThis.SillyTavern.getContext().powerUserSettings.delete_current_chat_to_welcome = true; });
+    await scrollOnClear();
+    await page.locator('#top_chat_bar_delete_chat').click();
+    await page.locator('dialog[open] .popup-button-ok').last().click();
+    await checkWelcome();
+}
+
 /** Exercises revision recovery through the real chat UI and synthetic persisted chats. */
 async function testChatRevisionRecovery(page, dataRoot) {
     const avatar = await page.evaluate(async () => {
@@ -1994,7 +2033,7 @@ try {
         await testWrappedPresentation(page);
         await testWrappedLocalization(page);
         assert.deepEqual(pageErrors, [], 'Account Statistics produced browser errors.');
-    } else if (process.argv.includes('--chat-migration')) {
+    } else if (process.argv.includes('--chat-migration') || process.argv.includes('--chat-close')) {
         const avatar = await page.evaluate(async () => {
             const ctx = SillyTavern.getContext();
             const result = await fetch('/api/characters/create', {
@@ -2008,7 +2047,11 @@ try {
             await current.selectCharacterById(current.characters.findIndex(character => character.avatar === avatar));
             return avatar;
         });
+        if (process.argv.includes('--chat-close')) {
+            await testChatClose(page);
+        } else {
             await testChatMigration(page, dataRoot, avatar);
+        }
         assert.deepEqual(pageErrors, []);
     } else if (process.argv.includes('--chat-revision')) {
         if (process.argv.includes('--zai-before-chat-revision')) await testZaiModelDiscovery(page);
