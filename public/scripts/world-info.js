@@ -4157,7 +4157,11 @@ export async function loadWorldInfo(name, { forceReload = false } = {}) {
     }
 
     const draft = pendingWorldInfoEdits.get(name);
-    if (draft && !forceReload) return draft;
+    if (draft && !forceReload) {
+        const cloned = structuredClone(draft);
+        if (worldInfoVersions.has(draft)) worldInfoVersions.set(cloned, worldInfoVersions.get(draft));
+        return cloned;
+    }
     if (!forceReload && worldInfoCache.has(name)) {
         const cached = worldInfoCache.get(name);
         if (persistedWorldInfoVersions.has(name)) worldInfoVersions.set(cached, persistedWorldInfoVersions.get(name));

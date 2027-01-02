@@ -75,6 +75,7 @@ test('fresh loading never falls back to cached data after access is denied', asy
     let requests = 0;
     const cached = { entries: { 0: { uid: 0 } } };
     const context = vm.createContext({
+        pendingWorldInfoEdits: new Map(), persistedWorldInfoVersions: new Map(),
         worldInfoCache: new Map([['Synthetic', cached]]),
         getRequestHeaders: () => ({}), getLorebookStorageForRequest: () => 'secure',
         fetch: async () => { requests++; return { ok: false }; },
@@ -84,6 +85,33 @@ test('fresh loading never falls back to cached data after access is denied', asy
     assert.equal(requests, 0);
     assert.equal(await context.loadWorldInfo('Synthetic', { forceReload: true }), null);
     assert.equal(requests, 1);
+});
+
+test('a failed move leaves the pending source save intact and draft reads retain their version', async () => {
+    const draft = { entries: { 0: { uid: 0, comment: 'Unsaved edit' } } };
+    const saves = [];
+    const context = vm.createContext({
+        structuredClone,
+        world_names: ['Source', 'Target'],
+        pendingWorldInfoEdits: new Map([['Source', draft]]),
+        worldInfoVersions: new WeakMap([[draft, 'draft-version']]),
+        persistedWorldInfoVersions: new Map([['Source', 'newer-version']]),
+        worldInfoCache: new Map([['Target', { entries: {} }]]),
+        getFreeWorldEntryUid: () => 0,
+        deleteWIOriginalDataValue: () => {},
+        saveWorldInfo: async (name, data) => {
+            saves.push([name, data.entries[0].comment]);
+            throw Object.assign(new Error('Conflict'), { type: 'LorebookVersionConflict' });
+        },
+        t: strings => strings[0], toastr: { error() {} }, console: { error() {} },
+    });
+    vm.runInContext(loadWorld, context);
+    vm.runInContext(section('export async function moveWorldInfoEntries(', 'function updateWorldInfoSharedManageButton(').replace('export ', ''), context);
+    const source = await context.loadWorldInfo('Source');
+    assert.equal(context.worldInfoVersions.get(source), 'draft-version');
+    assert.equal(await context.moveWorldInfoEntries('Source', 'Target', [0]), false);
+    assert.deepEqual(saves, [['Target', 'Unsaved edit']]);
+    assert.equal(draft.entries[0]?.comment, 'Unsaved edit');
 });
 
 test('group states survive rebuilds and reloads without initialization writes', () => {
