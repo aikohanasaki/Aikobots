@@ -6,6 +6,7 @@ import { stmbOperationConflict } from './stmb-operations.js';
 import { validateMemoryObject } from '../public/scripts/stmb-core.js';
 
 const leaseMs = 45000;
+const TERMINAL_STATES = new Set(['completed', 'failed', 'canceled']);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 /** Store only the validated workflow inputs and a hash of the original submission. */
@@ -111,7 +112,7 @@ export function claimStmbJob(now = Date.now()) {
 /** Fence every state transition with the current worker's unexpired lease. */
 export function updateStmbClaim(row, state, { draft = row.draft, result = row.result, resume = null } = {}) {
     const now = Date.now();
-    const terminal = ['completed', 'failed', 'canceled'].includes(state);
+    const terminal = TERMINAL_STATES.has(state);
     const input = JSON.parse(row.input);
     const storedInput = terminal ? JSON.stringify({ scene: input.scene, range: input.range, lorebookName: input.lorebookName, type: input.type }) : row.input;
     const updated = openStmbJobDatabase().prepare(`UPDATE stmb_jobs SET state = ?, draft = ?, result = ?, resume_state = ?, input = ?,
@@ -143,7 +144,9 @@ function summarize(row) {
     const { lorebookName, type = 'memory' } = row;
     return {
         id: row.id, version: row.version, state: row.state, type, durable: true,
-        createdAt: row.created_at, updatedAt: row.updated_at, sceneContext: scene, range, lorebookName,
+        createdAt: row.created_at, updatedAt: row.updated_at,
+        finishedAt: TERMINAL_STATES.has(row.state) ? row.updated_at : null,
+        sceneContext: scene, range, lorebookName,
         chatTitle: scene.chatId, characterName: scene.characterName,
         approvalRequest: row.state === 'awaiting_approval' ? {
             kind: row.approval_kind || (['memory', 'sidePrompt', 'regeneration', 'consolidation'].includes(type) ? `${type}Approval` : 'topicalClipApproval'),

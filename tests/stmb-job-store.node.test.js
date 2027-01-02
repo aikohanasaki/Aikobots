@@ -79,6 +79,25 @@ test('drafts survive a database reopen, approvals are versioned and private, and
     assert.equal(readStmbJob(user, job.id).draft, null);
 });
 
+test('terminal job summaries keep their finish time across later reads', t => {
+    setup(t);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    for (const state of ['completed', 'failed', 'canceled']) {
+        const job = input();
+        admitStmbJob(user, {}, job);
+        const summary = () => listStmbJobs(user).find(row => row.id === job.id);
+        assert.equal(summary().finishedAt, null);
+        const claim = claimStmbJob();
+        now += 5000;
+        updateStmbClaim(claim, state);
+        const finishedAt = now;
+        assert.equal(summary().finishedAt, finishedAt);
+        now += 60000;
+        assert.equal(summary().finishedAt, finishedAt);
+    }
+});
+
 test('only displacement of a live tab changes takeover authorization', async t => {
     setup(t);
     const a = randomUUID();
