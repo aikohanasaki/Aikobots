@@ -249,10 +249,11 @@ export async function handleStmbJobs(request, action) {
             }
             const row = readStmbJob(current.profile, body.id);
             const previous = JSON.parse(row.authorization);
-            const cancel = ['cancel', 'reject'].includes(body.action);
+            const cancel = action === 'action' && ['cancel', 'reject'].includes(body.action);
+            const resume = action === 'action' && body.action === 'continue';
             if (!cancel && ((previous.revoked || '') !== (auth.revoked || '') || previous.epoch !== authorization.epoch)) throw stmbOperationConflict();
-            if (!cancel && previous.takeover !== auth.takeover && body.action !== 'continue') throw stmbOperationConflict();
-            if (!['cancel', 'reject'].includes(body.action)) loadBook(current, JSON.parse(row.input).lorebookName);
+            if (!cancel && !resume && previous.takeover !== auth.takeover) throw stmbOperationConflict();
+            if (!cancel) loadBook(current, JSON.parse(row.input).lorebookName);
             if (action === 'get') {
                 if (row.state !== 'awaiting_approval') throw stmbOperationConflict();
                 const input = JSON.parse(row.input);
@@ -304,7 +305,7 @@ export async function handleStmbJobs(request, action) {
 }
 
 /** Run a private provider call with an in-memory sink. Only the parsed memory crosses the checkpoint. */
-async function generate(user, input, scene, book, signal) {
+async function generate(user, input, scene, book, signal, request = requestProvider) {
     const side = input.type === 'sidePrompt' ? prepareSidePromptJob(input, scene, book) : null;
     const memoryBook = input.type === 'regeneration' ? prepareRegenerationJob(input, book) : book;
     const memory = !input.type || input.type === 'regeneration';
@@ -312,7 +313,7 @@ async function generate(user, input, scene, book, signal) {
         moduleSettings: { defaultMemoryCount: input.summaryCount, promptBlockOrders: { summary: input.order } },
     });
     const schema = memory && !input.profile.skipStructuredOutput ? { name: 'stmb_memory', strict: true, value: STMB_DEFAULT_MEMORY_SCHEMA } : null;
-    const value = await requestProvider(user, input, signal, prompt, schema);
+    const value = await request(user, input, signal, prompt, schema);
     if (!memory) {
         const text = value.choices?.[0]?.message?.content;
         if (typeof text !== 'string' || !text.trim()) throw stmbOperationConflict();
@@ -320,8 +321,9 @@ async function generate(user, input, scene, book, signal) {
             if (!hasCompleteSidePromptFormat(text, side.resolvedFormat)) throw stmbOperationConflict();
             return { content: text.trim() };
         }
-        return { content: input.type !== 'compaction' ? normalizeTopicalClipDraftBody(text, input.title) : text.trim(),
-            disableOriginals: input.disableOriginals };
+        const content = input.type === 'compaction' ? text.trim() : normalizeTopicalClipDraftBody(text, input.title);
+        if (input.type === 'topicalClip' && !content) throw stmbOperationConflict();
+        return { content, disableOriginals: input.disableOriginals };
     }
     return parseStructuredMemoryResponse(value);
 }
@@ -500,7 +502,7 @@ export async function runStmbJob(row, provider = generate, request = requestProv
             row.draft = JSON.stringify(next.draft);
             return await authorized(row, () => updateStmbClaim(row, next.state), next.state);
         }
-        const draft = await provider(dispatch.user, dispatch.step || input, dispatch.compiled, dispatch.book, controller.signal);
+        const draft = await provider(dispatch.user, dispatch.step || input, dispatch.compiled, dispatch.book, controller.signal, request);
         let next = input.preview ? 'awaiting_approval' : 'saving';
         if (input.items) {
             draft.outputs = JSON.parse(row.draft)?.outputs || [];

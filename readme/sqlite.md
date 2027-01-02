@@ -1318,6 +1318,8 @@ Generation checkpoints retain parsed results for linked copies, side-prompt sets
 
 Clip jobs use source IDs and hashes. Compaction stamps `STMB_compactionId`, combination stamps `STMB_operationId`, and Topical Clips stamp `STMB_clipJobId`. Regeneration, side prompts and Memory Assistance stamp `STMB_regenerationJobId`, `STMB_sidePromptJobId` and `STMB_assistanceJobId`. These server-generated IDs distinguish a replay from a second write. Consolidation uses the existing batch receipt with the original source fingerprints. Automatic Clip additions and their report share one ordinary-book save.
 
+Queued Topical Clip jobs resolve an existing entry only in update mode. Creation ignores any supplied target UID and requires an unused Clip title. Updates verify the target UID, headline, content hash and disabled state again under the lorebook lock. Generation, approval and save reject a draft if its normalized body is empty. These checks apply to pending jobs without a schema migration.
+
 The tab queue handles legacy credentials, custom and streaming transports, unsupported providers, regex, protected context, unsaved compaction text, linked or non-base regeneration and consolidation with shared roles, group topology or an oversized prompt. An unsupported step keeps its dependent workflow in the tab queue. Jobs show a warning for tab-only work.
 
 Writable chat opens add the partial index `idx_stmb_unresolved` through the existing transactional schema upgrade. Pending work uses this index and individual lookups use the primary key. Deletion rollback still reads historical targets.

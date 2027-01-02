@@ -130,7 +130,9 @@ export async function captureClipMessages(user, input) {
 /** Revalidate the original source and destination under the normal lorebook then chat locks. */
 async function saveTopicalJob(user, input, draft) {
     const { lorebookName, attribution, title, format, keywords, profileOverrides, scene } = input;
-    const content = renderClipFormat(format, title, normalizeTopicalClipDraftBody(draft.content, title));
+    const body = normalizeTopicalClipDraftBody(draft.content, title);
+    if (!body) throw stmbOperationConflict();
+    const content = renderClipFormat(format, title, body);
     await withLorebookManagementTransaction(async transaction => {
         const { data } = getLorebookForManagement(user, lorebookName, false, 'user', { rejectSecureShadow: true });
         const entries = Object.values(data.entries);
@@ -175,8 +177,9 @@ export function resolveClipInputs(input, book, sourceMessages) {
             if (!entry?.stmemorybooks || stableHashTopicalSourceEntry(entry) !== source.hash) throw stmbOperationConflict();
             return entry;
         });
-        const target = entries.find(item => String(item.uid) === input.targetUid);
+        let target = null;
         if (input.mode === 'update') {
+            target = entries.find(item => String(item.uid) === input.targetUid);
             if (!target || getClipHeadlineFromTitle(target.comment) !== input.title
                 || stableHashString(String(target.content || '')) !== input.targetContentHash
                 || Boolean(target.disable) !== input.targetDisabled) throw stmbOperationConflict();

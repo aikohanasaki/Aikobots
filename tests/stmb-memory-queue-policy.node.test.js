@@ -5,8 +5,44 @@ import vm from 'node:vm';
 
 import {
     findOverlappingManagedMemoryEntry,
+    parseStructuredMemoryResponse,
     shouldBlockStmbMemoryPreparation,
 } from '../public/scripts/stmb-core.js';
+
+test('plain-text memory cleanup respects the queued regex selection and enable flag', async () => {
+    const source = fs.readFileSync(new URL('../public/scripts/stmb.js', import.meta.url), 'utf8');
+    const functions = [
+        'normalizeMemoryContextCount', 'buildMemoryRequestSettings', 'shouldSkipStructuredOutput',
+        'cloneRegexScriptEnabled', 'applySelectedRegex', 'requestPlainTextMemory', 'requestStructuredMemory',
+    ].map(name => {
+        const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
+        assert.notEqual(start, -1);
+        return source.slice(start, source.indexOf('\n}', start) + 2);
+    });
+    const memory = { title: 'Test', content: 'Example.', keywords: ['test'] };
+    const live = { useRegex: true, selectedRegexIncoming: ['idx:0'] };
+    const moduleSettings = structuredClone(live);
+    live.selectedRegexIncoming = [];
+    const request = vm.runInNewContext(functions.join('\n') + '; requestStructuredMemory', {
+        stmbSettings: { moduleSettings: live },
+        getModuleSettings: () => live,
+        firstRunInitSummaryPromptPresets: async () => {},
+        buildMemoryPromptText: () => 'Prompt',
+        buildStmbGenerateData: async () => ({}),
+        generateStmbText: async () => ({ text: JSON.stringify(memory).replaceAll('"', '&quot;') }),
+        assertNoProviderTruncation: () => {},
+        getRegexScripts: () => [{ pattern: /&quot;/g }],
+        runRegexScript: (script, text) => text.replace(script.pattern, '"'),
+        parseStructuredMemoryResponse,
+    });
+    const options = { moduleSettings, worldInfoOverride: {}, contextSettingKey: 'test', additionalContextEntries: [] };
+    for (const skipStructuredOutput of [true, false]) {
+        assert.deepEqual(await request({}, { skipStructuredOutput }, 'test', 0, null, null, options), memory);
+    }
+    moduleSettings.useRegex = false;
+    await assert.rejects(request({}, { skipStructuredOutput: true }, 'test', 0, null, null, options),
+        { name: 'StmbStructuredParseError' });
+});
 
 test('explicit memories may prepare while queued jobs are active', () => {
     assert.equal(shouldBlockStmbMemoryPreparation({ hasActiveJob: true }), false);

@@ -22,11 +22,12 @@ setConfigFilePath(path.resolve('config.yaml'));
 const { getBackgroundUser, initUserStorage } = await import('../src/users.js');
 const { activeSessionStore } = await import('../src/active-session-store.js');
 const { handleStmbJobs, runStmbJob } = await import('../src/stmb-job-worker.js');
+const { saveClipJob } = await import('../src/stmb-clip-jobs.js');
 const { claimStmbJob, readStmbJob } = await import('../src/stmb-job-store.js');
 const { closeGenerationJobStore, openStmbJobDatabase, createGenerationJob, claimScheduledGenerationJob, finishGenerationJob } = await import('../src/generation-job-store.js');
 const { SECRET_KEYS, writeSecret } = await import('../src/endpoints/secrets.js');
 const { loadDb, setMessages, getChatHeader } = await import('../src/sqlite-manager.js');
-const { createUserLorebookForManagement, getLorebookForManagement } = await import('../src/lorebook-repository.js');
+const { createUserLorebookForManagement, deleteLorebookForManagement, getLorebookForManagement } = await import('../src/lorebook-repository.js');
 const { resolveCharacterChatFilePath } = await import('../src/chat-paths.js');
 
 test('a released tab can leave a job running and another tab can approve the original draft', async t => {
@@ -357,6 +358,58 @@ test('a released tab can leave a job running and another tab can approve the ori
     await handleStmbJobs({ user, headers, body: { id: update.id, action: 'cancel', actionId: randomUUID(),
         version: readStmbJob(user.profile, update.id).version } }, 'action');
     await runStmbJob(claimStmbJob());
+    const readClips = () => getLorebookForManagement(user, 'Test', false, 'user').data.entries;
+    const memoryUpdate = { ...update, messageSource: null, format: 'Clip: {{CONTENT}}' };
+    const emptyBodies = ['{"content":""}', '=== About Topic ===\n\n=== END About Topic ==='];
+    await t.test('Topical Clip creation ignores an existing target UID in both prompt and save', async () => {
+        const create = { ...topical, id: randomUUID(), topic: 'Other', title: 'About Other', keywords: ['Other'],
+            targetUid: update.targetUid, template: 'Existing: {{EXISTING_CLIP}}', sources: currentSources, sourceSnapshot: currentSources,
+            messageSource: null };
+        await handleStmbJobs({ user, headers, body: create }, 'submit');
+        let prompt;
+        await runStmbJob(claimStmbJob(), undefined, async (_user, _input, _signal, text) => {
+            prompt = text;
+            return { choices: [{ message: { content: 'New Clip' } }] };
+        });
+        await runStmbJob(claimStmbJob());
+        assert.equal(readStmbJob(user.profile, create.id).state, 'completed');
+        const entries = readClips();
+        assert.deepEqual(entries[saved.uid], saved);
+        assert.equal(Object.values(entries).find(entry => entry.comment === 'About Other [STMB Clip]').content, 'New Clip');
+        assert.equal(prompt, 'Existing: ');
+    });
+    await t.test('Topical Clip updates stop empty generated bodies before auto-save', async () => {
+        for (const content of emptyBodies) {
+            const id = randomUUID();
+            await handleStmbJobs({ user, headers, body: { ...memoryUpdate, id } }, 'submit');
+            await runStmbJob(claimStmbJob(), undefined, async () => ({ choices: [{ message: { content } }] }));
+            const job = readStmbJob(user.profile, id);
+            assert.equal(job.state, 'needs_review');
+            assert.equal(job.draft, null);
+            assert.deepEqual(readClips()[saved.uid], saved);
+            await handleStmbJobs({ user, headers, body: { id, version: job.version, action: 'cancel', actionId: randomUUID() } }, 'action');
+            await runStmbJob(claimStmbJob());
+        }
+    });
+    await t.test('Topical Clip updates reject empty normalized bodies at approval and save', async () => {
+        const id = randomUUID();
+        await handleStmbJobs({ user, headers, body: { ...memoryUpdate, id, preview: true } }, 'submit');
+        await runStmbJob(claimStmbJob(), async () => ({ content: 'Draft' }));
+        const job = readStmbJob(user.profile, id);
+        assert.equal(job.state, 'awaiting_approval');
+        for (const content of emptyBodies) {
+            await assert.rejects(handleStmbJobs({ user, headers, body: { id, action: 'approve', actionId: randomUUID(),
+                version: job.version, memory: { content } } }, 'action'), { status: 409 });
+            assert.equal(readStmbJob(user.profile, id).state, 'awaiting_approval');
+            await assert.rejects(saveClipJob(user, JSON.parse(job.input), { content }), { status: 409 });
+            assert.deepEqual(readClips()[saved.uid], saved);
+        }
+        await handleStmbJobs({ user, headers, body: { id, version: job.version, action: 'approve', actionId: randomUUID(),
+            memory: { content: '{"content":"Corrected"}' } } }, 'action');
+        await runStmbJob(claimStmbJob());
+        assert.equal(readStmbJob(user.profile, id).state, 'completed');
+        assert.equal(readClips()[saved.uid].content, 'Clip: Corrected');
+    });
     const pending = { ...body, id: randomUUID(), operation: { ...body.operation, fingerprint: fingerprintStmbSource([{ ...message, mes: 'Edited exchange.' }]) },
         allowOverlap: true };
     await t.test('the first live takeover pauses queued work and a reset revokes it', async subtest => {
@@ -396,12 +449,16 @@ test('a released tab can leave a job running and another tab can approve the ori
     assert.equal(list.jobs.find(job => job.id === pending.id).state, 'paused');
     await assert.rejects(handleStmbJobs({ user, headers: oldHeaders, body: { id: pending.id } }, 'get'));
     await assert.rejects(handleStmbJobs({ user, headers, body: { id: pending.id } }, 'get'));
+    for (const action of ['cancel', 'reject', 'continue']) {
+        await assert.rejects(handleStmbJobs({ user, headers, body: { id: pending.id, action } }, 'get'), { status: 409 });
+    }
     const decision = { id: pending.id, action: 'continue', actionId: randomUUID(), version: readStmbJob(user.profile, pending.id).version };
     await handleStmbJobs({ user, headers, body: decision }, 'action');
     assert.deepEqual((await handleStmbJobs({ user, headers, body: { id: pending.id } }, 'get')).memory, memory);
     await activeSessionStore.resetUser(user.profile.handle);
     await activeSessionStore.takeOver(user.profile.handle, headers['x-tab-session-id']);
     await assert.rejects(handleStmbJobs({ user, headers, body: { id: pending.id } }, 'get'));
+    await assert.rejects(handleStmbJobs({ user, headers, body: { id: pending.id, action: 'cancel' } }, 'get'), { status: 409 });
     await handleStmbJobs({ user, headers, body: { ...decision, action: 'cancel', version: decision.version + 1, actionId: randomUUID() } }, 'action');
     await runStmbJob(claimStmbJob());
     assert.equal(readStmbJob(user.profile, pending.id).state, 'canceled');
@@ -409,4 +466,8 @@ test('a released tab can leave a job running and another tab can approve the ori
     await handleStmbJobs({ user, headers, body: retry }, 'submit');
     await runStmbJob(claimStmbJob(), async () => memory);
     assert.equal(readStmbJob(user.profile, retry.id).state, 'awaiting_approval');
+    await t.test('a review still requires the primary lorebook when the body requests cancellation', async () => {
+        await deleteLorebookForManagement(user, retry.lorebookName, { storage: 'user' });
+        await assert.rejects(handleStmbJobs({ user, headers, body: { id: retry.id, action: 'cancel' } }, 'get'), { status: 404 });
+    });
 });

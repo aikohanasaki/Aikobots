@@ -9025,15 +9025,13 @@ function shouldFallbackToPlainTextGeneration(error, generateData) {
         || combinedText.includes('structured output');
 }
 
-async function requestPlainTextMemory(promptText, profile, signal, onRateLimitWait = null, { applyIncomingRegex = false } = {}) {
+async function requestPlainTextMemory(promptText, profile, signal, onRateLimitWait = null, selectedRegexIncoming = null) {
     const result = await generateStmbText({
         generateData: await buildStmbGenerateData([{ role: 'user', content: promptText }], profile),
     }, { signal, onRateLimitWait });
     const rawText = String(result.text || '');
     assertNoProviderTruncation(result.providerResponse);
-    const cleanedText = applyIncomingRegex
-        ? applySelectedRegex(rawText, getModuleSettings().selectedRegexIncoming)
-        : rawText;
+    const cleanedText = applySelectedRegex(rawText, selectedRegexIncoming);
 
     try {
         return parseStructuredMemoryResponse(cleanedText);
@@ -9071,17 +9069,12 @@ async function requestStructuredMemory(compiledScene, profile, lorebookName, sum
         ? options.additionalContextEntries
         : await resolveAdditionalContextEntriesForKey(contextSettingKey);
     let promptText = buildMemoryPromptText(compiledScene, profile, worldInfo, requestSettings, additionalContextEntries);
-    if (requestSettings.moduleSettings.useRegex) {
-        promptText = applySelectedRegex(promptText, requestSettings.moduleSettings.selectedRegexOutgoing);
+    const { useRegex, selectedRegexOutgoing, selectedRegexIncoming } = requestSettings.moduleSettings;
+    if (useRegex) {
+        promptText = applySelectedRegex(promptText, selectedRegexOutgoing);
     }
 
-    if (shouldSkipStructuredOutput(profile)) {
-        return await requestPlainTextMemory(promptText, profile, signal, onRateLimitWait, {
-            applyIncomingRegex: Boolean(requestSettings.moduleSettings.useRegex),
-        });
-    }
-
-    if (!requestSettings.moduleSettings.useRegex) {
+    if (!useRegex && !shouldSkipStructuredOutput(profile)) {
         const finalGenerateData = await buildStmbGenerateData(
             [{ role: 'user', content: promptText }],
             profile,
@@ -9101,11 +9094,10 @@ async function requestStructuredMemory(compiledScene, profile, lorebookName, sum
                 provider: finalGenerateData.chat_completion_source,
                 model: finalGenerateData.model,
             });
-            return await requestPlainTextMemory(promptText, profile, signal, onRateLimitWait);
         }
     }
 
-    return await requestPlainTextMemory(promptText, profile, signal, onRateLimitWait, { applyIncomingRegex: true });
+    return await requestPlainTextMemory(promptText, profile, signal, onRateLimitWait, useRegex ? selectedRegexIncoming : null);
 }
 
 function serializeSummaryProviderResponse(providerResponse, fallback = '') {

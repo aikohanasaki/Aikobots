@@ -4,6 +4,7 @@ import { openStmbJobDatabase } from './generation-job-store.js';
 import { stmbOperationConflict } from './stmb-operations.js';
 
 import { validateMemoryObject } from '../public/scripts/stmb-core.js';
+import { normalizeTopicalClipDraftBody } from '../public/scripts/stmb-clip-prompt.js';
 
 const leaseMs = 45000;
 const TERMINAL_STATES = new Set(['completed', 'failed', 'canceled']);
@@ -235,6 +236,7 @@ export function actOnStmbJob(profile, authorization, body) {
             } else if (type && type !== 'regeneration') {
                 const { content, disableOriginals } = body.memory || JSON.parse(draft);
                 if (typeof content !== 'string' || (body.action === 'approve' && !content.trim())) throw stmbOperationConflict();
+                if (type === 'topicalClip' && body.action === 'approve' && !normalizeTopicalClipDraftBody(content, input.title)) throw stmbOperationConflict();
                 if (input.items) {
                     const { outputs } = JSON.parse(draft);
                     if (body.action === 'approve') outputs.push(content);
