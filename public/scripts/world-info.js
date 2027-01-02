@@ -95,6 +95,7 @@ export let world_info_use_group_scoring = false;
 export let world_info_budget_cap = 0;
 export let world_info_max_recursion_steps = 0;
 const saveWorldDebouncedByName = new Map();
+const worldInfoSaveQueues = new Map();
 
 function getSaveWorldDebounced(name) {
     if (!saveWorldDebouncedByName.has(name)) {
@@ -4951,15 +4952,7 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
         const finalName = await Popup.show.input(t`Create a new World Info?`, t`Enter a name for the new file:`, tempName);
 
         if (finalName) {
-            await saveWorldInfo(finalName, data, true);
-            await updateWorldInfoList();
-
-            const selectedIndex = world_names.indexOf(finalName);
-            if (selectedIndex !== -1) {
-                $('#world_editor_select').val(selectedIndex).trigger('change');
-            } else {
-                await hideWorldEditor();
-            }
+            await createNewWorldInfo(finalName, { initialData: data, createOnly: true });
         }
     });
 
@@ -6523,16 +6516,33 @@ export function createWorldInfoEntry(_name, data) {
     return newEntry;
 }
 
-async function _save(name, data) {
-    // Prevent double saving if both immediate and debounced save are called
+/** Serialize writes per lorebook, leaving each caller responsible for its own errors. */
+async function _save(name, data, createOnly) {
+    // Cancel only the timer already scheduled, never one created while waiting.
     cancelDebounce(getSaveWorldDebounced(name));
+    const storage = getLorebookStorageForRequest(name);
+    const previous = worldInfoSaveQueues.get(name);
+    const save = () => saveWorldInfoSnapshot(name, data, storage, createOnly);
+    const current = previous ? previous.then(save, save) : save();
+    worldInfoSaveQueues.set(name, current);
+    try {
+        await current;
+    } finally {
+        if (worldInfoSaveQueues.get(name) === current) worldInfoSaveQueues.delete(name);
+    }
+
+    await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
+}
+
+/** Capture the draft and its own version once earlier writes have settled. */
+async function saveWorldInfoSnapshot(name, data, storage, createOnly) {
     const sanitizedData = structuredClone(stripTransientWorldInfoMetadata(data));
     const expectedVersion = worldInfoVersions.get(data);
 
     const response = await fetch('/api/worldinfo/edit', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name, data: sanitizedData, storage: getLorebookStorageForRequest(name), expectedVersion }),
+        body: JSON.stringify({ name, data: sanitizedData, storage, expectedVersion, createOnly }),
     });
 
     if (!response.ok) {
@@ -6551,7 +6561,6 @@ async function _save(name, data) {
     maybeWarnSecureShadowing(responseData, name);
     setPersistedWorldInfoSnapshot(name, sanitizedData, responseData?.version);
     if (responseData?.version) worldInfoVersions.set(data, responseData.version);
-    await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
 }
 
 
@@ -6566,9 +6575,11 @@ async function _save(name, data) {
  * @param {string} name - The name of the world info
  * @param {any} data - The data to be saved
  * @param {boolean} [immediately=false] - Whether to save immediately or use debouncing
+ * @param {object} [options] Save options
+ * @param {boolean} [options.createOnly] Create immediately and reject an existing destination
  * @return {Promise<void>} A promise that resolves when the world info is saved
  */
-export async function saveWorldInfo(name, data, immediately = false) {
+export async function saveWorldInfo(name, data, immediately = false, { createOnly } = {}) {
     if (!name || !data) {
         return;
     }
@@ -6579,9 +6590,9 @@ export async function saveWorldInfo(name, data, immediately = false) {
     // Update cache immediately, so any future call can pull from this
     worldInfoCache.set(name, data);
 
-    if (immediately) {
+    if (immediately || createOnly) {
         try {
-            await _save(name, data);
+            await _save(name, data, createOnly);
             if (worldInfoSaveTokens.get(name) === saveToken) pendingWorldInfoEdits.delete(name);
             return;
         } catch (error) {
@@ -6829,9 +6840,10 @@ export function getFreeWorldName() {
  * @param {Object} options - Optional parameters
  * @param {boolean} [options.interactive=false] - Whether to show a confirmation dialog when overwriting an existing world
  * @param {Object} [options.initialData] - Optional initial lorebook data. Defaults to an empty lorebook.
+ * @param {boolean} [options.createOnly] Reject an existing name even if another worker created it after the name check.
  * @returns {Promise<boolean>} - True if the world info was successfully created, false otherwise
  */
-export async function createNewWorldInfo(worldName, { interactive = false, initialData = null } = {}) {
+export async function createNewWorldInfo(worldName, { interactive = false, initialData = null, createOnly } = {}) {
     const worldInfoTemplate = initialData && typeof initialData === 'object' && !Array.isArray(initialData)
         ? { entries: {}, ...structuredClone(initialData) }
         : { entries: {} };
@@ -6849,12 +6861,12 @@ export async function createNewWorldInfo(worldName, { interactive = false, initi
 
     const sanitizedWorldName = await getSanitizedFilename(worldName);
 
-    const allowed = await checkOverwriteExistingData('World Info', world_names, sanitizedWorldName, { interactive: interactive, actionName: 'Create', deleteAction: deleteWorldInfoOnOverwrite });
+    const allowed = await checkOverwriteExistingData('World Info', world_names, sanitizedWorldName, { interactive: interactive && !createOnly, actionName: 'Create', deleteAction: deleteWorldInfoOnOverwrite });
     if (!allowed) {
         return false;
     }
 
-    await saveWorldInfo(sanitizedWorldName, worldInfoTemplate, true);
+    await saveWorldInfo(sanitizedWorldName, worldInfoTemplate, true, { createOnly });
     await updateWorldInfoList();
 
     const selectedIndex = world_names.indexOf(sanitizedWorldName);

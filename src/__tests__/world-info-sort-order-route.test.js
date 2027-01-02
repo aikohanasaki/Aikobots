@@ -38,6 +38,27 @@ it('rejects an editor snapshot that would erase a concurrent memory under the re
     expect(save).toHaveBeenCalledTimes(1);
 });
 
+it('creates a duplicate under the management lock without falling back to overwrite', async () => {
+    const user = { profile: { handle: 'owner' } };
+    const body = { name: 'Copy', data: { entries: {} }, storage: 'user', createOnly: true };
+    const createUser = jest.fn().mockReturnValueOnce({ storage: 'user' })
+        .mockRejectedValueOnce({ type: 'LorebookAlreadyExists', status: 409 });
+    const save = jest.fn();
+    const deps = {
+        withLorebookManagementTransaction: callback => callback({ createUser, save }),
+        getLorebookForManagement: jest.fn(),
+    };
+    expect((await saveWorldInfoSnapshot(user, body, deps)).version).toEqual(expect.any(String));
+    expect(createUser).toHaveBeenCalledWith(user, body.name, body.data);
+    await expect(saveWorldInfoSnapshot(user, body, deps)).rejects.toMatchObject({ type: 'LorebookAlreadyExists', status: 409 });
+    for (const invalid of [{ storage: 'secure' }, { expectedVersion: 'source-version' }, { createOnly: 'true' }]) {
+        await expect(saveWorldInfoSnapshot(user, { ...body, ...invalid }, deps)).rejects.toMatchObject({ status: 400 });
+    }
+    expect(createUser).toHaveBeenCalledTimes(2);
+    expect(deps.getLorebookForManagement).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+});
+
 describe('world info sort order endpoint', () => {
     it('registers the targeted sort-order route', () => {
         const hasRoute = router.stack.some(layer =>

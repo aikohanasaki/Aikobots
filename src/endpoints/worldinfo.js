@@ -895,7 +895,10 @@ router.post('/import', async (request, response) => {
 
 /** Compare the editor's actual snapshot under the same lock as MemoryBooks writes. */
 export async function saveWorldInfoSnapshot(user, body, dependencies = {}) {
-    const { name, data, storage = 'user', expectedVersion } = body;
+    const { name, data, storage = 'user', expectedVersion, createOnly = false } = body;
+    if (typeof createOnly !== 'boolean' || (createOnly && (storage !== 'user' || expectedVersion !== undefined))) {
+        throw new LorebookRepositoryError('LorebookInvalidData', 'Invalid lorebook creation request.', 400);
+    }
     const transaction = dependencies.withLorebookManagementTransaction || withLorebookManagementTransaction;
     const load = dependencies.getLorebookForManagement || getLorebookForManagement;
     return transaction(async repository => {
@@ -905,7 +908,9 @@ export async function saveWorldInfoSnapshot(user, body, dependencies = {}) {
                 throw new LorebookRepositoryError('LorebookVersionConflict', 'Lorebook changed while editing.', 409);
             }
         }
-        const metadata = await repository.save(user, name, data, storage);
+        const metadata = createOnly
+            ? await repository.createUser(user, name, data)
+            : await repository.save(user, name, data, storage);
         return { metadata, version: metadata.storage === 'user' ? hashStmbRollbackState(data) : undefined };
     });
 }
