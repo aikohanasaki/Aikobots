@@ -333,7 +333,7 @@ function useJobClock() {
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     jest.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
         const controller = new AbortController();
-        setTimeout(() => controller.abort(), ms);
+        setTimeout(() => controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), ms);
         return controller.signal;
     });
 }
