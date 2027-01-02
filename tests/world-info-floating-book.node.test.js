@@ -87,6 +87,19 @@ test('fresh loading never falls back to cached data after access is denied', asy
     assert.equal(requests, 1);
 });
 
+test('saving the sort order returns the updated version for the next editor save', async () => {
+    const context = vm.createContext({
+        getRequestHeaders: () => ({}), getLorebookStorageForRequest: () => 'user',
+        fetch: async () => ({
+            ok: true,
+            json: async () => ({ data: { entries: {} }, sortOrder: '2', version: 'sorted-version' }),
+        }),
+    });
+    vm.runInContext(section('async function saveWorldInfoSortOrder(', 'async function hideWorldEditor('), context);
+    const result = await context.saveWorldInfoSortOrder('Synthetic', '2');
+    assert.equal(result.version, 'sorted-version');
+});
+
 test('a failed move leaves the pending source save intact and draft reads retain their version', async () => {
     const draft = { entries: { 0: { uid: 0, comment: 'Unsaved edit' } } };
     const saves = [];

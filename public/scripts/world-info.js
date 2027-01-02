@@ -4214,7 +4214,7 @@ export async function updateWorldInfoList() {
  * Persists a lorebook display sort without sending a stale full-book snapshot.
  * @param {string} name Lorebook name
  * @param {string} sortOrder Persistent sort option
- * @returns {Promise<{data: object, metadata: object|null, sortOrder: string}>} Updated lorebook state
+ * @returns {Promise<{data: object, metadata: object|null, sortOrder: string, version?: string}>} Updated lorebook state
  */
 async function saveWorldInfoSortOrder(name, sortOrder) {
     const response = await fetch('/api/worldinfo/sort-order', {
@@ -4241,6 +4241,7 @@ async function saveWorldInfoSortOrder(name, sortOrder) {
         data: result.data,
         metadata: result?.metadata && typeof result.metadata === 'object' ? result.metadata : null,
         sortOrder: String(result.sortOrder),
+        version: result.version,
     };
 }
 
