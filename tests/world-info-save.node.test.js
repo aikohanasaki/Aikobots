@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import { setStloSettingsOnLorebook } from '../public/scripts/stlo-utils.js';
 
 const source = fs.readFileSync(new URL('../public/scripts/world-info.js', import.meta.url), 'utf8');
 const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
@@ -35,6 +36,49 @@ function createEditor() {
     ].join('\n'), context);
     return { ...context, requests, runTimer: name => timers.get(context.getSaveWorldDebounced(name))() };
 }
+
+/** Run the ordering dialog's save block with a validated priority selection. */
+function saveOrdering(editor, data) {
+    const submit = section('const nextData = structuredClone(data);', 'toastr.success(successMessage, successTitle)');
+    return vm.runInNewContext(`(async () => { ${submit} })()`, {
+        ...editor, name: 'Book', data, onSave: null, setStloSettingsOnLorebook,
+        prioritySelect: { value: '2' }, orderAdjustmentEnabledInput: { checked: false },
+        onlyWhenSpeakingInput: { checked: false }, randomTrimInput: { checked: false },
+        selectedBudgetMode: 'default', validatedBudget: null, characterOverrides: {},
+        setSubmittingState() {},
+    });
+}
+
+test('ordering checks the editor version and the next entry edit uses the saved version', async () => {
+    const editor = createEditor();
+    const data = { entries: { 0: { uid: 0, order: 1 } } };
+    editor.setPersistedWorldInfoSnapshot('Book', data, 'v0');
+    const ordering = saveOrdering(editor, data);
+    assert.equal(editor.requests[0].expectedVersion, 'v0');
+    editor.requests[0].succeed('v1');
+    await ordering;
+
+    data.entries[0].order = 2;
+    await editor.saveWorldInfo('Book', data);
+    const edit = editor.runTimer('Book');
+    assert.equal(editor.requests[1].expectedVersion, 'v1');
+    assert.equal(editor.requests[1].data.stlo.priority, 2);
+    assert.equal(editor.requests[1].data.entries[0].order, 2);
+    editor.requests[1].succeed('v2');
+    await edit;
+});
+
+test('an ordering conflict preserves the original settings and version', async () => {
+    const editor = createEditor();
+    const data = { entries: {}, stlo: { priority: 4 } };
+    editor.setPersistedWorldInfoSnapshot('Book', data, 'v0');
+    const ordering = saveOrdering(editor, data);
+    editor.requests[0].conflict();
+    assert.equal(await ordering, false);
+    assert.equal(data.stlo.priority, 4);
+    assert.equal(editor.worldInfoVersions.get(data), 'v0');
+    assert.equal(editor.pendingWorldInfoEdits.get('Book').stlo.priority, 2);
+});
 
 test('Duplicate creates an independent copy without sending the loaded source version', async () => {
     const editor = createEditor();

@@ -7565,7 +7565,9 @@ export async function openLorebookOrderingDialog(name, data, options = {}) {
                 if (onSave) {
                     await onSave(nextData);
                 } else {
+                    if (worldInfoVersions.has(data)) worldInfoVersions.set(nextData, worldInfoVersions.get(data));
                     await saveWorldInfo(name, nextData, true);
+                    if (worldInfoVersions.has(nextData)) worldInfoVersions.set(data, worldInfoVersions.get(nextData));
                 }
             } catch (error) {
                 console.warn('[WI] Failed to save lorebook ordering settings:', error);
